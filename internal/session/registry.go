@@ -100,6 +100,27 @@ func (r *registry) consume(s *ptySession) {
 	}
 }
 
+// prebind arms a session's adapter slot at spawn time — launch profiles
+// carry their tool identity, so detection is armed from the first byte
+// rather than waiting for the first fg-process match (§05). Unknown
+// tools still record the session as an agent (the profile marks it);
+// they just get generic detection until a curated process appears.
+func (r *registry) prebind(id, tool string) {
+	s, err := r.m.Attach(id)
+	if err != nil {
+		return
+	}
+	b := r.bindingFor(s)
+	if b == nil {
+		return
+	}
+	if ad := adapter.ForTool(tool); ad != nil {
+		b.mu.Lock()
+		b.ad = ad
+		b.mu.Unlock()
+	}
+}
+
 // handle resolves fg → binds adapter → detects → writes transition.
 func (r *registry) handle(s *ptySession, e gate.Event, ctx *adapter.SessionCtx) {
 	fg := e.FG

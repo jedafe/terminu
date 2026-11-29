@@ -579,6 +579,17 @@ func (m *Manager) Agents() []AgentView {
 	for _, s := range live {
 		u := s.CurrentState()
 		tool, _ := m.reg.Bound(s.rec.ID)
+		// §05 agent registry: only agent sessions list here — a curated
+		// adapter bound (fg-matched or prebound at launch) or a launch
+		// profile marking the session. Plain shells/generic detection
+		// still get state + prompt cards over WS; they just don't enter
+		// the needs-you registry.
+		if tool == "" && s.rec.Tool == "" {
+			continue
+		}
+		if tool == "" {
+			tool = s.rec.Tool
+		}
 		v := AgentView{
 			Session: s.Rec(), Process: m.reg.fgName(s.rec.ID),
 			Tool: tool, State: u.State, Since: u.At,
@@ -591,6 +602,27 @@ func (m *Manager) Agents() []AgentView {
 		}
 		v.Session.Detached = m.isDetached(v.Session.DetachedAt)
 		out = append(out, v)
+	}
+
+	// §05 ordering's terminal tail: done/error agent sessions from the
+	// last hour. Their detection state is frozen at exit — the row's
+	// lifecycle state is the honest label.
+	if rows, err := m.q.ListEndedAgentSessions(context.Background()); err == nil {
+		liveIDs := map[string]bool{}
+		for _, s := range live {
+			liveIDs[s.rec.ID] = true
+		}
+		for _, r := range rows {
+			if liveIDs[r.ID] {
+				continue
+			}
+			sess := m.rowToSession(r)
+			v := AgentView{Session: &sess, State: domain.SessionState(r.State)}
+			if v.Session.EndedAt != nil {
+				v.Since = *v.Session.EndedAt
+			}
+			out = append(out, v)
+		}
 	}
 
 	// Ref: .teos/AGENTS.md — "never promote a low-confidence wait":
@@ -742,6 +774,7 @@ func (m *Manager) rowToSession(r gen.Session) domain.Session {
 		State: domain.SessionState(r.State), ExitCode: ec,
 		WorkspaceID: wid, Cols: int(r.Cols), Rows: int(r.Rows),
 		CreatedAt: cAt, DetachedAt: dAt, EndedAt: eAt,
+		Tool: r.Tool,
 	}
 	s.Detached = m.isDetached(dAt)
 	return s

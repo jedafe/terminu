@@ -23,8 +23,8 @@ func (q *Queries) CountLiveSessions(ctx context.Context) (int64, error) {
 }
 
 const createSession = `-- name: CreateSession :exec
-INSERT INTO sessions (id, name, target_kind, target_id, cwd, shell, state, workspace_id, cols, rows)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+INSERT INTO sessions (id, name, target_kind, target_id, cwd, shell, state, workspace_id, cols, rows, tool)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 `
 
 type CreateSessionParams struct {
@@ -38,6 +38,7 @@ type CreateSessionParams struct {
 	WorkspaceID sql.NullInt64 `json:"workspace_id"`
 	Cols        int64         `json:"cols"`
 	Rows        int64         `json:"rows"`
+	Tool        string        `json:"tool"`
 }
 
 func (q *Queries) CreateSession(ctx context.Context, arg CreateSessionParams) error {
@@ -52,6 +53,7 @@ func (q *Queries) CreateSession(ctx context.Context, arg CreateSessionParams) er
 		arg.WorkspaceID,
 		arg.Cols,
 		arg.Rows,
+		arg.Tool,
 	)
 	return err
 }
@@ -90,7 +92,7 @@ func (q *Queries) DeleteSessionLog(ctx context.Context, sessionID string) error 
 
 const getSession = `-- name: GetSession :one
 SELECT id, name, target_kind, target_id, cwd, shell, state, exit_code,
-       workspace_id, cols, rows, created_at, detached_at, ended_at
+       workspace_id, cols, rows, created_at, detached_at, ended_at, tool
 FROM sessions WHERE id = ?
 `
 
@@ -112,13 +114,64 @@ func (q *Queries) GetSession(ctx context.Context, id string) (Session, error) {
 		&i.CreatedAt,
 		&i.DetachedAt,
 		&i.EndedAt,
+		&i.Tool,
 	)
 	return i, err
 }
 
+const listEndedAgentSessions = `-- name: ListEndedAgentSessions :many
+SELECT id, name, target_kind, target_id, cwd, shell, state, exit_code,
+       workspace_id, cols, rows, created_at, detached_at, ended_at, tool
+FROM sessions
+WHERE tool != '' AND state IN ('done','error')
+  AND ended_at > strftime('%Y-%m-%dT%H:%M:%fZ','now','-1 hour')
+ORDER BY ended_at DESC L
+`
+
+// Done/error agent rows from the last hour — the agent registry's
+// terminal tail (§05 ordering: waiting → working → done/error recent).
+func (q *Queries) ListEndedAgentSessions(ctx context.Context) ([]Session, error) {
+	rows, err := q.db.QueryContext(ctx, listEndedAgentSessions)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []Session
+	for rows.Next() {
+		var i Session
+		if err := rows.Scan(
+			&i.ID,
+			&i.Name,
+			&i.TargetKind,
+			&i.TargetID,
+			&i.Cwd,
+			&i.Shell,
+			&i.State,
+			&i.ExitCode,
+			&i.WorkspaceID,
+			&i.Cols,
+			&i.Rows,
+			&i.CreatedAt,
+			&i.DetachedAt,
+			&i.EndedAt,
+			&i.Tool,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listSessions = `-- name: ListSessions :many
 SELECT id, name, target_kind, target_id, cwd, shell, state, exit_code,
-       workspace_id, cols, rows, created_at, detached_at, ended_at
+       workspace_id, cols, rows, created_at, detached_at, ended_at, tool
 FROM sessions ORDER BY created_at DESC
 `
 
@@ -146,6 +199,7 @@ func (q *Queries) ListSessions(ctx context.Context) ([]Session, error) {
 			&i.CreatedAt,
 			&i.DetachedAt,
 			&i.EndedAt,
+			&i.Tool,
 		); err != nil {
 			return nil, err
 		}

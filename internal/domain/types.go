@@ -77,6 +77,10 @@ type Session struct {
 	CreatedAt   time.Time    `json:"created_at"`
 	DetachedAt  *time.Time   `json:"detached_at,omitempty"`
 	EndedAt     *time.Time   `json:"ended_at,omitempty"`
+	// Tool is the agent binding recorded at spawn (launch profile) —
+	// empty for plain shell/command spawns; fg detection may still bind
+	// a curated adapter later, which also makes this an agent session.
+	Tool string `json:"tool,omitempty"`
 	// Detached is the overlay flag from the state catalog: true when no
 	// client has been attached longer than TU_RECONNECT_WINDOW_S. The
 	// process state (working/waiting) still applies underneath it.
@@ -100,6 +104,10 @@ type SpawnRequest struct {
 	// [Wrap, "-lc", quoted argv] — so rc-file PATH/aliases resolve.
 	// Ignored without Argv (shell-only launches use Shell).
 	Wrap string `json:"-"`
+	// Tool binds the session to an agent adapter at spawn (launch
+	// profiles) — detection armed from the first byte, per §05.
+	// Server-internal; the public spawn route never sets it.
+	Tool string `json:"-"`
 }
 
 // Workspace is a saved layout — views over sessions, not processes.

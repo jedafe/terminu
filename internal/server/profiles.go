@@ -412,6 +412,7 @@ func (s *Server) launchProfile(w http.ResponseWriter, r *http.Request) {
 	req := domain.SpawnRequest{
 		Name: name, Cwd: cwd, Env: prof.Env,
 		Cols: body.Cols, Rows: body.Rows,
+		Tool: prof.Tool, // §05: profile binding arms detection from first byte
 	}
 	if len(argv) > 0 {
 		req.Argv = argv

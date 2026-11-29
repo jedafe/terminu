@@ -333,11 +333,31 @@ func (s *Server) wsDead(w http.ResponseWriter, r *http.Request, rec *domain.Sess
 	}
 	var out []outFrame
 	if exact {
-		for _, f := range frames {
-			if f.Seq > att.LastSeq {
-				out = append(out, outFrame{f.Seq, f.Data})
+		// Frames are the atomic seq unit — a frame with seq <= last_seq
+		// is one the client already has whole, so the filter is exact
+		// and contiguous frames can coalesce back into 30KB blobs
+		// labeled with their max seq. (Per-read PTY chunks are tiny;
+		// sending them raw multiplies frame overhead and blows client
+		// read budgets.)
+		var acc []byte
+		var maxSeq uint64
+		flush := func() {
+			if len(acc) > 0 {
+				out = append(out, outFrame{maxSeq, acc})
+				acc = nil
 			}
 		}
+		for _, f := range frames {
+			if f.Seq <= att.LastSeq {
+				continue
+			}
+			if len(acc)+len(f.Data) > 30720 {
+				flush()
+			}
+			acc = append(acc, f.Data...)
+			maxSeq = f.Seq
+		}
+		flush()
 	} else {
 		seq := att.LastSeq
 		for _, f := range frames {
