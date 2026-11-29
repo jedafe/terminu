@@ -1,15 +1,15 @@
 -- name: CreateSession :exec
-INSERT INTO sessions (id, name, target_kind, target_id, cwd, shell, state, workspace_id, cols, rows, tool)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+INSERT INTO sessions (id, name, target_kind, target_id, cwd, shell, state, workspace_id, cols, rows, tool, argv)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
 
 -- name: GetSession :one
 SELECT id, name, target_kind, target_id, cwd, shell, state, exit_code,
-       workspace_id, cols, rows, created_at, detached_at, ended_at, tool
+       workspace_id, cols, rows, created_at, detached_at, ended_at, tool, argv
 FROM sessions WHERE id = ?;
 
 -- name: ListSessions :many
 SELECT id, name, target_kind, target_id, cwd, shell, state, exit_code,
-       workspace_id, cols, rows, created_at, detached_at, ended_at, tool
+       workspace_id, cols, rows, created_at, detached_at, ended_at, tool, argv
 FROM sessions ORDER BY created_at DESC;
 
 -- name: UpdateSessionState :exec
@@ -52,7 +52,7 @@ WHERE state IN ('starting','working','waiting-for-input','undetectable');
 -- Done/error agent rows from the last hour — the agent registry's
 -- terminal tail (§05 ordering: waiting → working → done/error recent).
 SELECT id, name, target_kind, target_id, cwd, shell, state, exit_code,
-       workspace_id, cols, rows, created_at, detached_at, ended_at, tool
+       workspace_id, cols, rows, created_at, detached_at, ended_at, tool, argv
 FROM sessions
 WHERE tool != '' AND state IN ('done','error')
   AND ended_at > strftime('%Y-%m-%dT%H:%M:%fZ','now','-1 hour')

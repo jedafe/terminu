@@ -111,6 +111,7 @@ type Session struct {
 	DetachedAt  sql.NullString `json:"detached_at"`
 	EndedAt     sql.NullString `json:"ended_at"`
 	Tool        string         `json:"tool"`
+	Argv        string         `json:"argv"`
 }
 
 type SessionStateLog struct {

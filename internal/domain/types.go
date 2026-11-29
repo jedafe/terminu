@@ -81,6 +81,10 @@ type Session struct {
 	// empty for plain shell/command spawns; fg detection may still bind
 	// a curated adapter later, which also makes this an agent session.
 	Tool string `json:"tool,omitempty"`
+	// Argv is the exact command the PTY execs — empty for interactive
+	// shell spawns (the shell field is the program there). §03 honesty:
+	// the row records what runs, never a lossy rendering.
+	Argv []string `json:"argv,omitempty"`
 	// Detached is the overlay flag from the state catalog: true when no
 	// client has been attached longer than TU_RECONNECT_WINDOW_S. The
 	// process state (working/waiting) still applies underneath it.

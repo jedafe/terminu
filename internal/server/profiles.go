@@ -438,6 +438,10 @@ func (s *Server) launchProfile(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 400, "bad_request", err.Error())
 			return
 		}
+		if errors.Is(err, session.ErrTargetUnsupported) {
+			writeErr(w, 400, "bad_request", err.Error())
+			return
+		}
 		s.internalErr(w, err)
 		return
 	}

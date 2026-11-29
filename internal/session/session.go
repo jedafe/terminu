@@ -4,6 +4,7 @@ package session
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -22,6 +23,7 @@ import (
 	"github.com/jedafe/terminu/internal/adapter"
 	"github.com/jedafe/terminu/internal/domain"
 	"github.com/jedafe/terminu/internal/gate"
+	"github.com/jedafe/terminu/internal/hostctx"
 	"github.com/jedafe/terminu/internal/proc"
 	"github.com/jedafe/terminu/internal/screen"
 )
@@ -88,12 +90,8 @@ func (m *Manager) spawnArgv(t domain.Target, rec *domain.Session, cmdArgv, envPa
 	if len(cmdArgv) > 0 {
 		login = false
 		argv = cmdArgv
-		if len(envPairs) > 0 {
-			withEnv := []string{"env"}
-			withEnv = append(withEnv, envPairs...)
-			argv = append(withEnv, argv...)
-		}
 	}
+	argv = withEnvPairs(argv, envPairs)
 	switch m.cfg.LocalTargetMode {
 	case "nsenter":
 		user := orDefault(m.cfg.HostUser, "japa")
@@ -119,14 +117,21 @@ func (m *Manager) spawnArgv(t domain.Target, rec *domain.Session, cmdArgv, envPa
 		// user needs NOPASSWD sudo; sudo keeps our host-devpts ctty so
 		// job control stays native — no relay needed (ADR-006 option 1).
 		if u := m.cfg.HostUser; u != "" && u != currentUser() {
-			if login {
-				return "sudo", append([]string{"-n", "-iu", u, "--"}, argv...), nil
+			// Structured argv end to end: -i would pass the command
+			// through the target shell's -c, re-splitting argv elements
+			// that contain spaces (fish's `-C source <file>`) and
+			// dropping the requested cwd (a login shell always lands in
+			// the target home). `-H` fixes HOME, `--chdir` carries the
+			// working dir (defaulting to the session user's home — the
+			// login-shell contract), and the env wrapper inside argv
+			// applies profile env AFTER sudo env_reset.
+			cwd := rec.Cwd
+			if cwd == "" {
+				cwd = hostctx.Home()
 			}
-			// Direct command: no login shell (it would re-split argv).
-			// -H fixes HOME; --chdir carries the working dir.
 			sudo := []string{"-n", "-Hu", u}
-			if rec.Cwd != "" {
-				sudo = append(sudo, "--chdir", rec.Cwd)
+			if cwd != "" {
+				sudo = append(sudo, "--chdir", cwd)
 			}
 			sudo = append(sudo, "--")
 			return "sudo", append(sudo, argv...), nil
@@ -179,6 +184,50 @@ func (m *Manager) shellArgv(shell string) []string {
 		}
 	}
 	return []string{shell, "-l"}
+}
+
+// argvJSON/argvParse persist the exact spawn argv as a JSON array on
+// the session row — never a lossy space-joined rendering (§03).
+func argvJSON(argv []string) string {
+	if len(argv) == 0 {
+		return "[]"
+	}
+	b, err := json.Marshal(argv)
+	if err != nil {
+		return "[]"
+	}
+	return string(b)
+}
+
+func argvParse(s string) []string {
+	if s == "" || s == "[]" {
+		return nil
+	}
+	var out []string
+	if err := json.Unmarshal([]byte(s), &out); err != nil {
+		return nil
+	}
+	return out
+}
+
+// withEnvPairs wraps argv in `env K=V …` so assignments survive sudo
+// env_reset identically on every target path. An argv already opening
+// with env-pairs (zsh's managed ZDOTDIR) merges instead of nesting.
+func withEnvPairs(argv, pairs []string) []string {
+	if len(pairs) == 0 || len(argv) == 0 {
+		return argv
+	}
+	out := []string{"env"}
+	i := 0
+	if argv[0] == "env" {
+		i = 1
+		for i < len(argv) && strings.Contains(argv[i], "=") && !strings.HasPrefix(argv[i], "/") {
+			out = append(out, argv[i])
+			i++
+		}
+	}
+	out = append(out, pairs...)
+	return append(out, argv[i:]...)
 }
 
 // envOverlay renders a profile/manifest env map as "K=V" pairs. Keys

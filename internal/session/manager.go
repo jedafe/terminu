@@ -64,6 +64,11 @@ var ErrLimit = errors.New("session limit reached")
 var ErrStillLive = errors.New("session still live — terminate before delete")
 
 // ErrExecutable marks a spawn whose binary can't resolve locally — a
+
+// ErrTargetUnsupported marks deferred target kinds (ssh/docker — ADR-007)
+// so the HTTP layer answers 400 instead of a dead session row + 500.
+var ErrTargetUnsupported = errors.New("target unsupported in v1")
+
 // caller-fixable problem (400), not an internal one. It wraps the binary
 // name so the client can say what was missing.
 var ErrExecutable = errors.New("executable not found")
@@ -128,6 +133,12 @@ func (m *Manager) Spawn(ctx context.Context, req domain.SpawnRequest) (*domain.S
 	tgt := domain.ParseTarget(req.Target)
 	if tgt.Kind == "" {
 		tgt.Kind = "local"
+	}
+	if tgt.Kind != "local" {
+		// ssh/docker targets are deferred scope (ADR-007) — refuse
+		// before the row exists; spawning would only mint a dead
+		// error row and a misleading 500.
+		return nil, fmt.Errorf("%w: %s", ErrTargetUnsupported, tgt.Kind)
 	}
 	// Direct command spawns (manifest execute, launch profile) record the
 	// executable as the row's shell — honest about what the PTY runs.
@@ -774,7 +785,7 @@ func (m *Manager) rowToSession(r gen.Session) domain.Session {
 		State: domain.SessionState(r.State), ExitCode: ec,
 		WorkspaceID: wid, Cols: int(r.Cols), Rows: int(r.Rows),
 		CreatedAt: cAt, DetachedAt: dAt, EndedAt: eAt,
-		Tool: r.Tool,
+		Tool: r.Tool, Argv: argvParse(r.Argv),
 	}
 	s.Detached = m.isDetached(dAt)
 	return s
