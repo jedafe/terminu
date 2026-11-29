@@ -3,7 +3,7 @@
 // Reconnects with the last seen seq — the resync contract.
 export type SessionEvents = {
 	data: (payload: Uint8Array) => void;
-	eof: (exitCode: number) => void;
+	eof: (exitCode: number | null) => void;
 	error: (code: string, message: string) => void;
 	open: (nextSeq: number) => void;
 	close: () => void;

@@ -41,8 +41,12 @@ DELETE FROM command_manifests WHERE source = ?;
 -- name: DeleteDiscoveredManifests :exec
 -- Re-discovery replaces one exe's provisional set wholesale - subs that
 -- vanished from --help since the last run leave no stale rows. Scoped
--- per application so other exes' discovered rows survive.
-DELETE FROM command_manifests WHERE source = 'discovered' AND application = ?;
+-- per application so other exes' discovered rows survive. Slash rows
+-- (app.slash.*) are a separate lifecycle owned by slash re-detection -
+-- a --help rescan must never erase them.
+DELETE FROM command_manifests
+WHERE source = 'discovered' AND application = ?
+  AND id NOT LIKE (application || '.slash.%');
 
 -- name: DeleteDiscoveredSlashManifests :exec
 -- Slash re-detection replaces only an app's *.slash.* rows - its

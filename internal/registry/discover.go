@@ -4,6 +4,7 @@
 package registry
 
 import (
+	"fmt"
 	"context"
 	"errors"
 	"os"
@@ -667,16 +668,17 @@ func ParseSlashListOutput(text string) map[string]string {
 
 // ProbeSlash runs the agent's own list argv and parses its output —
 // broker-gated by the caller, TU_* env-scrubbed like scrapeHelp, run
-// under the session cwd so project-level skills resolve. Returns nil
-// when the app has no probe or the run yielded nothing.
-func (r *Registry) ProbeSlash(ctx context.Context, app, cwd string) map[string]string {
+// under the session cwd so project-level skills resolve. The error is
+// non-nil when the probe never really ran (no probe for the app, binary
+// unresolvable, exec failure) — callers must not audit those as "ok".
+func (r *Registry) ProbeSlash(ctx context.Context, app, cwd string) (map[string]string, error) {
 	argv := slashProbes[app]
 	if argv == nil {
-		return nil
+		return nil, fmt.Errorf("no probe for %s", app)
 	}
 	exe := r.ResolveExe(app)
 	if exe == "" {
-		return nil
+		return nil, fmt.Errorf("%s not resolvable", app)
 	}
 	cctx, cancel := context.WithTimeout(ctx, discoveryTimeout)
 	defer cancel()
@@ -691,12 +693,15 @@ func (r *Registry) ProbeSlash(ctx context.Context, app, cwd string) map[string]s
 	if cwd != "" {
 		cmd.Dir = cwd
 	}
-	out, _ := cmd.CombinedOutput()
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return nil, err
+	}
 	cmds := ParseSlashListOutput(string(out))
 	if len(cmds) == 0 {
-		return nil
+		return nil, fmt.Errorf("probe output unparsable")
 	}
-	return cmds
+	return cmds, nil
 }
 
 // DiscoverSlash persists a detected slash-command set for an agent as

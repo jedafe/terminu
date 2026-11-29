@@ -11,12 +11,16 @@ import (
 )
 
 const deleteDiscoveredManifests = `-- name: DeleteDiscoveredManifests :exec
-DELETE FROM command_manifests WHERE source = 'discovered' AND application = ?
+DELETE FROM command_manifests
+WHERE source = 'discovered' AND application = ?
+  AND id NOT LIKE (application || '.slash.%')
 `
 
 // Re-discovery replaces one exe's provisional set wholesale - subs that
 // vanished from --help since the last run leave no stale rows. Scoped
-// per application so other exes' discovered rows survive.
+// per application so other exes' discovered rows survive. Slash rows
+// (app.slash.*) are a separate lifecycle owned by slash re-detection -
+// a --help rescan must never erase them.
 func (q *Queries) DeleteDiscoveredManifests(ctx context.Context, application string) error {
 	_, err := q.db.ExecContext(ctx, deleteDiscoveredManifests, application)
 	return err

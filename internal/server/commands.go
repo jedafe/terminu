@@ -83,12 +83,19 @@ func (s *Server) slashDetect(sessionID, app, cwd string, lines []string) {
 			Argv: append([]string{app}, pargv...), Risk: broker.RiskControlled,
 		}
 		if s.br.Check(op) == nil {
-			for name, desc := range s.reg.ProbeSlash(context.Background(), app, cwd) {
+			probed, perr := s.reg.ProbeSlash(context.Background(), app, cwd)
+			for name, desc := range probed {
 				if _, ok := cmds[name]; !ok {
 					cmds[name] = desc
 				}
 			}
-			_ = s.br.Audit(context.Background(), op, "ok")
+			// Honest result: a binary that never ran or output that
+			// never parsed is an audit failure, not a silent "ok".
+			if perr != nil {
+				_ = s.br.Audit(context.Background(), op, "error")
+			} else {
+				_ = s.br.Audit(context.Background(), op, "ok")
+			}
 		}
 	}
 	if changed, err := s.reg.DiscoverSlash(context.Background(), app, cmds); err == nil && changed {
@@ -260,12 +267,17 @@ func (s *Server) commandContext(w http.ResponseWriter, r *http.Request) {
 				Argv: append([]string{detectApp}, pargv...), Risk: broker.RiskControlled,
 			}
 			if s.br.Check(op) == nil {
-				for name, desc := range s.reg.ProbeSlash(r.Context(), detectApp, cwd) {
+				probed, perr := s.reg.ProbeSlash(r.Context(), detectApp, cwd)
+				for name, desc := range probed {
 					if _, ok := cmds[name]; !ok {
 						cmds[name] = desc
 					}
 				}
-				_ = s.br.Audit(r.Context(), op, "ok")
+				if perr != nil {
+					_ = s.br.Audit(r.Context(), op, "error")
+				} else {
+					_ = s.br.Audit(r.Context(), op, "ok")
+				}
 			}
 		}
 		if changed, derr := s.reg.DiscoverSlash(r.Context(), detectApp, cmds); derr == nil && changed {

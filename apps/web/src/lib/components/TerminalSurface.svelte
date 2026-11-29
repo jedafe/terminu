@@ -162,7 +162,11 @@
 				dead = true;
 				prompt = null; // no card over an exited session
 				onpromptclear?.();
-				term.write(`\r\n\x1b[2m[process exited ${code}] — close or restart from the session list\x1b[0m\r\n`);
+				term.write(
+					code === null
+						? '\r\n\x1b[2m[process ended — close or restart from the session list]\x1b[0m\r\n'
+						: `\r\n\x1b[2m[process exited ${code}] — close or restart from the session list\x1b[0m\r\n`
+				);
 			},
 			error: (code, msg) => {
 				if (code !== 'resync_overflow') toast(`${code}: ${msg}`);

@@ -4,6 +4,7 @@
 package session
 
 import (
+	"strings"
 	"context"
 	"crypto/rand"
 	"database/sql"
@@ -295,6 +296,7 @@ func (m *Manager) Delete(ctx context.Context, id string) error {
 		return err
 	}
 	_ = os.Remove(m.scrollbackPath(id))
+	_ = os.Remove(m.scrollbackPath(id) + ".seq")
 	return nil
 }
 
@@ -325,6 +327,7 @@ func (m *Manager) ClearFinished(ctx context.Context) ([]string, error) {
 	}
 	for _, id := range ids {
 		_ = os.Remove(m.scrollbackPath(id))
+	_ = os.Remove(m.scrollbackPath(id) + ".seq")
 	}
 	return ids, nil
 }
@@ -362,14 +365,57 @@ func (m *Manager) Scrollback(id string) ([]byte, error) {
 	return data, err
 }
 
-// DeadScrollback is the WS dead-attach replay source — finished rows
-// only; returns the persisted bytes (nil if none were captured).
+// DeadScrollback is the GET-scrollback replay source — finished rows
+// keep their output tail as a flat byte stream.
 func (m *Manager) DeadScrollback(id string) ([]byte, error) {
 	data, err := os.ReadFile(m.scrollbackPath(id))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
 	return data, err
+}
+
+// DeadFrame is one replayable output frame for a finished session —
+// original ring seq plus payload.
+type DeadFrame struct {
+	Seq  uint64
+	Data []byte
+}
+
+// DeadReplay re-frames the persisted scrollback under the original ring
+// seqs recorded in the .seq sidecar. Legacy files without a sidecar
+// (written before this format) return ok=false — the caller falls back
+// to fresh numbering rather than dropping a reconnecting client's
+// replay behind its dedup boundary.
+func (m *Manager) DeadReplay(id string) (frames []DeadFrame, ok bool, err error) {
+	data, err := os.ReadFile(m.scrollbackPath(id))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, true, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	meta, err := os.ReadFile(m.scrollbackPath(id) + ".seq")
+	if err != nil || len(data) == 0 {
+		return []DeadFrame{{Seq: 0, Data: data}}, false, nil
+	}
+	off := 0
+	for _, line := range strings.Split(strings.TrimSpace(string(meta)), "\n") {
+		var seq, n uint64
+		if _, err := fmt.Sscanf(line, "%d %d", &seq, &n); err != nil || n == 0 {
+			return []DeadFrame{{Seq: 0, Data: data}}, false, nil
+		}
+		if off+int(n) > len(data) {
+			return []DeadFrame{{Seq: 0, Data: data}}, false, nil
+		}
+		frames = append(frames, DeadFrame{Seq: seq, Data: data[off : off+int(n)]})
+		off += int(n)
+	}
+	if off != len(data) {
+		// Sidecar/stream mismatch — never trust partial metadata.
+		return []DeadFrame{{Seq: 0, Data: data}}, false, nil
+	}
+	return frames, true, nil
 }
 
 // onExit records process exit → done (or error on non-zero).

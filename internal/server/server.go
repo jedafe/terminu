@@ -53,7 +53,27 @@ func New(cfg *config.Config, q *gen.Queries, a *auth.Service, b *broker.Broker, 
 	return s
 }
 
-func (s *Server) Handler() http.Handler { return s.mux }
+func (s *Server) Handler() http.Handler { return s.originMiddleware(s.mux) }
+
+// originMiddleware enforces the TU_ALLOWED_ORIGINS contract on mutating
+// HTTP methods — the catalog scopes the allowlist to "WS/HTTP" but only
+// state-changing requests carry CSRF risk. Requests with no Origin
+// header (non-browser API clients, bearer-token automation) pass:
+// browsers always send Origin on cross-site mutations, so its absence
+// is not a browser bypass. Reads stay unblocked — they are CSRF-safe
+// and the data itself is already behind requireAuth.
+func (s *Server) originMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+			if r.Header.Get("Origin") != "" && !s.originOK(r) {
+				writeErr(w, 403, "origin_not_allowed", "origin not allowed")
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
 
 type ctxKey string
 
@@ -150,6 +170,13 @@ func (s *Server) routes() {
 	// websockets
 	s.mux.HandleFunc("/ws/session/{id}", s.requireAuth(s.wsSession))
 	s.mux.HandleFunc("/ws/events", s.requireAuth(s.wsEvents))
+
+	// unknown /api paths are JSON 404s, never the SPA shell (catalog
+	// discipline: an unregistered route failing open into HTML silently
+	// breaks clients parsing error envelopes).
+	s.mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
+		writeErr(w, 404, "not_found", "unknown api route")
+	})
 
 	// embedded SPA — last, catch-all
 	s.mux.HandleFunc("/", s.staticHandler())

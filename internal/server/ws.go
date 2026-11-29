@@ -40,7 +40,7 @@ type helloMsg struct {
 }
 type eofMsg struct {
 	Type     string `json:"type"`
-	ExitCode int    `json:"exit_code"`
+	ExitCode *int   `json:"exit_code"`
 }
 type errMsg struct {
 	Type    string `json:"type"`
@@ -218,7 +218,7 @@ func (s *Server) wsSession(w http.ResponseWriter, r *http.Request) {
 				if !ok {
 					if code := sess.ExitCode(); code != nil {
 						// PTY closed → eof.
-						_ = sendCtl(c, eofMsg{Type: "eof", ExitCode: *code})
+						_ = sendCtl(c, eofMsg{Type: "eof", ExitCode: code})
 						return
 					}
 					// Session alive but this client was dropped as a slow
@@ -316,42 +316,61 @@ func (s *Server) wsDead(w http.ResponseWriter, r *http.Request, rec *domain.Sess
 		_ = sendCtl(c, errMsg{Type: "error", Code: "protocol", Message: "first frame must be attach{last_seq}"})
 		return
 	}
-	data, err := s.mgr.DeadScrollback(rec.ID)
+	frames, exact, err := s.mgr.DeadReplay(rec.ID)
 	if err != nil {
 		_ = sendCtl(c, errMsg{Type: "error", Code: "internal", Message: "scrollback read failed"})
 		return
 	}
-	// Split the file into seq'd frames — 30KB payloads stay under client
-	// read limits (the 8-byte seq prefix rides inside the frame). Catalog
-	// order: replayed data first, then hello; next_seq = one past the
-	// last frame so the dedup boundary holds.
-	n := (len(data) + 30719) / 30720
-	seq := uint64(0)
-	for i := 0; i < len(data); i += 30720 {
-		end := i + 30720
-		if end > len(data) {
-			end = len(data)
+	// Exact metadata: send only frames the client hasn't rendered
+	// (seq > last_seq) — the dedup boundary then holds across a
+	// live-attach → death → reconnect path. Legacy files without a
+	// sidecar can't dedup: chunk at 30KB (client read limits) numbered
+	// above last_seq so the content at least renders; duplication is
+	// the documented cost for pre-upgrade rows.
+	type outFrame struct {
+		seq  uint64
+		data []byte
+	}
+	var out []outFrame
+	if exact {
+		for _, f := range frames {
+			if f.Seq > att.LastSeq {
+				out = append(out, outFrame{f.Seq, f.Data})
+			}
 		}
-		seq++
-		frame := make([]byte, 8+end-i)
-		putU64WS(frame[:8], seq)
-		copy(frame[8:], data[i:end])
+	} else {
+		seq := att.LastSeq
+		for _, f := range frames {
+			for i := 0; i < len(f.Data); i += 30720 {
+				end := i + 30720
+				if end > len(f.Data) {
+					end = len(f.Data)
+				}
+				seq++
+				out = append(out, outFrame{seq, f.Data[i:end]})
+			}
+		}
+	}
+	var last uint64 = att.LastSeq
+	for _, f := range out {
+		frame := make([]byte, 8+len(f.data))
+		putU64WS(frame[:8], f.seq)
+		copy(frame[8:], f.data)
 		if err := c.Write(ctx, websocket.MessageBinary, frame); err != nil {
 			return
 		}
+		last = f.seq
 	}
 	if err := sendCtl(c, helloMsg{
 		Type: "hello", SessionID: rec.ID,
 		Cols: rec.Cols, Rows: rec.Rows,
-		State: string(rec.State), NextSeq: uint64(n + 1),
+		State: string(rec.State), NextSeq: last + 1,
 	}); err != nil {
 		return
 	}
-	code := 0
-	if rec.ExitCode != nil {
-		code = *rec.ExitCode
-	}
-	_ = sendCtl(c, eofMsg{Type: "eof", ExitCode: code})
+	// eof carries null exit_code when the process ended without one
+	// (server restart, killed row) — 0 would lie about a clean exit.
+	_ = sendCtl(c, eofMsg{Type: "eof", ExitCode: rec.ExitCode})
 }
 
 // wsEvents is the read-only broadcast socket for session lifecycle.

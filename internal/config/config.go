@@ -1,5 +1,5 @@
 // Ref: .teos/conventions/env-vars-catalog.md, .teos/sections/01-foundation-tech-stack.md
-// TU_* env vars; optional termiu.toml overrides; precedence env > file > default.
+// TU_* env vars; optional terminu.toml overrides; precedence env > file > default.
 package config
 
 import (
@@ -70,7 +70,7 @@ func getbool(key string, def bool) bool {
 	return def
 }
 
-// Load reads termiu.toml (if present), then applies TU_* env over it.
+// Load reads terminu.toml (if present), then applies TU_* env over it.
 // toml key = var minus TU_, lowercased, first '_' → '.' (env-vars-catalog).
 func Load() (*Config, error) {
 	c := &Config{
@@ -146,7 +146,7 @@ func Load() (*Config, error) {
 	return c, nil
 }
 
-// applyToml applies termiu.toml keys found in ./terminu.toml or $TU_DATA_DIR/terminu.toml.
+// applyToml applies terminu.toml keys found in ./terminu.toml or $TU_DATA_DIR/terminu.toml.
 // Minimal parser: [section] headers + key = "value" (env stays the primary surface).
 // The search path resolves TU_DATA_DIR from the environment directly —
 // data.dir can't be set by a file it still has to be found at.

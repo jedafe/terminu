@@ -3,6 +3,7 @@
 package session
 
 import (
+	"fmt"
 	"context"
 	"errors"
 	"io"
@@ -584,9 +585,23 @@ func (s *ptySession) persistScrollback() {
 		return
 	}
 	defer func() { _ = f.Close() }()
+	// Sidecar records each chunk's original ring seq + length — dead
+	// replay re-frames the flat byte stream under the seqs the client
+	// dedups by, so a live-attach-then-death reconnect skips exactly the
+	// frames it already rendered (§03 resync contract).
+	side, err := os.OpenFile(path+".seq", os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		slog.Warn("scrollback seq persist open", "session", s.rec.ID, "err", err)
+		return
+	}
+	defer func() { _ = side.Close() }()
 	for _, c := range chunks {
 		if _, err := f.Write(c.data); err != nil {
 			slog.Warn("scrollback persist write", "session", s.rec.ID, "err", err)
+			return
+		}
+		if _, err := fmt.Fprintf(side, "%d %d\n", c.seq, len(c.data)); err != nil {
+			slog.Warn("scrollback seq persist write", "session", s.rec.ID, "err", err)
 			return
 		}
 	}
