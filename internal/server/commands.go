@@ -21,8 +21,8 @@ import (
 )
 
 // systemPrincipal is the audit actor for daemon-initiated execution —
-// gate-driven slash probes have no HTTP request behind them.
-var systemPrincipal = &auth.Principal{Username: "system", Role: "admin"}
+// canonical definition lives in auth (shared with pin probes).
+var systemPrincipal = auth.SystemPrincipal
 
 // slashProbeInterval throttles the per-app probe exec — screen and
 // dir evidence refresh every gate cycle, a subprocess does not.
@@ -83,21 +83,16 @@ func (s *Server) slashDetect(sessionID, app, cwd string, lines []string) {
 			Actor: systemPrincipal, Action: "command.slash_probe", Target: "local",
 			Argv: append([]string{app}, pargv...), Risk: broker.RiskControlled,
 		}
-		if s.br.Check(op) == nil {
+		// ADR-004 chokepoint: check → probe → audit in one call.
+		_ = s.br.Execute(context.Background(), op, func() error {
 			probed, perr := s.reg.ProbeSlash(context.Background(), app, cwd)
 			for name, desc := range probed {
 				if _, ok := cmds[name]; !ok {
 					cmds[name] = desc
 				}
 			}
-			// Honest result: a binary that never ran or output that
-			// never parsed is an audit failure, not a silent "ok".
-			if perr != nil {
-				_ = s.br.Audit(context.Background(), op, "error")
-			} else {
-				_ = s.br.Audit(context.Background(), op, "ok")
-			}
-		}
+			return perr
+		})
 	}
 	if changed, err := s.reg.DiscoverSlash(context.Background(), app, cmds); err == nil && changed {
 		// The set grew/shrank — push so an open commands view
@@ -267,19 +262,15 @@ func (s *Server) commandContext(w http.ResponseWriter, r *http.Request) {
 				Actor: principal(r), Action: "command.slash_probe", Target: "local",
 				Argv: append([]string{detectApp}, pargv...), Risk: broker.RiskControlled,
 			}
-			if s.br.Check(op) == nil {
+			_ = s.br.Execute(r.Context(), op, func() error {
 				probed, perr := s.reg.ProbeSlash(r.Context(), detectApp, cwd)
 				for name, desc := range probed {
 					if _, ok := cmds[name]; !ok {
 						cmds[name] = desc
 					}
 				}
-				if perr != nil {
-					_ = s.br.Audit(r.Context(), op, "error")
-				} else {
-					_ = s.br.Audit(r.Context(), op, "ok")
-				}
-			}
+				return perr
+			})
 		}
 		if changed, derr := s.reg.DiscoverSlash(r.Context(), detectApp, cmds); derr == nil && changed {
 			ms = s.reg.Context(procs, cwd)
@@ -332,15 +323,12 @@ func (s *Server) discovered(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 403, "action_restricted", "role may not run discovery")
 		return
 	}
-	ms, err := s.reg.Discover(r.Context(), exe)
-	res := "ok"
-	if err != nil {
-		res = "error"
-	}
-	if aerr := s.br.Audit(r.Context(), op, res); aerr != nil {
-		s.internalErr(w, aerr)
-		return
-	}
+	var ms []*registry.Manifest
+	err := s.br.Execute(r.Context(), op, func() error {
+		var derr error
+		ms, derr = s.reg.Discover(r.Context(), exe)
+		return derr
+	})
 	if err != nil {
 		if errors.Is(err, registry.ErrInvalidManifest) {
 			writeErr(w, 400, "invalid_manifest", "invalid tool name")

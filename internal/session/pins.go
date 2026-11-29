@@ -29,10 +29,11 @@ type pinStore struct {
 	q *gen.Queries
 
 	mu     sync.Mutex
-	status map[string]string // tool -> verified|unverified|unknown
-	probed map[string]bool   // tool -> probe already attempted this run
-	seen   map[string]string // tool -> last seen_version
-	cstr   map[string]string // tool -> declared constraint
+	status map[string]string          // tool -> verified|unverified|unknown
+	probed map[string]bool            // tool -> probe already attempted this run
+	seen   map[string]string          // tool -> last seen_version
+	cstr   map[string]string          // tool -> declared constraint
+	audit  func(tool string, ok bool) // broker hook — every probe writes a row
 }
 
 func newPinStore(q *gen.Queries) *pinStore {
@@ -104,6 +105,9 @@ func (p *pinStore) Probe(tool string, done func(string)) {
 	p.mu.Unlock()
 	go func() {
 		ver := probeVersion(tool)
+		if p.audit != nil {
+			p.audit(tool, ver != "")
+		}
 		st := adapter.PinUnknown
 		if ver != "" {
 			st = adapter.PinStatus(p.cstr[tool], ver)

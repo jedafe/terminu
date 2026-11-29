@@ -20,6 +20,8 @@ import (
 	"time"
 
 	"github.com/jedafe/terminu/internal/adapter"
+	"github.com/jedafe/terminu/internal/auth"
+	"github.com/jedafe/terminu/internal/broker"
 	"github.com/jedafe/terminu/internal/config"
 	"github.com/jedafe/terminu/internal/db/gen"
 	"github.com/jedafe/terminu/internal/domain"
@@ -532,6 +534,26 @@ func (m *Manager) SessionContext(id string) (procs []string, cwd, tool, pinStatu
 		procs = append(procs, tool)
 	}
 	return procs, cwd, tool, m.pins.Status(tool), nil
+}
+
+// SetBroker wires the pin-probe audit hook — version probes are
+// daemon-initiated privileged execution and must not run unaudited
+// (ADR-004). The system principal owns the rows; result is honest
+// (error when no version came back).
+func (m *Manager) SetBroker(br *broker.Broker) {
+	m.pins.audit = func(tool string, ok bool) {
+		res := "ok"
+		if !ok {
+			res = "error"
+		}
+		op := broker.Op{
+			Actor: auth.SystemPrincipal, Action: "adapter.pin_probe", Target: "local",
+			Argv: []string{tool, "--version"}, Risk: broker.RiskInformational,
+		}
+		if err := br.Audit(context.Background(), op, res); err != nil {
+			slog.Warn("pin probe audit write failed", "tool", tool, "err", err)
+		}
+	}
 }
 
 // SetSlashDetect installs the server's slash-command detector — the

@@ -9,6 +9,8 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"regexp"
+	"strings"
 
 	"github.com/jedafe/terminu/internal/auth"
 	"github.com/jedafe/terminu/internal/db/gen"
@@ -69,24 +71,64 @@ func (b *Broker) Check(op Op) error {
 	return ErrRestricted
 }
 
+// Execute is the ADR-004 chokepoint: policy check → run → audit, one
+// call, impossible to skip a stage. fn is the op's mechanics; its error
+// becomes the audit result. Audit failure fails the op loudly — no
+// silent privileged actions.
+func (b *Broker) Execute(ctx context.Context, op Op, fn func() error) error {
+	if err := b.Check(op); err != nil {
+		return err
+	}
+	runErr := fn()
+	res := "ok"
+	if runErr != nil {
+		res = "error"
+	}
+	if aerr := b.Audit(ctx, op, res); aerr != nil {
+		return errors.Join(runErr, aerr)
+	}
+	return runErr
+}
+
 // Audit appends the op + result — write failure fails the op (no silent
 // privileged actions, ADR-004).
 func (b *Broker) Audit(ctx context.Context, op Op, result string) error {
-	argv := ""
-	for i, a := range op.Argv {
-		if i > 0 {
-			argv += " "
-		}
-		argv += a
-	}
+	argv := strings.Join(redactArgv(op.Argv), " ")
 	var uid sql.NullInt64
 	actor := "anonymous"
 	if op.Actor != nil {
 		actor = op.Actor.Username
-		uid = sql.NullInt64{Int64: op.Actor.UserID, Valid: true}
+		// The system principal (UserID 0) is no user row — NULL, not a
+		// dangling FK-ish zero.
+		if op.Actor.UserID != 0 {
+			uid = sql.NullInt64{Int64: op.Actor.UserID, Valid: true}
+		}
 	}
 	return b.q.WriteAudit(ctx, gen.WriteAuditParams{
 		Actor: actor, ActorID: uid,
 		Action: op.Action, Target: op.Target, Argv: argv, Result: result,
 	})
+}
+
+// secretKeyRe matches argv tokens that conventionally carry credentials —
+// audit is forever; the secret itself never belongs in it.
+var secretKeyRe = regexp.MustCompile(`(?i)(token|secret|passwd|password|api[-_]?key|credential|auth)`)
+
+// redactArgv scrubs credential values before the audit row: --token X
+// keeps the flag but drops X; KEY=value assignments whose key matches
+// redact to KEY=[redacted]. Structured argv stays structured — only the
+// secret value is masked.
+func redactArgv(argv []string) []string {
+	out := make([]string, len(argv))
+	copy(out, argv)
+	for i, a := range out {
+		if k, _, ok := strings.Cut(a, "="); ok && secretKeyRe.MatchString(k) {
+			out[i] = k + "=[redacted]"
+			continue
+		}
+		if strings.HasPrefix(a, "-") && secretKeyRe.MatchString(strings.TrimLeft(a, "-")) && i+1 < len(out) {
+			out[i+1] = "[redacted]"
+		}
+	}
+	return out
 }

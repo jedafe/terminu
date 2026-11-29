@@ -49,6 +49,7 @@ func New(cfg *config.Config, q *gen.Queries, a *auth.Service, b *broker.Broker, 
 	// §04: slash detection rides gate events — a rendered /-menu lands
 	// in the store without waiting for a context fetch.
 	m.SetSlashDetect(s.slashDetect)
+	m.SetBroker(b)
 	s.routes()
 	return s
 }

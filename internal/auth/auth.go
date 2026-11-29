@@ -194,3 +194,8 @@ func ClearCookie(w http.ResponseWriter) {
 		Name: CookieName, Value: "", Path: "/", MaxAge: -1,
 	})
 }
+
+// SystemPrincipal is the audit actor for daemon-initiated execution —
+// gate-driven probes have no HTTP request behind them. UserID 0 is no
+// user row; audit stores NULL for it.
+var SystemPrincipal = &Principal{Username: "system", Role: "admin"}
