@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
-	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -41,6 +40,18 @@ type Server struct {
 	// list exec per app per slashProbeInterval.
 	probeMu sync.Mutex
 	probeAt map[string]time.Time
+
+	// trustOnce/trust lazily parse TU_TRUSTED_PROXY — tests construct
+	// Server as a struct literal, so parsing can't live only in New.
+	trustOnce sync.Once
+	trust     *proxyTrust
+}
+
+func (s *Server) proxyTrust() *proxyTrust {
+	s.trustOnce.Do(func() {
+		s.trust = parseProxyTrust(s.cfg.TrustedProxy)
+	})
+	return s.trust
 }
 
 func New(cfg *config.Config, q *gen.Queries, a *auth.Service, b *broker.Broker, m *session.Manager, bus *session.EventBus, reg *registry.Registry) *Server {
@@ -252,10 +263,11 @@ func (t *loginThrottle) fail(key string) {
 }
 
 func (s *Server) login(w http.ResponseWriter, r *http.Request) {
-	ip, _, _ := net.SplitHostPort(r.RemoteAddr)
-	if ip == "" {
-		ip = r.RemoteAddr
-	}
+	// Same trusted-proxy keying as the rate tiers — behind the shared
+	// reverse proxy RemoteAddr is the proxy, so the flood backstop would
+	// otherwise lock every user out over one attacker (or a few innocent
+	// fat-fingered logins aggregating into one bucket).
+	ip := clientIP(r, s.proxyTrust())
 	var body struct {
 		Username string `json:"username"`
 		Password string `json:"password"`

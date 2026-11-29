@@ -7,6 +7,7 @@ package server
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net/http"
 	"os"
 	"strconv"
@@ -229,7 +230,11 @@ func (s *Server) commandContext(w http.ResponseWriter, r *http.Request) {
 				if derr != nil {
 					res = "error"
 				}
-				_ = s.br.Audit(r.Context(), op, res)
+				// The exec already happened — the row can't gate it —
+				// but a lost audit write is never silent.
+				if aerr := s.br.Audit(r.Context(), op, res); aerr != nil {
+					slog.Error("audit write failed", "action", op.Action, "err", aerr)
+				}
 			}
 			if derr == nil && len(dms) > 0 {
 				ms = s.reg.Context(procs, cwd)

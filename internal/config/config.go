@@ -48,6 +48,7 @@ type Config struct {
 	// Rate tiers (§10) — per-IP fixed-window limits. The terminal data
 	// plane (ws input/output) is never rate-limited below usability.
 	RateReadPerMin   int
+	TrustedProxy     string
 	RateMutatePerMin int
 }
 
@@ -135,6 +136,7 @@ func Load() (*Config, error) {
 	c.WSMaxFrameKB = getint("TU_WS_MAX_FRAME_KB", c.WSMaxFrameKB)
 	c.RateReadPerMin = getint("TU_RATE_READ_PER_MIN", c.RateReadPerMin)
 	c.RateMutatePerMin = getint("TU_RATE_MUTATE_PER_MIN", c.RateMutatePerMin)
+	c.TrustedProxy = getenv("TU_TRUSTED_PROXY", c.TrustedProxy)
 	c.WSCompression = getenv("TU_WS_COMPRESSION", c.WSCompression)
 	c.WebDevPort = getint("TU_WEB_DEV_PORT", c.WebDevPort)
 
