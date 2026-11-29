@@ -253,6 +253,26 @@ func (q *Queries) MarkLiveSessionsEnded(ctx context.Context) error {
 	return err
 }
 
+const setSessionToolIfEmpty = `-- name: SetSessionToolIfEmpty :exec
+MIT 20;
+
+UPDATE sessions SET tool = ? WHERE id = ? AND
+`
+
+type SetSessionToolIfEmptyParams struct {
+	Tool string `json:"tool"`
+	ID   string `json:"id"`
+}
+
+// Detection-bound agents claim the row's tool on first bind — prebound
+// launch-profile tools win (the guard), and the row keeps its first
+// agent even if fg later moves on: the registry tail asks "was this an
+// agent session", not "which agent ran last".
+func (q *Queries) SetSessionToolIfEmpty(ctx context.Context, arg SetSessionToolIfEmptyParams) error {
+	_, err := q.db.ExecContext(ctx, setSessionToolIfEmpty, arg.Tool, arg.ID)
+	return err
+}
+
 const updateSessionDetached = `-- name: UpdateSessionDetached :exec
 UPDATE sessions SET detached_at = ? WHERE id = ?
 `

@@ -57,3 +57,10 @@ FROM sessions
 WHERE tool != '' AND state IN ('done','error')
   AND ended_at > strftime('%Y-%m-%dT%H:%M:%fZ','now','-1 hour')
 ORDER BY ended_at DESC LIMIT 20;
+
+-- name: SetSessionToolIfEmpty :exec
+-- Detection-bound agents claim the row's tool on first bind — prebound
+-- launch-profile tools win (the guard), and the row keeps its first
+-- agent even if fg later moves on: the registry tail asks "was this an
+-- agent session", not "which agent ran last".
+UPDATE sessions SET tool = ? WHERE id = ? AND tool = '';

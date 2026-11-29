@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/jedafe/terminu/internal/adapter"
+	"github.com/jedafe/terminu/internal/db/gen"
 	"github.com/jedafe/terminu/internal/domain"
 	"github.com/jedafe/terminu/internal/gate"
 	"github.com/jedafe/terminu/internal/proc"
@@ -140,6 +141,17 @@ func (r *registry) handle(s *ptySession, e gate.Event, ctx *adapter.SessionCtx) 
 	if fg.PID != 0 && !fg.Same(b.fg) {
 		b.fg = fg
 		b.ad = r.match(fg) // process change → rebind adapter slot
+		// Persist the bind: /api/agents' terminal tail reads the row
+		// (the in-memory binding dies with the session), so a detected
+		// agent that was never profile-launched would otherwise vanish
+		// from the registry the moment it exits.
+		if b.ad != nil {
+			tool := b.ad.Pin().Tool
+			go func(id string) {
+				_ = r.m.q.SetSessionToolIfEmpty(context.Background(),
+					gen.SetSessionToolIfEmptyParams{Tool: tool, ID: id})
+			}(s.rec.ID)
+		}
 	}
 	ad := b.ad
 	b.mu.Unlock()
