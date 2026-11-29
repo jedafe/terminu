@@ -27,7 +27,7 @@ UPDATE sessions SET name = ? WHERE id = ?;
 
 -- name: MarkLiveSessionsEnded :exec
 UPDATE sessions SET state = 'ended', ended_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
-WHERE state IN ('starting','working','waiting-for-input','detached','undetectable');
+WHERE state IN ('starting','working','waiting-for-input','undetectable');
 
 -- name: DeleteSession :exec
 DELETE FROM sessions WHERE id = ?;

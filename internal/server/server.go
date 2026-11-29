@@ -324,9 +324,13 @@ func (s *Server) spawnSession(w http.ResponseWriter, r *http.Request) {
 	// The catalog contract here is {target, cwd, shell} — Argv/Env on
 	// SpawnRequest are Go-level surfaces for profile launch, which
 	// reaches Spawn through its own brokered route (audited with the
-	// real argv). Honoring them on this route would spawn arbitrary
-	// commands whose audit row logs only shell+cwd — drop them.
-	req.Argv, req.Env = nil, nil
+	// real argv). Honoring them here would spawn arbitrary commands
+	// whose audit row logs only shell+cwd — refuse loudly rather than
+	// silently dropping client intent.
+	if len(req.Argv) > 0 || len(req.Env) > 0 {
+		writeErr(w, 400, "bad_request", "argv/env are not accepted on this route — use launch profiles")
+		return
+	}
 	if req.Cols < 0 || req.Cols > maxSpawnCols || req.Rows < 0 || req.Rows > maxSpawnRows ||
 		len(req.Name) > maxSpawnName || len(req.Cwd) > maxSpawnField ||
 		len(req.Shell) > maxSpawnShort || len(req.Target) > maxSpawnShort {

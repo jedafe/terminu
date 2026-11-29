@@ -245,7 +245,7 @@ func (q *Queries) LogSessionState(ctx context.Context, arg LogSessionStateParams
 
 const markLiveSessionsEnded = `-- name: MarkLiveSessionsEnded :exec
 UPDATE sessions SET state = 'ended', ended_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
-WHERE state IN ('starting','working','waiting-for-input','detached','undetectable')
+WHERE state IN ('starting','working','waiting-for-input','undetectable')
 `
 
 func (q *Queries) MarkLiveSessionsEnded(ctx context.Context) error {
