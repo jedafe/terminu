@@ -33,6 +33,18 @@
 	// for terminals without kitty keyboard protocol (it shows an
 	// "Alt+Enter for multiline prompts" tip on non-kitty terminals;
 	// xterm.js is one). Shift+Enter's CSI-u only exists under kitty.
+	// §02 Fn page: F1–F12 live behind a page toggle — TUIs bind them
+	// (htop F10 quit, mc F-keys, terminal multiplexers). CSI/SS3 forms
+	// match xterm's own function-key encoding.
+	let fnPage = $state(false);
+	const fnKeys: { label: string; seq: string }[] = [
+		{ label: 'F1', seq: '\x1bOP' }, { label: 'F2', seq: '\x1bOQ' },
+		{ label: 'F3', seq: '\x1bOR' }, { label: 'F4', seq: '\x1bOS' },
+		{ label: 'F5', seq: '\x1b[15~' }, { label: 'F6', seq: '\x1b[17~' },
+		{ label: 'F7', seq: '\x1b[18~' }, { label: 'F8', seq: '\x1b[19~' },
+		{ label: 'F9', seq: '\x1b[20~' }, { label: 'F10', seq: '\x1b[21~' },
+		{ label: 'F11', seq: '\x1b[23~' }, { label: 'F12', seq: '\x1b[24~' }
+	];
 	const keys: { label: string; seq: string; wide?: boolean }[] = [
 		{ label: 'Esc', seq: '\x1b' },
 		{ label: '⏎', seq: '\x1b\r' },
@@ -71,7 +83,14 @@
 	<button class="k mod" class:armed={$kbdMods.ctrl} onpointerdown={(e) => e.preventDefault()} onclick={() => toggle('ctrl')}>Ctrl</button>
 	<button class="k mod" class:armed={$kbdMods.shift} onpointerdown={(e) => e.preventDefault()} onclick={() => toggle('shift')}>Shift</button>
 	<button class="k mod" class:armed={$kbdMods.alt} onpointerdown={(e) => e.preventDefault()} onclick={() => toggle('alt')}>Alt</button>
-	{#each keys as k}
+	<button
+		class="k mod"
+		class:armed={fnPage}
+		title="function keys"
+		onpointerdown={(e) => e.preventDefault()}
+		onclick={() => (fnPage = !fnPage)}>Fn</button
+	>
+	{#each fnPage ? fnKeys : keys as k}
 		<button class="k" onpointerdown={(e) => e.preventDefault()} onclick={() => fire(k.seq)}
 			>{k.label}</button
 		>

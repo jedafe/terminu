@@ -135,6 +135,7 @@
 				try {
 					const text = atob(payload);
 					void navigator.clipboard?.writeText(text);
+					window.dispatchEvent(new CustomEvent('clipboard.copy', { detail: { source: 'osc52' } }));
 					toast('copied to clipboard');
 				} catch {
 					/* not base64 — ignore */
@@ -230,6 +231,7 @@
 	let touchSel = false;
 	let selDown: { x: number; y: number } | null = null;
 	let selLive = false;
+	let lastAutoCopy = '';
 	// The armed-select path exists for touch — a mouse already has
 	// Shift+drag. Gate the menu item on a real touch capability.
 	const canTouch =
@@ -466,6 +468,20 @@
 		// lpPt surviving to pointerup = press shorter than LP_MS with no
 		// move (long-press and scroll both clear it first).
 		el.addEventListener('pointerup', (e) => {
+			// Select-to-copy (§02): a completed highlight copies itself.
+			// Guarded on TUI mouse ownership — while an app holds the
+			// mouse, drags are input, not selection. Copy only fresh
+			// selections so clicking with an existing highlight doesn't
+			// spam the clipboard.
+			if (!tuiMouse() && term?.hasSelection()) {
+				const sel = term.getSelection();
+				if (sel && sel !== lastAutoCopy) {
+					lastAutoCopy = sel;
+					void navigator.clipboard?.writeText(sel).then(() => {
+						window.dispatchEvent(new CustomEvent('clipboard.copy', { detail: { source: 'select' } }));
+					});
+				}
+			}
 			if (e.pointerType === 'touch' && lpPt && Date.now() - lpAt < LP_MS) tap();
 			if (pullStart >= 0) {
 				onpullrelease?.(e.clientY - pullStart);

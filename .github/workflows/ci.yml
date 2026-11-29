@@ -1,0 +1,48 @@
+# Ref: .teos/roadmaps/ROADMAP-V1.md 0.05 — CI gates. Every merge must be
+# gofmt/vet/test clean, fixture-green, svelte-check clean, and build.
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: gofmt
+        run: test -z "$(gofmt -l cmd internal)"
+      - name: go vet
+        run: go vet ./...
+      - name: go test (adapter fixtures ride the suite)
+        run: go test ./...
+      - name: race-critical packages
+        run: go test -race ./internal/session ./internal/server ./internal/gate ./internal/screen ./internal/adapter
+      - name: build
+        run: go build ./...
+
+  frontend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - uses: oven-sh/setup-bun@v2
+      - name: install
+        working-directory: apps/web
+        run: bun install --frozen-lockfile
+      - name: svelte-check
+        working-directory: apps/web
+        run: bun run check
+      - name: bun test
+        working-directory: apps/web
+        run: bun test
+      - name: build
+        working-directory: apps/web
+        run: bun run build
