@@ -140,6 +140,13 @@ func scanSource(t *testing.T, root string) {
 			return rerr
 		}
 		for i, line := range strings.Split(string(data), "\n") {
+			// cmd/tu-capture is a standalone operator utility: it records
+			// OTHER programs' PTYs into fixture transcripts — it never
+			// touches a terminu session PTY, so the ownership invariant
+			// (no UI path writes session PTYs) doesn't apply to it.
+			if strings.HasPrefix(rel, "cmd/tu-capture/") {
+				break
+			}
 			if !strings.HasPrefix(rel, sessionOK) {
 				if masterWrite.MatchString(line) {
 					t.Errorf("%s:%d: PTY master write outside internal/session: %s", rel, i+1, strings.TrimSpace(line))

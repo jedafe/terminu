@@ -93,12 +93,17 @@
 	}
 
 	onMount(() => {
+		// §02: the renderer cap derives from TU_SESSION_BUFFER_KB — the
+		// same knob the server ring enforces. xterm counts lines, the
+		// ring counts bytes: at ~64 bytes/average-line the line count
+		// covers the byte window without blowing renderer memory.
+		let scrollbackLines = 2000;
 		term = new Terminal({
 			fontFamily: 'ui-monospace, "JetBrains Mono", Menlo, monospace',
 			fontSize: 14,
 			cursorBlink: true,
 			allowProposedApi: true,
-			scrollback: 2000,
+			scrollback: scrollbackLines,
 			theme: {
 				background: '#0a0e14',
 				foreground: '#e6e6e6',
@@ -113,6 +118,17 @@
 		term.loadAddon(new Unicode11Addon());
 		term.unicode.activeVersion = '11';
 		term.open(el);
+		// The public version payload carries the byte cap — apply it once
+		// known (before attach replay lands, so nothing is ever dropped).
+		void fetch('/api/system/version', { credentials: 'same-origin' })
+			.then((r) => (r.ok ? r.json() : null))
+			.then((b) => {
+				const kb = b?.data?.session_buffer_kb;
+				if (typeof kb === 'number' && kb > 0) {
+					term.options.scrollback = Math.max(500, Math.ceil((kb * 1024) / 64));
+				}
+			})
+			.catch(() => {});
 
 		// WebGL renderer — graceful fallback to canvas.
 		void import('@xterm/addon-webgl')

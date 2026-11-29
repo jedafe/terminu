@@ -190,6 +190,9 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 func (s *Server) version(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{
 		"version": Version, "sessions_live": len(mustList(s.mgr)),
+		// §02: the renderer's scrollback cap derives from the same knob
+		// the server ring enforces — one limit, two representations.
+		"session_buffer_kb": s.cfg.SessionBufferKB,
 	})
 }
 

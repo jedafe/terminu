@@ -161,15 +161,29 @@ export function subscribeEvents(
 	const open = () => {
 		if (closed) return;
 		ws = new WebSocket(`${proto}://${location.host}/ws/events`);
+		// The bus drops frames for lagging subscribers with no replay —
+		// seq is the only loss signal. A gap means unknown state was
+		// missed: treat it like a reconnect and refetch everything.
+		let lastSeq = 0;
 		ws.onmessage = (e) => {
 			try {
-				onEvent(JSON.parse(e.data));
+				const msg = JSON.parse(e.data);
+				if (typeof msg.seq === 'number' && msg.seq > 0) {
+					if (lastSeq > 0 && msg.seq > lastSeq + 1) {
+						lastSeq = msg.seq;
+						onOpen?.(); // gap — full catch-up, then apply the frame
+					} else {
+						lastSeq = msg.seq;
+					}
+				}
+				onEvent(msg);
 			} catch {
 				/* bad frame */
 			}
 		};
 		ws.onopen = () => {
 			tries = 0;
+			lastSeq = 0; // fresh socket — refetch below is the catch-up
 			onOpen?.();
 		};
 		ws.onclose = () => setTimeout(open, BACKOFF[Math.min(tries++, BACKOFF.length - 1)]);

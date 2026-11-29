@@ -14,7 +14,11 @@ import (
 // agent.state carries the detection fields; alert carries Level +
 // Transition.
 type Event struct {
-	Type      string          `json:"type"`
+	Type string `json:"type"`
+	// Seq is the bus-wide monotonic sequence — the events socket has no
+	// replay channel and slow subscribers drop frames, so a gap in seq
+	// is the client's only loss signal (it triggers a full refetch).
+	Seq       uint64          `json:"seq,omitempty"`
 	SessionID string          `json:"session_id,omitempty"`
 	Session   *domain.Session `json:"session,omitempty"`
 
@@ -37,10 +41,11 @@ type Event struct {
 type EventBus struct {
 	mu   sync.Mutex
 	subs map[chan Event]struct{}
+	next uint64
 }
 
 func NewEventBus() *EventBus {
-	return &EventBus{subs: map[chan Event]struct{}{}}
+	return &EventBus{subs: map[chan Event]struct{}{}, next: 1}
 }
 
 func (b *EventBus) Sub() chan Event {
@@ -61,6 +66,8 @@ func (b *EventBus) Unsub(c chan Event) {
 func (b *EventBus) Pub(e Event) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	e.Seq = b.next
+	b.next++
 	for c := range b.subs {
 		select {
 		case c <- e:
