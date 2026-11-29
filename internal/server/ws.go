@@ -72,6 +72,25 @@ type promptClearMsg struct {
 // bounds revoked-session writes without a DB read per keystroke.
 const wsAuthzCadence = 10 * time.Second
 
+// compressionMode maps TU_WS_COMPRESSION onto the library's negotiation
+// modes. `message` (no context takeover) is the default: resync replay
+// frames are large enough to compress well per-message, the flate writer
+// comes from a sync.Pool instead of a fixed ~1.2 MB per connection
+// (context takeover), and frames under the 512-byte threshold pass
+// uncompressed — interactive echo never pays for compression. Unknown
+// values disable: direct struct construction in tests bypasses Load's
+// validation, and uncompressed is always correct.
+func compressionMode(cfg string) websocket.CompressionMode {
+	switch cfg {
+	case "message":
+		return websocket.CompressionNoContextTakeover
+	case "context":
+		return websocket.CompressionContextTakeover
+	default:
+		return websocket.CompressionDisabled
+	}
+}
+
 // sendStateFrames maps one detection transition onto the catalog frames:
 // always `state`; `prompt` when a prompt is present; `prompt_clear` when
 // the previously shown prompt is gone. Returns the open-prompt region.
@@ -123,7 +142,7 @@ func (s *Server) wsSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	c, err := websocket.Accept(w, r, &websocket.AcceptOptions{
-		CompressionMode: websocket.CompressionDisabled,
+		CompressionMode: compressionMode(s.cfg.WSCompression),
 	})
 	if err != nil {
 		return
@@ -276,7 +295,7 @@ func (s *Server) wsDead(w http.ResponseWriter, r *http.Request, rec *domain.Sess
 		return
 	}
 	c, err := websocket.Accept(w, r, &websocket.AcceptOptions{
-		CompressionMode: websocket.CompressionDisabled,
+		CompressionMode: compressionMode(s.cfg.WSCompression),
 	})
 	if err != nil {
 		return
@@ -341,7 +360,9 @@ func (s *Server) wsEvents(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 403, "ws_upgrade_failed", "origin not allowed")
 		return
 	}
-	c, err := websocket.Accept(w, r, nil)
+	c, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+		CompressionMode: compressionMode(s.cfg.WSCompression),
+	})
 	if err != nil {
 		return
 	}

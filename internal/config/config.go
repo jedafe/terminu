@@ -43,6 +43,7 @@ type Config struct {
 	LogLevel           string
 	SecretsKey         string
 	WSMaxFrameKB       int
+	WSCompression      string // off | message | context — permessage-deflate mode
 	WebDevPort         int
 }
 
@@ -88,6 +89,7 @@ func Load() (*Config, error) {
 		LocalTargetMode:    "container",
 		LogLevel:           "info",
 		WSMaxFrameKB:       64,
+		WSCompression:      "message",
 		WebDevPort:         5173,
 	}
 	applyToml(c)
@@ -125,12 +127,18 @@ func Load() (*Config, error) {
 	c.LogLevel = getenv("TU_LOG_LEVEL", c.LogLevel)
 	c.SecretsKey = getenv("TU_SECRETS_KEY", c.SecretsKey)
 	c.WSMaxFrameKB = getint("TU_WS_MAX_FRAME_KB", c.WSMaxFrameKB)
+	c.WSCompression = getenv("TU_WS_COMPRESSION", c.WSCompression)
 	c.WebDevPort = getint("TU_WEB_DEV_PORT", c.WebDevPort)
 
 	switch c.LocalTargetMode {
 	case "host", "nsenter", "container":
 	default:
 		return nil, fmt.Errorf("TU_LOCAL_TARGET_MODE must be host|nsenter|container, got %q", c.LocalTargetMode)
+	}
+	switch c.WSCompression {
+	case "off", "message", "context":
+	default:
+		return nil, fmt.Errorf("TU_WS_COMPRESSION must be off|message|context, got %q", c.WSCompression)
 	}
 	if err := os.MkdirAll(c.DataDir, 0o750); err != nil {
 		return nil, err
@@ -238,6 +246,8 @@ func (c *Config) setToml(key, val string) {
 		c.SecretsKey = val
 	case "ws.max_frame_kb":
 		c.WSMaxFrameKB, _ = strconv.Atoi(val)
+	case "ws.compression":
+		c.WSCompression = val
 	case "web.dev_port":
 		c.WebDevPort, _ = strconv.Atoi(val)
 	}

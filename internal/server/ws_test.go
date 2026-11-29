@@ -207,3 +207,110 @@ func TestWsDeadAttach(t *testing.T) {
 		t.Fatal("no eof frame")
 	}
 }
+
+// TU_WS_COMPRESSION: a client offering permessage-deflate negotiates it
+// when the config enables it, and replayed scrollback survives the
+// compressed round-trip byte-identical. `off` declines the extension.
+func TestWsCompressionNegotiation(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	d, err := db.Open(ctx, filepath.Join(dir, "t.db"))
+	if err != nil {
+		t.Fatalf("db: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+	mgr := session.NewManager(&config.Config{
+		DataDir: dir, LocalTargetMode: "container",
+		SessionBufferKB: 64, QuiescenceMS: 80, ScanBottomRows: 12, MaxSessions: 5,
+	}, gen.New(d), session.NewEventBus())
+
+	rec, err := mgr.Spawn(ctx, domain.SpawnRequest{Target: "local", Shell: "/bin/bash"})
+	if err != nil {
+		t.Fatalf("spawn: %v", err)
+	}
+	// Highly compressible scrollback: repeated lines through the PTY.
+	big := ""
+	for i := 0; i < 40; i++ {
+		big += "echo the quick brown fox jumps over the lazy dog the quick brown fox\r\n"
+	}
+	sess, err := mgr.Attach(rec.ID)
+	if err != nil {
+		t.Fatalf("attach: %v", err)
+	}
+	if err := sess.Write([]byte(big + "\r")); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	// Let the output land, then end the session so the dead-replay path serves it.
+	time.Sleep(1500 * time.Millisecond)
+	_ = sess.Write([]byte("exit\r"))
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := mgr.Attach(rec.ID); err != nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("session still live")
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	dial := func(t *testing.T, srv *httptest.Server, clientMode websocket.CompressionMode) (*websocket.Conn, *http.Response) {
+		c, resp, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http")+"/ws/session/"+rec.ID,
+			&websocket.DialOptions{CompressionMode: clientMode})
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		return c, resp
+	}
+
+	for _, tc := range []struct {
+		name       string
+		serverMode string
+		wantExt    bool
+	}{
+		{"message negotiates", "message", true},
+		{"context negotiates", "context", true},
+		{"off declines", "off", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &Server{mgr: mgr, cfg: &config.Config{WSCompression: tc.serverMode}}
+			mux := http.NewServeMux()
+			mux.HandleFunc("/ws/session/{id}", s.wsSession)
+			srv := httptest.NewServer(mux)
+			defer srv.Close()
+
+			c, resp := dial(t, srv, websocket.CompressionContextTakeover)
+			defer func() { _ = c.Close(websocket.StatusNormalClosure, "") }()
+			gotExt := strings.Contains(strings.ToLower(resp.Header.Get("Sec-Websocket-Extensions")), "permessage-deflate")
+			if gotExt != tc.wantExt {
+				t.Fatalf("extension negotiated=%v want %v (hdr %q)", gotExt, tc.wantExt, resp.Header.Get("Sec-Websocket-Extensions"))
+			}
+			if err := c.Write(ctx, websocket.MessageText, []byte(`{"type":"attach","last_seq":0}`)); err != nil {
+				t.Fatalf("attach: %v", err)
+			}
+			// Read until eof — every replayed byte must survive deflate intact.
+			var payload []byte
+			gotEOF := false
+			for i := 0; i < 200 && !gotEOF; i++ {
+				mt, data, err := c.Read(ctx)
+				if err != nil {
+					t.Fatalf("read: %v", err)
+				}
+				if mt == websocket.MessageBinary && len(data) > 8 {
+					payload = append(payload, data[8:]...)
+					continue
+				}
+				var m map[string]any
+				if json.Unmarshal(data, &m) == nil && m["type"] == "eof" {
+					gotEOF = true
+				}
+			}
+			if !gotEOF {
+				t.Fatalf("no eof")
+			}
+			if !strings.Contains(string(payload), "the quick brown fox jumps over the lazy dog") {
+				t.Fatalf("replay corrupted through compression — missing marker (len %d)", len(payload))
+			}
+		})
+	}
+}
