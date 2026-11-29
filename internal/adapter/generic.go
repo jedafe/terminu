@@ -21,6 +21,15 @@ var g1Re = regexp.MustCompile(`(?:\(([yY])\)(?:es)?/\(([nN])\)(?:o)?|[\(\[]([yY]
 // g2Re matches a list item: "1. label", "2) label", "a. label", "B) label".
 var g2Re = regexp.MustCompile(`^\s*([0-9]+|[a-zA-Z])[.)]\s+\S`)
 
+// g2SelRe is selection chrome on a menu row — the cursor/highlight
+// glyphs TUI menus render on the active option.
+var g2SelRe = regexp.MustCompile(`^\s*[❯▶●◉*>]`)
+
+// g2AskRe is ask language in the line above the list — interrogatives
+// or selection verbs are what separate a question-with-options from a
+// printed numbered plan.
+var g2AskRe = regexp.MustCompile(`(?i)(\?\s*:?\s*$|\b(select|choose|pick|which|what|enter)\b)`)
+
 // DetectGeneric runs the tiers in spec order, first match wins; nil when
 // nothing matches — the caller decides the working/unknown fallback.
 func DetectGeneric(s *screen.Screen, ctx *SessionCtx) *StateMatch {
@@ -126,6 +135,21 @@ func detectG2(s *screen.Screen, ctx *SessionCtx) *StateMatch {
 				break
 			}
 		}
+	}
+	// §06 interactivity evidence: a bare list shape is output, not a
+	// menu — agents print numbered plans/todos constantly. A wait needs
+	// a selection marker on an item row or ask language in the title;
+	// absent both, this is a false positive and nil is the graceful
+	// answer (Rule 7).
+	marker := false
+	for _, y := range items {
+		if g2SelRe.MatchString(s.RowText(y)) {
+			marker = true
+			break
+		}
+	}
+	if !marker && !g2AskRe.MatchString(title) {
+		return nil
 	}
 	opts := make([]PromptOption, len(items))
 	for i, y := range items {

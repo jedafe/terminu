@@ -109,3 +109,15 @@ func TestFixtureG4Idle(t *testing.T) {
 		t.Fatalf("unknown never carries a prompt card: %+v", m.Prompt)
 	}
 }
+
+// §06 negative evidence: numbered plans/markdown are OUTPUT, not menus —
+// no selection marker, no ask language. The false-positive cost is a
+// wrong prompt card over a live session (Rule 7: nil is graceful).
+func TestFixtureG2NegativePlan(t *testing.T) {
+	for _, f := range []string{"fixtures/generic/g2neg/plan.cast", "fixtures/generic/g2neg/markdown.cast"} {
+		s := replay(t, f)
+		if m := DetectGeneric(s, ctx()); m != nil {
+			t.Errorf("%s: bare numbered list matched G2: %+v", f, m)
+		}
+	}
+}
