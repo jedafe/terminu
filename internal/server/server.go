@@ -53,7 +53,7 @@ func New(cfg *config.Config, q *gen.Queries, a *auth.Service, b *broker.Broker, 
 	return s
 }
 
-func (s *Server) Handler() http.Handler { return s.originMiddleware(s.mux) }
+func (s *Server) Handler() http.Handler { return s.rateLimitMiddleware(s.originMiddleware(s.mux)) }
 
 // originMiddleware enforces the TU_ALLOWED_ORIGINS contract on mutating
 // HTTP methods — the catalog scopes the allowlist to "WS/HTTP" but only
