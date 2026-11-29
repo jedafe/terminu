@@ -15,6 +15,8 @@ import (
 
 	"github.com/jedafe/terminu/internal/adapter"
 	"github.com/jedafe/terminu/internal/db/gen"
+	"github.com/jedafe/terminu/internal/hostctx"
+	cmdregistry "github.com/jedafe/terminu/internal/registry"
 )
 
 // pinProbeTimeout bounds one --version scrape.
@@ -127,7 +129,14 @@ var versionRe = regexp.MustCompile(`\d+\.\d+(?:\.\d+)?`)
 func probeVersion(tool string) string {
 	ctx, cancel := context.WithTimeout(context.Background(), pinProbeTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, tool, "--version")
+	// Host placement: agents install per-user, not on the daemon's
+	// PATH — resolve through the session user's bin dirs or every
+	// probe quietly fails and pins rot at "unknown".
+	exe := hostctx.LookupExe(tool, cmdregistry.UserBinDirs())
+	if exe == "" {
+		return ""
+	}
+	cmd := exec.CommandContext(ctx, exe, "--version")
 	env := make([]string, 0, len(os.Environ()))
 	for _, e := range os.Environ() {
 		if strings.HasPrefix(e, "TU_") {
@@ -139,7 +148,7 @@ func probeVersion(tool string) string {
 	out, err := cmd.Output()
 	if err != nil && len(out) == 0 {
 		// Some tools print the version on stderr or exit non-zero.
-		out, _ = exec.CommandContext(ctx, tool, "version").Output()
+		out, _ = exec.CommandContext(ctx, exe, "version").Output()
 	}
 	return versionRe.FindString(string(out))
 }

@@ -4,7 +4,6 @@
 package session
 
 import (
-	"strings"
 	"context"
 	"crypto/rand"
 	"database/sql"
@@ -16,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -327,7 +327,7 @@ func (m *Manager) ClearFinished(ctx context.Context) ([]string, error) {
 	}
 	for _, id := range ids {
 		_ = os.Remove(m.scrollbackPath(id))
-	_ = os.Remove(m.scrollbackPath(id) + ".seq")
+		_ = os.Remove(m.scrollbackPath(id) + ".seq")
 	}
 	return ids, nil
 }

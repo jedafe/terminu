@@ -12,6 +12,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/jedafe/terminu/internal/hostctx"
 )
 
 // appsScanInterval is the periodic inventory refresh — same class of
@@ -32,6 +34,11 @@ var extraBinDirs = []string{
 	"~/.local/share/mise/shims", "~/.local/share/pnpm",
 	"~/snap/bin", "/snap/bin",
 }
+
+// UserBinDirs are the per-user install spots scanned outside $PATH —
+// exported so exec-resolution callers (pin probes, slash probes) search
+// the same set the inventory does.
+func UserBinDirs() []string { return append([]string(nil), extraBinDirs...) }
 
 // AppEntry is one row of the apps inventory. Path is the first $PATH
 // dir that provides the binary (empty for registry-only applications);
@@ -65,7 +72,7 @@ func (r *Registry) ScanLoop(ctx context.Context) {
 // well-known per-user dirs, merged with every application the registry
 // knows. Cheap — one readdir per dir.
 func (r *Registry) RefreshApps() {
-	home, _ := os.UserHomeDir()
+	home := hostctx.Home()
 	seenDir := map[string]bool{}
 	var dirs []string
 	for _, d := range filepath.SplitList(os.Getenv("PATH")) {

@@ -15,6 +15,7 @@ import (
 
 	"github.com/jedafe/terminu/internal/auth"
 	"github.com/jedafe/terminu/internal/broker"
+	"github.com/jedafe/terminu/internal/hostctx"
 	"github.com/jedafe/terminu/internal/registry"
 	"github.com/jedafe/terminu/internal/session"
 )
@@ -37,7 +38,7 @@ func slashEvidence(app, cwd string, lines []string) map[string]string {
 	if registry.SlashDenied(app) {
 		return nil
 	}
-	home, _ := os.UserHomeDir()
+	home := hostctx.Home()
 	dirsExist := false
 	for _, d := range registry.SlashCommandDirs(app, home, cwd) {
 		if st, err := os.Stat(d); err == nil && st.IsDir() {
