@@ -1,0 +1,46 @@
+import { describe, expect, test } from 'bun:test';
+import { OscOutputProcessor } from './osc-output';
+
+const enc = new TextEncoder();
+const bytes = (s: string) => enc.encode(s);
+const text = (u: Uint8Array) => new TextDecoder().decode(u);
+const b64 = (s: string) => btoa(String.fromCharCode(...enc.encode(s)));
+
+describe('OscOutputProcessor', () => {
+	test('passes ordinary output through byte-for-byte', () => {
+		const p = new OscOutputProcessor();
+		const input = bytes('plain\x1b[31m red \x1b[0m\n');
+		const out = p.process(input);
+		expect(text(out.data)).toBe('plain\x1b[31m red \x1b[0m\n');
+		expect(out.copies).toEqual([]);
+	});
+
+	test('extracts OSC52 copy payloads across chunk boundaries', () => {
+		const p = new OscOutputProcessor();
+		const payload = `before\x1b]52;c;${b64('hello ✓')}\x07after`;
+		const mid = 17;
+		const first = p.process(bytes(payload.slice(0, mid)));
+		const second = p.process(bytes(payload.slice(mid)));
+		expect(text(first.data) + text(second.data)).toBe('beforeafter');
+		expect([...first.copies, ...second.copies]).toEqual(['hello ✓']);
+	});
+
+	test('suppresses split color-report queries but not setter OSCs', () => {
+		const p = new OscOutputProcessor();
+		const query = '\x1b]10;?\x07';
+		const setter = '\x1b]10;#ffffff\x07';
+		const chunks = [`a${query.slice(0, 5)}`, `${query.slice(5)}${setter}z`];
+		const first = p.process(bytes(chunks[0]));
+		const second = p.process(bytes(chunks[1]));
+		expect(text(first.data) + text(second.data)).toBe(`a${setter}z`);
+		expect(first.copies).toEqual([]);
+		expect(second.copies).toEqual([]);
+	});
+
+	test('recognizes ST-terminated OSC sequences', () => {
+		const p = new OscOutputProcessor();
+		const out = p.process(bytes(`x\x1b]52;;${b64('copy')}\x1b\\y`));
+		expect(text(out.data)).toBe('xy');
+		expect(out.copies).toEqual(['copy']);
+	});
+});

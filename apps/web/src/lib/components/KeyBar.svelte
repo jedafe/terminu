@@ -29,10 +29,9 @@
 		disarmMods();
 	}
 
-	// ⏎ sends Alt+Enter (\x1b\r) — devin's documented multiline binding
-	// for terminals without kitty keyboard protocol (it shows an
-	// "Alt+Enter for multiline prompts" tip on non-kitty terminals;
-	// xterm.js is one). Shift+Enter's CSI-u only exists under kitty.
+	// ⏎ sends Alt+Enter (\x1b\r) — devin's documented multiline binding.
+	// The keybar bypasses renderer keyboard negotiation, so it uses the
+	// interoperable legacy form; Shift+Enter's CSI-u only exists under kitty.
 	// §02 Fn page: F1–F12 live behind a page toggle — TUIs bind them
 	// (htop F10 quit, mc F-keys, terminal multiplexers). CSI/SS3 forms
 	// match xterm's own function-key encoding.

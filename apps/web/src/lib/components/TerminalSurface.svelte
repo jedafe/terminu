@@ -1,15 +1,15 @@
-<!-- Ref: .teos/sections/11-web-ui.md — TerminalSurface: xterm.js surface,
+<!-- Ref: .teos/sections/11-frontend-shell.md — TerminalSurface: ghostty-web surface,
      one per pane; touch layer resolves TUI-mouse vs browser-selection. -->
 <script lang="ts">
 	import { onMount, onDestroy } from 'svelte';
 	import { get } from 'svelte/store';
-	import { Terminal } from '@xterm/xterm';
-	import { FitAddon } from '@xterm/addon-fit';
-	import { SearchAddon } from '@xterm/addon-search';
-	import { Unicode11Addon } from '@xterm/addon-unicode11';
+	import type { Terminal, FitAddon } from 'ghostty-web';
 	import { SessionClient, type PromptFrame } from '$lib/ws';
 	import { touchMode, kbdMods } from '$lib/stores';
-	import '@xterm/xterm/css/xterm.css';
+	import { loadGhostty } from '$lib/ghostty';
+	import { GHOSTTY_DISPOSE_CLEANUP } from '$lib/ghostty-cleanup';
+	import { OscOutputProcessor } from '$lib/osc-output';
+	import { findNextInBuffer } from '$lib/terminal-search';
 
 	let {
 		sessionId,
@@ -33,36 +33,57 @@
 	let term: Terminal;
 	let fit: FitAddon;
 	let client: SessionClient;
-	let search: SearchAddon;
 	let dead = $state(false);
 	let status = $state<'connecting' | 'live' | 'reconnecting' | 'dead'>('connecting');
 	let searchOpen = $state(false);
 	let searchQ = $state('');
 	let prompt = $state<PromptFrame | null>(null);
+	const output = new OscOutputProcessor();
+	let nativeMouseTracking: (() => boolean) | null = null;
+	let forceSelectGesture = false;
+	let searchHit: { line: number; column: number; width: number } | null = null;
+	let hitBox: { left: number; top: number; width: number; height: number } | null = $state(null);
 
-	// Custom scroll thumb — the native viewport scrollbar paints under the
-	// .xterm-screen canvas on every UA (canvas is a positioned sibling), so
-	// we hide it and render our own track/thumb above the canvas.
-	let vpEl: HTMLElement | null = null;
+	// Custom scroll thumb — ghostty's built-in canvas scrollbar is suppressed
+	// because this overlay already owns the touch-friendly terminal chrome.
 	let vshow = $state(false);
 	let vtop = $state(0);
 	let vheight = $state(0);
 
+	function scrollbackLength() {
+		if (!term) return 0;
+		return Math.max(0, term.buffer.active.length - term.rows);
+	}
+
+	// ghostty's viewportY is distance scrolled back from the bottom, not
+	// xterm's absolute top row. Convert once here; the thumb and search both
+	// think in absolute buffer rows.
+	function topLine() {
+		return Math.max(0, scrollbackLength() - Math.floor(term?.getViewportY() ?? 0));
+	}
+
+	function scrollToTopLine(line: number) {
+		const sb = scrollbackLength();
+		const top = Math.max(0, Math.min(sb, Math.floor(line)));
+		term?.scrollToLine(Math.max(0, sb - top));
+	}
+
 	function updateThumb() {
-		const b = term?.buffer.active;
-		if (!b || !vpEl) return;
-		const total = b.length;
+		if (!term || !el) return;
+		const total = term.buffer.active.length;
 		const vis = term.rows;
 		if (total <= vis) {
 			vshow = false;
 			return;
 		}
-		const track = vpEl.clientHeight;
+		const track = el.clientHeight;
+		if (!track) return;
 		const h = Math.max(24, (track * vis) / total);
-		const frac = b.viewportY / (total - vis);
+		const frac = topLine() / Math.max(1, total - vis);
 		vheight = h;
 		vtop = Math.min(track - h, Math.max(0, frac * (track - h)));
 		vshow = true;
+		positionSearchHit();
 	}
 
 	function vPointerDown(e: PointerEvent) {
@@ -76,9 +97,11 @@
 		}
 		const jump = (ev: PointerEvent) => {
 			const r = track.getBoundingClientRect();
-			if (!vpEl) return;
-			const frac = Math.min(1, Math.max(0, (ev.clientY - r.top - vheight / 2) / (r.height - vheight)));
-			vpEl.scrollTop = frac * (vpEl.scrollHeight - vpEl.clientHeight);
+			if (!term) return;
+			const total = term.buffer.active.length;
+			const frac = Math.min(1, Math.max(0, (ev.clientY - r.top - vheight / 2) / Math.max(1, r.height - vheight)));
+			scrollToTopLine(frac * Math.max(0, total - term.rows));
+			updateThumb();
 		};
 		jump(e);
 		const move = (ev: PointerEvent) => jump(ev);
@@ -93,129 +116,173 @@
 	}
 
 	onMount(() => {
-		// §02: the renderer cap derives from TU_SESSION_BUFFER_KB — the
-		// same knob the server ring enforces. xterm counts lines, the
-		// ring counts bytes: at ~64 bytes/average-line the line count
-		// covers the byte window without blowing renderer memory.
-		let scrollbackLines = 2000;
-		term = new Terminal({
-			fontFamily: 'ui-monospace, "JetBrains Mono", Menlo, monospace',
-			fontSize: 14,
-			cursorBlink: true,
-			allowProposedApi: true,
-			scrollback: scrollbackLines,
-			theme: {
-				background: '#0a0e14',
-				foreground: '#e6e6e6',
-				cursor: '#4cc9f0',
-				selectionBackground: '#264f78'
-			}
-		});
-		fit = new FitAddon();
-		search = new SearchAddon();
-		term.loadAddon(fit);
-		term.loadAddon(search);
-		term.loadAddon(new Unicode11Addon());
-		term.unicode.activeVersion = '11';
-		term.open(el);
-		// The public version payload carries the byte cap — apply it once
-		// known (before attach replay lands, so nothing is ever dropped).
-		void fetch('/api/system/version', { credentials: 'same-origin' })
-			.then((r) => (r.ok ? r.json() : null))
-			.then((b) => {
-				const kb = b?.data?.session_buffer_kb;
-				if (typeof kb === 'number' && kb > 0) {
-					term.options.scrollback = Math.max(500, Math.ceil((kb * 1024) / 64));
-				}
-			})
-			.catch(() => {});
+		let cancelled = false;
+		let ro: ResizeObserver | null = null;
 
-		// WebGL renderer — graceful fallback to canvas.
-		void import('@xterm/addon-webgl')
-			.then(({ WebglAddon }) => term.loadAddon(new WebglAddon()))
-			.catch(() => {
-				/* canvas fallback is fine */
+		void (async () => {
+			// §02: the renderer cap derives from TU_SESSION_BUFFER_KB — the
+			// same knob the server ring enforces. ghostty counts lines, the
+			// ring counts bytes: at ~64 bytes/average-line the line count
+			// covers the byte window without unbounded renderer growth.
+			const version = fetch('/api/system/version', { credentials: 'same-origin' })
+				.then((r) => (r.ok ? r.json() : null))
+				.then((b) => (typeof b?.data?.session_buffer_kb === 'number' ? b.data.session_buffer_kb : 0))
+				.catch(() => 0);
+			const [ghosttyWeb, kb] = await Promise.all([loadGhostty(), version]);
+			if (cancelled) return;
+			const { ghostty, Terminal, FitAddon } = ghosttyWeb;
+
+			const scrollbackLines = kb > 0 ? Math.max(500, Math.ceil((kb * 1024) / 64)) : 2000;
+			term = new Terminal({
+				ghostty,
+				fontFamily: 'ui-monospace, "JetBrains Mono", Menlo, monospace',
+				fontSize: 14,
+				cursorBlink: true,
+				scrollback: scrollbackLines,
+				// the prior renderer scrolled discontinuously; instant positioning also keeps
+				// the custom thumb and selection math exact on touch drags.
+				smoothScrollDuration: 0,
+				theme: {
+					background: '#0a0e14',
+					foreground: '#e6e6e6',
+					cursor: '#4cc9f0',
+					selectionBackground: '#264f78'
+				}
+			});
+			fit = new FitAddon();
+			term.loadAddon(fit);
+			// Disable the canvas scrollbar's invisible hit strip before open
+			// captures the method reference. Rendering is suppressed separately
+			// below; Terminu's wider touch overlay owns this edge.
+			(term as unknown as { handleMouseDown?: (e: MouseEvent) => void }).handleMouseDown = () => {};
+			// ghostty makes the container contenteditable for browser IME.
+			// Terminu deliberately routes touch typing through InputLine instead;
+			// on hoverless devices that attribute would steal/open the OS keyboard
+			// on every terminal tap. Desktop IME keeps the native path.
+			const touchPrimary = matchMedia('(hover: none)').matches;
+			if (touchPrimary) el.focus = () => {};
+			term.open(el);
+			if (touchPrimary) el.setAttribute('contenteditable', 'false');
+
+			// Terminu's select gesture is the mode-aware escape hatch. ghostty's
+			// input handler otherwise reports mouse input even during the
+			// synthetic force-select stream, so make mouse-tracking visibility
+			// conditional on no selection episode being armed/active.
+			if (term.wasmTerm) {
+				const wasm = term.wasmTerm as unknown as { hasMouseTracking: () => boolean };
+				const native = wasm.hasMouseTracking.bind(term.wasmTerm);
+				nativeMouseTracking = native;
+				wasm.hasMouseTracking = () => native() && !forceSelectActive();
+			}
+
+			// The canvas renderer's own scrollbar is chrome we replace below.
+			// showScrollbar is private upstream API, but contained here at the
+			// documented TerminalSurface swap boundary.
+			const chrome = term as unknown as { showScrollbar?: () => void; scrollbarOpacity?: number };
+			chrome.showScrollbar = () => {};
+			chrome.scrollbarOpacity = 0;
+
+			// ghostty's capture-phase wheel handler stops propagation before its
+			// mouse-tracking input handler can report wheel events. Restore the
+			// terminal contract here: a TUI owning the mouse gets SGR/X10 wheel
+			// reports; otherwise ghostty's normal scrollback behavior continues.
+			term.attachCustomWheelEventHandler((e) => {
+				if (!tuiMouse()) return false;
+				const cell = mouseCell(e);
+				if (!cell) return false;
+				client?.send(encodeMouseData(e.deltaY < 0 ? 64 : 65, cell.col, cell.row, false, e));
+				return true;
 			});
 
-		// Color-report queries (OSC 4/5/10/11/12 '?') get no answer —
-		// xterm's reply goes to the PTY as input, and TUIs that re-query
-		// on resize/reattach paste it mid-redraw. Returning true marks
-		// the sequence consumed; set-forms fall through to xterm.
-		for (const id of [4, 5, 10, 11, 12])
-			term.parser.registerOscHandler(id, (data: string) => data.includes('?'));
+			// Physical keys and key-bar bytes share one input path. Key-bar and
+			// InputLine injection intentionally bypass this emitter entirely.
+			term.onData((d) => client?.send(d));
+			term.onScroll(() => updateThumb());
 
-		// OSC 52 → system clipboard (the bridge that makes remote copy work).
-		term.parser.registerOscHandler(52, (data: string) => {
-			const payload = data.split(';').pop() ?? '';
-			if (payload && payload !== '?') {
-				try {
-					const text = atob(payload);
-					void navigator.clipboard?.writeText(text);
-					window.dispatchEvent(new CustomEvent('clipboard.copy', { detail: { source: 'osc52' } }));
-					toast('copied to clipboard');
-				} catch {
-					/* not base64 — ignore */
+			client = new SessionClient(sessionId, {
+				data: (p) => {
+					const processed = output.process(p);
+					for (const text of processed.copies) {
+						void navigator.clipboard
+							?.writeText(text)
+							.then(() => {
+								window.dispatchEvent(new CustomEvent('clipboard.copy', { detail: { source: 'osc52' } }));
+								toast('copied to clipboard');
+							})
+							.catch(() => {});
+					}
+					if (processed.data.length) term.write(processed.data);
+					updateThumb();
+				},
+				open: () => {
+					status = 'live';
+					sendResize();
+				},
+				eof: (code) => {
+					status = 'dead';
+					dead = true;
+					prompt = null; // no card over an exited session
+					onpromptclear?.();
+					term.write(
+						code === null
+							? '\r\n\x1b[2m[process ended — close or restart from the session list]\x1b[0m\r\n'
+							: `\r\n\x1b[2m[process exited ${code}] — close or restart from the session list\x1b[0m\r\n`
+					);
+				},
+				error: (code, msg) => {
+					if (code !== 'resync_overflow') toast(`${code}: ${msg}`);
+				},
+				close: () => {
+					if (status !== 'dead') status = 'reconnecting';
+				},
+				// Ref: .teos/sections/05-agent-session-management.md — prompt
+				// card (read-only per ADR-007; answers happen in the terminal).
+				// Low-confidence waits get no visual at all.
+				prompt: (p) => {
+					prompt = p;
+					onprompt?.(p);
+				},
+				promptClear: () => {
+					prompt = null;
+					onpromptclear?.();
 				}
-			}
-			return true;
-		});
+			});
+			client.connect();
 
-		// Physical keys and key-bar bytes share one input path.
-		term.onData((d) => client?.send(d));
+			armTouchLayer();
+			sendResize();
+			// The active effect commonly runs before the asynchronous WASM
+			// initialization completes, and removing the spawn menu can also
+			// move focus back to body. Reassert focus after first layout.
+			if (active) requestAnimationFrame(() => focus());
 
-		// Scroll thumb follows buffer growth and viewport position.
-		vpEl = el.querySelector('.xterm-viewport');
-		term.onScroll(() => updateThumb());
-		term.onRender(() => updateThumb());
-
-		client = new SessionClient(sessionId, {
-			data: (p) => term.write(p),
-			open: () => {
-				status = 'live';
-				sendResize();
-			},
-			eof: (code) => {
+			ro = new ResizeObserver(() => sendResize());
+			ro.observe(el);
+		})().catch(() => {
+			if (!cancelled) {
 				status = 'dead';
 				dead = true;
-				prompt = null; // no card over an exited session
-				onpromptclear?.();
-				term.write(
-					code === null
-						? '\r\n\x1b[2m[process ended — close or restart from the session list]\x1b[0m\r\n'
-						: `\r\n\x1b[2m[process exited ${code}] — close or restart from the session list\x1b[0m\r\n`
-				);
-			},
-			error: (code, msg) => {
-				if (code !== 'resync_overflow') toast(`${code}: ${msg}`);
-			},
-			close: () => {
-				if (status !== 'dead') status = 'reconnecting';
-			},
-			// Ref: .teos/sections/05-agent-session-management.md — prompt
-			// card (read-only per ADR-007; answers happen in the terminal).
-			// Low-confidence waits get no visual at all.
-			prompt: (p) => {
-				prompt = p;
-				onprompt?.(p);
-			},
-			promptClear: () => {
-				prompt = null;
-				onpromptclear?.();
+				toast('terminal engine failed to load');
 			}
 		});
-		client.connect();
 
-		armTouchLayer();
-
-		const ro = new ResizeObserver(() => sendResize());
-		ro.observe(el);
-		return () => ro.disconnect();
+		return () => {
+			cancelled = true;
+			ro?.disconnect();
+		};
 	});
 
 	onDestroy(() => {
 		cancelLp();
 		client?.detach();
-		term?.dispose();
+		if (term) {
+			try {
+				term.write(GHOSTTY_DISPOSE_CLEANUP);
+			} catch {
+				/* disposal must never fail because cleanup could not be written */
+			}
+			term.dispose();
+		}
 		// An armed select episode is scoped to this pane's lifetime —
 		// never let it leak into whatever mounts next.
 		if (get(touchMode) === 'select') touchMode.set('mouse');
@@ -228,7 +295,7 @@
 	//   the pointer stream drives a synthetic mousedown/mousemove/mouseup
 	//   sequence — compat mouse events can't be trusted on touch because
 	//   the scroll claim suppresses them mid-drag. Inside a TUI the fake
-	//   events carry shiftKey → xterm's force-select path; in a plain
+	//   events carry shiftKey → ghostty's selection path; in a plain
 	//   shell they don't (the plain-click path anchors the highlight).
 	//   Synthesis only starts once the finger moves past the tap
 	//   threshold — a tap or long-press stays a no-op so an existing
@@ -254,7 +321,7 @@
 		navigator.maxTouchPoints > 0 || matchMedia('(pointer: coarse)').matches;
 
 	function fireSelMouse(type: 'mousedown' | 'mousemove' | 'mouseup', x: number, y: number) {
-		const scr = el.querySelector('.xterm-screen') ?? el;
+		const scr = el.querySelector('canvas') ?? el;
 		// Edge dead-zone: xterm auto-scrolls whenever the pointer sits
 		// outside the canvas — even 1px — and snaps the selection to
 		// full line width. On touch that's where precise edge-row
@@ -285,7 +352,73 @@
 		scr.dispatchEvent(ev);
 	}
 
-	const tuiMouse = () => (term?.modes?.mouseTrackingMode ?? 'none') !== 'none';
+	const tuiMouse = () => nativeMouseTracking?.() ?? false;
+
+	function forceSelectActive() {
+		return (
+			get(touchMode) === 'select' ||
+			get(kbdMods).shift ||
+			forceSelectGesture ||
+			touchSel ||
+			selLive
+		);
+	}
+
+	// InputHandler reports mouse positions in 1-based terminal cells using
+	// the canvas origin and current font metrics.
+	function mouseCell(e: MouseEvent) {
+		const canvas = el.querySelector('canvas');
+		const metrics = term?.renderer?.getMetrics();
+		if (!canvas || !metrics) return null;
+		const r = canvas.getBoundingClientRect();
+		return {
+			col: Math.max(1, Math.floor((e.clientX - r.left) / metrics.width) + 1),
+			row: Math.max(1, Math.floor((e.clientY - r.top) / metrics.height) + 1)
+		};
+	}
+
+	function encodeMouseData(button: number, col: number, row: number, release: boolean, e: MouseEvent | WheelEvent) {
+		let mods = 0;
+		if (e.shiftKey) mods |= 4;
+		if (e.altKey || e.metaKey) mods |= 8;
+		if (e.ctrlKey) mods |= 16;
+		if (term?.getMode(1006, false) ?? true) {
+			return `\x1b[<${button + mods};${col};${row}${release ? 'm' : 'M'}`;
+		}
+		const b = Math.min(255, button + mods + 32);
+		return `\x1b[M${String.fromCharCode(b)}${String.fromCharCode(Math.min(col + 32, 255))}${String.fromCharCode(Math.min(row + 32, 255))}`;
+	}
+
+	// ghostty's SelectionManager does not implement xterm's mouse-reporting
+	// ownership rule: without intervention every TUI drag also highlights.
+	// In mouse-reporting mode, stop the real event before the canvas sees it
+	// and redispatch a marked copy at the container, where ghostty's input
+	// handler still receives it but the canvas selection path does not.
+	function retargetMouseEvent(e: MouseEvent) {
+		if (!tuiMouse() || forceSelectActive()) return false;
+		if ((e as unknown as { __tuimouse?: boolean }).__tuimouse) return false;
+		e.preventDefault();
+		e.stopPropagation();
+		if (e.type === 'mousedown') term?.focus();
+		const ev = new MouseEvent(e.type, {
+			bubbles: true,
+			cancelable: true,
+			button: e.button,
+			buttons: e.buttons,
+			detail: e.detail,
+			clientX: e.clientX,
+			clientY: e.clientY,
+			screenX: e.screenX,
+			screenY: e.screenY,
+			ctrlKey: e.ctrlKey,
+			shiftKey: e.shiftKey,
+			altKey: e.altKey,
+			metaKey: e.metaKey
+		});
+		(ev as unknown as { __tuimouse: boolean }).__tuimouse = true;
+		el.dispatchEvent(ev);
+		return true;
+	}
 
 	function cancelLp() {
 		if (lpTimer) clearTimeout(lpTimer);
@@ -311,7 +444,7 @@
 
 	// Map a viewport Y to a buffer row for select-mode line grabs.
 	function rowAt(y: number) {
-		const scr = el.querySelector('.xterm-screen') ?? el;
+		const scr = el.querySelector('canvas') ?? el;
 		const r = scr.getBoundingClientRect();
 		const cell = r.height / Math.max(1, term.rows);
 		const rel = Math.min(term.rows - 1, Math.max(0, Math.floor((y - r.top) / cell)));
@@ -351,14 +484,14 @@
 	}
 
 	function ctxCopy() {
-		if (ctx?.sel) void navigator.clipboard?.writeText(ctx.sel);
+		if (ctx?.sel) void navigator.clipboard?.writeText(ctx.sel).catch(() => {});
 		endCtx();
 	}
 	function ctxCopyLine() {
 		if (!ctx) return;
 		term.selectLines(ctx.row, ctx.row);
 		const text = term.getSelection();
-		if (text) void navigator.clipboard?.writeText(text).then(() => toast('line copied'));
+		if (text) void navigator.clipboard?.writeText(text).then(() => toast('line copied')).catch(() => {});
 		endCtx();
 	}
 	async function ctxPaste() {
@@ -416,8 +549,8 @@
 		if (!onpull && !onpullrelease) return;
 		if (e.pointerType !== 'touch') return;
 		if (gestureSel) return;
-		if ((term?.modes?.mouseTrackingMode ?? 'none') !== 'none') return;
-		if (term.buffer.active.viewportY !== 0) return;
+		if (tuiMouse()) return;
+		if ((term?.getViewportY() ?? 0) !== 0) return;
 		pullStart = e.clientY;
 		pullX = e.clientX;
 	}
@@ -493,9 +626,12 @@
 				const sel = term.getSelection();
 				if (sel && sel !== lastAutoCopy) {
 					lastAutoCopy = sel;
-					void navigator.clipboard?.writeText(sel).then(() => {
-						window.dispatchEvent(new CustomEvent('clipboard.copy', { detail: { source: 'select' } }));
-					});
+					void navigator.clipboard
+						?.writeText(sel)
+						.then(() => {
+							window.dispatchEvent(new CustomEvent('clipboard.copy', { detail: { source: 'select' } }));
+						})
+						.catch(() => {});
 				}
 			}
 			if (e.pointerType === 'touch' && lpPt && Date.now() - lpAt < LP_MS) tap();
@@ -504,7 +640,7 @@
 				pullStart = -1;
 			}
 			if (touchSel) {
-				// Only a drag ever synthesized — xterm still needs the
+				// Only a drag ever synthesized — ghostty still needs the
 				// mouseup to drop its document-level drag listeners.
 				if (selLive) fireSelMouse('mouseup', e.clientX, e.clientY);
 				touchSel = false;
@@ -512,6 +648,7 @@
 				selDown = null;
 			}
 			gestureSel = false;
+			forceSelectGesture = false;
 			cancelLp();
 		});
 		el.addEventListener('pointercancel', (e) => {
@@ -526,52 +663,58 @@
 				selDown = null;
 			}
 			gestureSel = false;
+			forceSelectGesture = false;
 			cancelLp();
 		});
 
-		el.addEventListener('contextmenu', (e) => {
-			e.preventDefault();
-			// Android fires contextmenu for the same long-press lpFire already
-			// handled — the window dedupes; desktop right-clicks pass through.
-			if (Date.now() - lastGesture < 600) return;
-			openCtx(e.clientX, e.clientY);
-		});
-
-		// Capture beats xterm's own bubble listener: while a TUI holds the
-		// mouse, a plain press is a mouse report — stop the real event and
-		// re-dispatch a shift-marked copy so xterm takes its force-select
-		// path (the desktop Shift+drag escape). detail must carry over:
-		// the selection service only anchors on detail === 1. When no TUI
-		// claims the mouse a plain drag already selects — synthesizing
-		// shift there would hit xterm's extend-only incremental path and
-		// anchor nothing, so the real event passes through.
-		// Triggers on an armed 'select' episode OR an armed keybar Shift —
-		// either way the arm is consumed for this gesture.
 		el.addEventListener(
-			'mousedown',
+			'contextmenu',
 			(e) => {
-				if (e.button !== 0) return;
-				const shiftArmed = get(kbdMods).shift;
-				if (get(touchMode) !== 'select' && !shiftArmed) return;
-				if ((e as unknown as { __tsynth?: boolean }).__tsynth) return;
-				// Consume only shift — an armed ctrl/alt keeps waiting for a keystroke.
-				if (shiftArmed) kbdMods.update((m) => ({ ...m, shift: false }));
-				if (!tuiMouse()) return;
+				e.preventDefault();
 				e.stopPropagation();
-				const ev = new MouseEvent('mousedown', {
-					bubbles: true,
-					cancelable: true,
-					shiftKey: true,
-					button: 0,
-					detail: e.detail || 1,
-					clientX: e.clientX,
-					clientY: e.clientY
-				});
-				(ev as unknown as { __tsynth: boolean }).__tsynth = true;
-				(e.target as Element).dispatchEvent(ev);
+				// Android fires contextmenu for the same long-press lpFire already
+				// handled — the window dedupes; desktop right-clicks pass through.
+				if (Date.now() - lastGesture < 600) return;
+				openCtx(e.clientX, e.clientY);
 			},
 			true
 		);
+
+		// Capture runs before ghostty's canvas listeners. An armed select
+		// episode must reach selection without also becoming a mouse report;
+		// an unarmed press inside a mouse-tracking TUI is retargeted so only
+		// the input handler sees it.
+		el.addEventListener(
+			'mousedown',
+			(e) => {
+				if ((e as unknown as { __tuimouse?: boolean }).__tuimouse) return;
+				if ((e as unknown as { __tsynth?: boolean }).__tsynth) return;
+				if (e.button !== 0) return;
+				const shiftArmed = get(kbdMods).shift;
+				// Physical Shift is the desktop escape hatch; keybar Shift and
+				// menu-armed select are the touch ones. Only the sticky keybar
+				// modifier is consumed here.
+				const selectArmed = get(touchMode) === 'select' || shiftArmed || e.shiftKey;
+				if (selectArmed) {
+					if (shiftArmed) kbdMods.update((m) => ({ ...m, shift: false }));
+					forceSelectGesture = true;
+					return;
+				}
+				retargetMouseEvent(e);
+			},
+			true
+		);
+		for (const type of ['mousemove', 'mouseup']) {
+			el.addEventListener(
+				type,
+				(e) => {
+					if ((e as unknown as { __tuimouse?: boolean }).__tuimouse) return;
+					if ((e as unknown as { __tsynth?: boolean }).__tsynth) return;
+					retargetMouseEvent(e as MouseEvent);
+				},
+				true
+			);
+		}
 	}
 
 	function sendResize() {
@@ -594,7 +737,7 @@
 	// would blur it and drop the keyboard after every keybar press.
 	export function inject(seq: string) {
 		client?.send(seq);
-		if (matchMedia('(hover: hover)').matches) term?.focus();
+		if (!matchMedia('(hover: none)').matches) term?.focus();
 	}
 
 	export function pasteText(t: string) {
@@ -603,7 +746,10 @@
 	}
 
 	export function focus() {
-		term?.focus();
+		// On touch the InputLine owns the OS keyboard; focusing ghostty's
+		// contenteditable surface would steal it. Desktop panes still take
+		// physical keyboard focus when activated.
+		if (!matchMedia('(hover: none)').matches) term?.focus();
 		sendResize();
 	}
 
@@ -617,8 +763,48 @@
 		if (active) focus();
 	});
 
+	function positionSearchHit() {
+		if (!term || !searchHit || !el) {
+			hitBox = null;
+			return;
+		}
+		const row = searchHit.line - topLine();
+		if (row < 0 || row >= term.rows) {
+			hitBox = null;
+			return;
+		}
+		const canvas = el.querySelector('canvas');
+		const metrics = term.renderer?.getMetrics();
+		if (!canvas || !metrics) {
+			hitBox = null;
+			return;
+		}
+		const cr = canvas.getBoundingClientRect();
+		const hr = el.getBoundingClientRect();
+		hitBox = {
+			left: cr.left - hr.left + searchHit.column * metrics.width,
+			top: cr.top - hr.top + row * metrics.height,
+			width: Math.max(metrics.width, searchHit.width * metrics.width),
+			height: metrics.height
+		};
+	}
+
+	function clearSearch() {
+		searchHit = null;
+		hitBox = null;
+	}
+
 	function doSearch() {
-		search.findNext(searchQ, { caseSensitive: false, incremental: true });
+		clearSearch();
+		if (!term || !searchQ) return;
+		// Incremental behavior preserved by scanning from the currently
+		// visible top line every time the query edits, wrapping once around.
+		const hit = findNextInBuffer(term.buffer.active, searchQ, topLine());
+		if (!hit) return;
+		searchHit = hit;
+		scrollToTopLine(hit.line - 2);
+		updateThumb();
+		positionSearchHit();
 	}
 
 	let toastMsg = $state('');
@@ -650,6 +836,16 @@
 		>
 			<div class="vthumb" style:top="{vtop}px" style:height="{vheight}px"></div>
 		</div>
+	{/if}
+
+	{#if hitBox}
+		<div
+			class="searchhit"
+			style:left="{hitBox.left}px"
+			style:top="{hitBox.top}px"
+			style:width="{hitBox.width}px"
+			style:height="{hitBox.height}px"
+		></div>
 	{/if}
 
 	{#if status === 'reconnecting'}
@@ -709,7 +905,7 @@
 			aria-label="search"
 			onclick={() => {
 				searchOpen = !searchOpen;
-				if (!searchOpen) search?.clearDecorations?.();
+				if (!searchOpen) clearSearch();
 			}}>⌕</button
 		>
 		{#if searchOpen}
@@ -744,11 +940,6 @@
 	.inactive .term {
 		opacity: 0.92;
 	}
-	/* select mode: text selection wins over synthetic mouse reporting */
-	.select-mode :global(.xterm) {
-		-webkit-user-select: text;
-		user-select: text;
-	}
 	/* Armed select (menu episode or a sticky-Shift keybar tap): own the
 	   gesture outright. preventDefault can't veto a compositor scroll
 	   claim — touch-action can, and it must be set before the gesture
@@ -757,13 +948,16 @@
 	.shiftarmed .term {
 		touch-action: none;
 	}
-	/* The native viewport scrollbar paints under the .xterm-screen canvas —
-	   hide it; .vscroll renders the thumb above the canvas instead. */
-	.tsurface :global(.xterm-viewport) {
-		scrollbar-width: none;
+	.term :global(canvas) {
+		display: block;
 	}
-	.tsurface :global(.xterm-viewport::-webkit-scrollbar) {
-		display: none;
+	.searchhit {
+		position: absolute;
+		z-index: 2;
+		pointer-events: none;
+		background: rgba(76, 201, 240, 0.22);
+		outline: 1px solid rgba(76, 201, 240, 0.8);
+		border-radius: 2px;
 	}
 	.vscroll {
 		position: absolute;
