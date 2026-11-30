@@ -1,5 +1,6 @@
-# Ref: .teos/roadmaps/ROADMAP-V1.md 0.05 — CI gates. Every merge must be
-# gofmt/vet/test clean, fixture-green, svelte-check clean, and build.
+# Ref: .teos/roadmaps/ROADMAP-V1.md 0.05 + 4.01/4.02 — every merge must
+# be gofmt/vet/test clean, fixture-green, svelte-check clean, budget-gated,
+# and both release artifacts must boot.
 name: ci
 on:
   push:
@@ -16,6 +17,13 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+      # The embedded SPA is generated, not committed. Backend-only compile
+      # jobs use this explicit placeholder; release/container jobs replace
+      # it with the real Vite build before producing artifacts.
+      - name: embed stub for backend compile
+        run: |
+          mkdir -p internal/server/web
+          printf '%s\n' '<!doctype html><title>terminu web build missing</title>' > internal/server/web/index.html
       - name: gofmt
         run: test -z "$(gofmt -l cmd internal)"
       - name: go vet
@@ -46,3 +54,27 @@ jobs:
       - name: build
         working-directory: apps/web
         run: bun run build
+
+  release-smoke:
+    # §12 hard gates run on the artifacts operators actually receive: the
+    # embedded-asset binary and the OCI image, not compile-only packages.
+    needs: [backend, frontend]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: oven-sh/setup-bun@v2
+      - name: build single-binary artifact
+        run: scripts/release/build-binary.sh dist/terminu-server
+      - name: build budget harness
+        run: go build -o dist/tu-budget ./cmd/tu-budget
+      - name: binary budget gates
+        run: scripts/ci/budget-gates.sh dist/terminu-server dist/tu-budget
+      - name: build OCI artifact
+        run: docker build -t terminu:ci .
+      - name: container smoke + budget gates
+        run: scripts/ci/container-smoke.sh terminu:ci dist/tu-budget

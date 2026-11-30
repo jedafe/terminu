@@ -1,0 +1,72 @@
+# Ref: .teos/roadmaps/ROADMAP-V1.md 4.02 — the same artifact pipeline gates
+# and publishes the two release shapes: one static binary and one OCI image.
+# Tags publish; workflow_dispatch is a no-publish rehearsal of the pipeline.
+name: release
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  artifacts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: oven-sh/setup-bun@v2
+      - name: build single-binary artifact
+        run: scripts/release/build-binary.sh dist/terminu-server-linux-amd64
+      - name: build budget harness
+        run: go build -o dist/tu-budget ./cmd/tu-budget
+      - name: binary budget gates
+        run: scripts/ci/budget-gates.sh dist/terminu-server-linux-amd64 dist/tu-budget
+      - name: checksums
+        run: |
+          cd dist
+          sha256sum terminu-server-linux-amd64 > terminu-server-linux-amd64.sha256
+      - name: build OCI artifact
+        run: docker build -t terminu:release .
+      - name: container smoke + budget gates
+        run: scripts/ci/container-smoke.sh terminu:release dist/tu-budget
+      - name: upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: terminu-release-smoke
+          path: |
+            dist/terminu-server-linux-amd64
+            dist/terminu-server-linux-amd64.sha256
+          retention-days: 14
+      - name: publish OCI image
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+          docker tag terminu:release "${image}:${GITHUB_REF_NAME}"
+          docker tag terminu:release "${image}:latest"
+          docker push "${image}:${GITHUB_REF_NAME}"
+          docker push "${image}:latest"
+      - name: publish binary release
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          notes="OCI image: ghcr.io/${GITHUB_REPOSITORY,,}:${GITHUB_REF_NAME}"
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" \
+              dist/terminu-server-linux-amd64 \
+              dist/terminu-server-linux-amd64.sha256 --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" \
+              dist/terminu-server-linux-amd64 \
+              dist/terminu-server-linux-amd64.sha256 \
+              --title "Terminu ${GITHUB_REF_NAME}" \
+              --notes "$notes"
+          fi

@@ -44,7 +44,6 @@ type Config struct {
 	SecretsKey         string
 	WSMaxFrameKB       int
 	WSCompression      string // off | message | context — permessage-deflate mode
-	WebDevPort         int
 	// Rate tiers (§10) — per-IP fixed-window limits. The terminal data
 	// plane (ws input/output) is never rate-limited below usability.
 	RateReadPerMin   int
@@ -97,7 +96,6 @@ func Load() (*Config, error) {
 		WSCompression:      "message",
 		RateReadPerMin:     300,
 		RateMutatePerMin:   120,
-		WebDevPort:         5173,
 	}
 	applyToml(c)
 	c.Port = getint("TU_PORT", c.Port)
@@ -138,7 +136,6 @@ func Load() (*Config, error) {
 	c.RateMutatePerMin = getint("TU_RATE_MUTATE_PER_MIN", c.RateMutatePerMin)
 	c.TrustedProxy = getenv("TU_TRUSTED_PROXY", c.TrustedProxy)
 	c.WSCompression = getenv("TU_WS_COMPRESSION", c.WSCompression)
-	c.WebDevPort = getint("TU_WEB_DEV_PORT", c.WebDevPort)
 
 	switch c.LocalTargetMode {
 	case "host", "nsenter", "container":
@@ -149,6 +146,12 @@ func Load() (*Config, error) {
 	case "off", "message", "context":
 	default:
 		return nil, fmt.Errorf("TU_WS_COMPRESSION must be off|message|context, got %q", c.WSCompression)
+	}
+	if strings.TrimSpace(c.SessionSecret) == "" {
+		return nil, fmt.Errorf("TU_SESSION_SECRET is required")
+	}
+	if c.LocalTargetMode == "nsenter" && strings.TrimSpace(c.HostUser) == "" {
+		return nil, fmt.Errorf("TU_HOST_USER is required when TU_LOCAL_TARGET_MODE=nsenter")
 	}
 	if err := os.MkdirAll(c.DataDir, 0o750); err != nil {
 		return nil, err
@@ -258,7 +261,5 @@ func (c *Config) setToml(key, val string) {
 		c.WSMaxFrameKB, _ = strconv.Atoi(val)
 	case "ws.compression":
 		c.WSCompression = val
-	case "web.dev_port":
-		c.WebDevPort, _ = strconv.Atoi(val)
 	}
 }

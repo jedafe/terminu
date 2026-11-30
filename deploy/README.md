@@ -1,109 +1,73 @@
-# Terminu — placement runbooks
+# Terminu deployment runbooks
 
-One artifact (`terminu-server`, a single Go binary embedding the web UI)
-runs in three placements. Every placement manages the machine it runs on;
-reaching another machine is `ssh` inside a session. See
-`.teos/sections/12-deployment-operations.md` for the model and ADR-007
-for scope (observe-and-inform: detection output is display-only).
+User-facing installation, backup, audit-access, and troubleshooting docs
+live in [`../docs/self-hosting.md`](../docs/self-hosting.md). Environment
+variables are catalogued for operators in
+[`../docs/environment.md`](../docs/environment.md).
 
-Boot needs three envs: `TU_SESSION_SECRET`, `TU_ADMIN_USER`, and
-`TU_ADMIN_PASS_HASH` or `TU_ADMIN_PASSWORD`. Everything else defaults
-(`TU_BIND:TU_PORT`, `TU_DATA_DIR`).
+This file covers the reference deployment's **dev → prod gate**. Prod
+hosts live operator sessions — never restart it directly.
 
-## local — binary on your own machine
+## Reference layout
 
-Run the binary where you want terminals:
+`shell.japa.to` runs host placement under systemd:
 
-```sh
-terminu-server            # TU_LOCAL_TARGET_MODE=host (real FS/shell)
-```
+- prod checkout: `/home/japa/terminu/terminu`
+- dev checkout: `/home/japa/terminu/repo`
+- prod binary: `/home/japa/terminu/bin/terminu-server`
+- dev binary: `/home/japa/terminu/bin/terminu-dev`
+- prod env/data: `/home/japa/terminu/terminu.env`, `/home/japa/terminu/data`
+- dev env/data: `/home/japa/terminu/terminu-dev.env`, `/home/japa/terminu/data-dev`
 
-Sessions spawn as the invoking user, in `$HOME`. `local` target is the
-machine's real filesystem — full detection on everything that runs.
+The checkouts are deliberately distinct so concurrent dev/prod builds can
+never collide in `apps/web/build` or `internal/server/web`.
 
-## host — systemd under a dedicated service user
+## Standard gate
 
-Reference deployment (shell.japa.to). A `terminu` system user owns the
-unit; sessions spawn as the operator user via `sudo -n -iu <user> -- <shell> -l`:
+1. From the dev checkout:
 
-```ini
-# /etc/systemd/system/terminu.service
-[Unit]
-Description=terminu web terminal
-After=network.target
+   ```sh
+   cd /home/japa/terminu/repo
+   bash deploy/shell/update-dev.sh
+   ```
 
-[Service]
-User=terminu
-WorkingDirectory=/home/terminu
-EnvironmentFile=/home/terminu/terminu.env
-ExecStart=/home/terminu/bin/terminu-server
-Restart=always
+   This pulls, builds the SPA, embeds it, builds `bin/terminu-dev`, atomically
+   swaps it, and schedules the deferred `terminu-dev` restart.
 
-[Install]
-WantedBy=multi-user.target
-```
+2. Verify `https://dev.shell.japa.to/`: login, spawn/attach, reconnect,
+   prompt cards, palette/context copy, and any feature touched by the diff.
 
-`terminu.env`:
+3. Promote the exact tested binary:
 
-```sh
-TU_SESSION_SECRET=<random>
-TU_ADMIN_USER=<operator>
-TU_ADMIN_PASSWORD=<password>
-TU_LOCAL_TARGET_MODE=host
-TU_HOST_USER=<operator-user>   # sessions land here
-TU_BIND=10.0.25.1              # gateway IP, not a public interface
-TU_PORT=7701
-```
+   ```sh
+   bash deploy/shell/promote.sh
+   ```
 
-Requires NOPASSWD sudoers for `terminu → TU_HOST_USER`. Bind to a private
-interface behind a TLS terminator (Caddy), never a public one.
+   Run this from a dev session or an out-of-band shell. The prod restart
+   ends every prod PTY, including the caller's if invoked inside prod.
+   `promote.sh` refuses that footgun unless `--force` is explicit.
 
-## server — container
+Both deploy scripts accept `--no-restart` for a staged binary swap followed
+by an operator-chosen restart.
 
-> Image pipeline lands in Phase 04 — the invocation below is the §12
-> target, documented ahead of the `terminu/terminu` image existing.
+## Hotfix path
+
+`deploy/shell/update.sh` builds and swaps prod directly. It warns because
+it bypasses the dev gate and refuses inside a prod session unless forced.
+Use it only when the standard gate is impossible.
+
+## Release artifacts and local verification
+
+The release pipeline scripts are placement-independent:
 
 ```sh
-docker run -d --name terminu \
-  -e TU_SESSION_SECRET=<random> \
-  -e TU_ADMIN_USER=<operator> \
-  -e TU_ADMIN_PASSWORD=<password> \
-  -e TU_DATA_DIR=/data \
-  -p 7701:7701 -v terminu-data:/data \
-  terminu/terminu
+scripts/release/build-binary.sh dist/terminu-server
+go build -o dist/tu-budget ./cmd/tu-budget
+scripts/ci/budget-gates.sh dist/terminu-server dist/tu-budget
+docker build -t terminu:local .
+scripts/ci/container-smoke.sh terminu:local dist/tu-budget
 ```
 
-`TU_LOCAL_TARGET_MODE=container` (default): `local` target sees only the
-container — least privilege, zero extra grants. To reach the real host
-instead, either run the binary on the host (placements above — simplest
-and honest) or opt into `nsenter` mode (privileged container entering
-host namespaces; see §12).
-
-## Reaching another machine
-
-There is no remote-target machinery in v1 — a Terminu instance manages
-its own machine. Two patterns cover remote reach:
-
-- **`ssh` in a session** — open a session, `ssh user@host`. Works today;
-  detection on the remote app runs generic-tier only (the foreground
-  process is `ssh`, so curated adapters can't bind — the screen still
-  parses `(y/n)` tokens and numbered lists).
-- **Launch profile with `argv=[ssh,…]`** — save
-  `argv: ["ssh", "-i", "/path/key", "user@host"]` as a profile; "new
-  session → my VPS" becomes one tap. Same generic-tier caveat.
-
-Or run Terminu on the far machine too — each placement is independent.
-
-## Deploy gate (this repo's deployment)
-
-Prod hosts live sessions — never restart it directly.
-
-1. `deploy/shell/update-dev.sh` — builds + deploys to dev.shell.japa.to
-   (its own checkout; never touches the prod tree).
-2. Verify on `https://dev.shell.japa.to/`.
-3. `deploy/shell/promote.sh` — binary-identical promote to prod. Run it
-   from a dev session or an out-of-band shell: the restart ends every
-   live prod PTY including the caller's.
-
-`deploy/shell/update.sh` is the direct-to-prod hotfix path — it refuses
-inside a prod session; prefer the gate.
+They assert the §12 hard lines: cold start under 3 s, idle RSS under
+150 MB, median input echo under 50 ms, and reconnect resync under 3 s over
+the real websocket contract.

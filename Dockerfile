@@ -14,7 +14,7 @@ COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
 COPY --from=web /build/build ./internal/server/web
-RUN CGO_ENABLED=0 go build -ldflags='-s -w' -o /out/terminu-server ./cmd/terminu-server
+RUN CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o /out/terminu-server ./cmd/terminu-server
 
 # util-linux ships nsenter — required for TU_LOCAL_TARGET_MODE=nsenter
 # (ADR-006 host-access path; needs privileged + pid:host at runtime).

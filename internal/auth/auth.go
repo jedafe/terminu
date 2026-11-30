@@ -4,6 +4,7 @@ package auth
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -35,7 +36,8 @@ const (
 )
 
 type Service struct {
-	q *gen.Queries
+	q      *gen.Queries
+	secret string
 }
 
 type Principal struct {
@@ -44,7 +46,9 @@ type Principal struct {
 	Role     string `json:"role"`
 }
 
-func New(q *gen.Queries) *Service { return &Service{q: q} }
+func New(q *gen.Queries, sessionSecret string) *Service {
+	return &Service{q: q, secret: sessionSecret}
+}
 
 // HashPassword returns the $argon2id$ PHC string for TU_ADMIN_PASS_HASH.
 func HashPassword(pw string) string {
@@ -93,7 +97,7 @@ func (s *Service) Seed(ctx context.Context, cfg *config.Config) error {
 		return nil
 	}
 	if cfg.AdminUser == "" {
-		return nil // no seed requested — first-run locked
+		return errors.New("TU_ADMIN_USER is required on first boot")
 	}
 	hash := cfg.AdminPassHash
 	if hash == "" && cfg.AdminPassword != "" {
@@ -134,18 +138,34 @@ func (s *Service) Login(ctx context.Context, username, password string) (string,
 	tok := make([]byte, 32)
 	_, _ = rand.Read(tok)
 	token := base64.RawURLEncoding.EncodeToString(tok)
-	sum := sha256.Sum256([]byte(token))
+	sum := s.tokenHash(token)
 	exp := time.Now().UTC().Add(sessionTTL).Format(time.RFC3339)
 	if _, err := s.q.CreateAuthSession(ctx, gen.CreateAuthSessionParams{
-		UserID: u.ID, TokenHash: hex.EncodeToString(sum[:]), ExpiresAt: exp}); err != nil {
+		UserID: u.ID, TokenHash: sum, ExpiresAt: exp}); err != nil {
 		return "", err
 	}
 	return token, nil
 }
 
-func (s *Service) Logout(ctx context.Context, token string) {
+// tokenHash is the stored authenticator fingerprint. The raw bearer token
+// never touches SQLite; keying the digest with TU_SESSION_SECRET makes the
+// catalogued secret part of the auth surface instead of dead configuration.
+func (s *Service) tokenHash(token string) string {
+	mac := hmac.New(sha256.New, []byte(s.secret))
+	_, _ = mac.Write([]byte(token))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func legacyTokenHash(token string) string {
 	sum := sha256.Sum256([]byte(token))
-	_ = s.q.RevokeAuthSession(ctx, hex.EncodeToString(sum[:]))
+	return hex.EncodeToString(sum[:])
+}
+
+func (s *Service) Logout(ctx context.Context, token string) {
+	_ = s.q.RevokeAuthSession(ctx, s.tokenHash(token))
+	// Pre-keyed rows from upgrades are revoked too — logout must not depend
+	// on which hash generation issued the cookie.
+	_ = s.q.RevokeAuthSession(ctx, legacyTokenHash(token))
 }
 
 // Authenticate resolves the cookie to a principal.
@@ -161,8 +181,13 @@ func (s *Service) Authenticate(ctx context.Context, r *http.Request) (*Principal
 // it on live connections so a revoked login stops authorizing input
 // (§10 per-message authz, throttled by the caller).
 func (s *Service) AuthenticateToken(ctx context.Context, token string) (*Principal, error) {
-	sum := sha256.Sum256([]byte(token))
-	row, err := s.q.GetAuthSession(ctx, hex.EncodeToString(sum[:]))
+	row, err := s.q.GetAuthSession(ctx, s.tokenHash(token))
+	if err != nil {
+		// Upgrade compatibility: pre-keyed deployments stored a bare SHA-256
+		// of the bearer token. Accept those rows until they expire or rotate;
+		// new login rows are always keyed by TU_SESSION_SECRET.
+		row, err = s.q.GetAuthSession(ctx, legacyTokenHash(token))
+	}
 	if err != nil {
 		return nil, errors.New("unauthorized")
 	}

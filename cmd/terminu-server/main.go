@@ -60,7 +60,7 @@ func run() error {
 	if err := mgr.Recover(ctx); err != nil {
 		return fmt.Errorf("recover: %w", err)
 	}
-	authSvc := auth.New(q)
+	authSvc := auth.New(q, cfg.SessionSecret)
 	if err := authSvc.Seed(ctx, cfg); err != nil {
 		return fmt.Errorf("auth seed: %w", err)
 	}
