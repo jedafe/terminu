@@ -464,13 +464,14 @@
 		lastGesture = Date.now();
 	}
 
-	// Map a viewport Y to a buffer row for select-mode line grabs.
+	// Map a viewport Y to a VIEWPORT row for selectLines — ghostty's API is
+	// viewport-relative (it converts internally); its buffer.viewportY is an
+	// xterm-compat stub returning 0, so don't add it back here.
 	function rowAt(y: number) {
 		const scr = el.querySelector('canvas') ?? el;
 		const r = scr.getBoundingClientRect();
 		const cell = r.height / Math.max(1, term.rows);
-		const rel = Math.min(term.rows - 1, Math.max(0, Math.floor((y - r.top) / cell)));
-		return rel + term.buffer.active.viewportY;
+		return Math.min(term.rows - 1, Math.max(0, Math.floor((y - r.top) / cell)));
 	}
 
 	function lpFire() {
@@ -614,13 +615,17 @@
 					? { y: e.clientY, vy: term?.getViewportY() ?? 0 }
 					: null;
 		});
-		// While a select gesture is armed, own the whole gesture: no
-		// scroll claim, no compat events — the synthetic stream below
-		// is the only driver. Same trick the pull path uses.
+		// While a select/pull/scroll gesture owns the drag, own it fully:
+		// suppressing at touchstart kills the browser's compat-mouse
+		// synthesis for the whole sequence — otherwise ghostty's canvas
+		// sees a mousedown and anchors a selection that fights the
+		// scroll (or micro-selects on a pull, which auto-copies on up).
+		// Unarmed taps stay untouched so TUI click reports still flow.
 		el.addEventListener(
 			'touchstart',
 			(e) => {
-				if (touchSel && e.cancelable) e.preventDefault();
+				if ((touchSel || scrollDrag || pullStart >= 0) && e.cancelable)
+					e.preventDefault();
 			},
 			{ passive: false }
 		);
@@ -741,6 +746,16 @@
 			(e) => {
 				if ((e as unknown as { __tuimouse?: boolean }).__tuimouse) return;
 				if ((e as unknown as { __tsynth?: boolean }).__tsynth) return;
+				// Compat-mouse straggler: a browser that ran touchstart
+				// before pointerdown (or suppresses synthesis late) still
+				// emits this mousedown mid-gesture. Owned gestures never
+				// produce a real click — drop it so the canvas selection
+				// path can't anchor.
+				if (scrollDrag || pullStart >= 0 || touchSel) {
+					e.preventDefault();
+					e.stopPropagation();
+					return;
+				}
 				if (e.button !== 0) return;
 				const shiftArmed = get(kbdMods).shift;
 				// Physical Shift is the desktop escape hatch; keybar Shift and
@@ -762,6 +777,11 @@
 				(e) => {
 					if ((e as unknown as { __tuimouse?: boolean }).__tuimouse) return;
 					if ((e as unknown as { __tsynth?: boolean }).__tsynth) return;
+					if (scrollDrag || pullStart >= 0 || touchSel) {
+						e.preventDefault();
+						e.stopPropagation();
+						return;
+					}
 					retargetMouseEvent(e as MouseEvent);
 				},
 				true
