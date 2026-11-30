@@ -1,0 +1,11 @@
+{"version":2,"width":80,"height":24}
+[0.001,"o","After that, Phase 05 proceeds through:\r\n"]
+[0.002,"o","\r\n"]
+[0.003,"o","1. `builder_fields` / `builder_templates` migrations + sqlc\r\n"]
+[0.004,"o","2. Schema CRUD API with brokered/audited admin writes\r\n"]
+[0.005,"o","3. Deterministic assembly engine + workload-pack seeds\r\n"]
+[0.006,"o","4. MCP-surface awareness from agent config files\r\n"]
+[0.007,"o","5. Touch-native builder UI\r\n"]
+[0.008,"o","6. Copy-mode delivery\r\n"]
+[0.009000000000000001,"o","\r\n"]
+[0.010000000000000002,"o","❭ Ask Devin to build features, fix bugs, or work on your code"]

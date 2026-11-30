@@ -228,6 +228,21 @@ func TestDevinPinCoversCapturedVersion(t *testing.T) {
 	}
 }
 
+// v3000 output enumerations are negative evidence: the CLI renders plans,
+// todos, and markdown ordered lists in the same bottom region menus use.
+// They must return nil unless the verified menu chrome is present.
+func TestFixtureDevinOutputEnumerations3000Negative(t *testing.T) {
+	for _, f := range []string{
+		"fixtures/devin/3000.15.14neg/markdown-list.cast",
+		"fixtures/devin/3000.15.14neg/todo-list.cast",
+	} {
+		s := replay(t, f)
+		if m := Devin().Detect(s, ctx()); m != nil {
+			t.Errorf("%s: output enumeration matched: %+v", f, m)
+		}
+	}
+}
+
 // Negative fixtures: a busy screen must never fabricate a prompt card
 // (§8.4 — false-positive cost is a wrong card over a live session).
 func TestCuratedNegatives(t *testing.T) {

@@ -73,11 +73,13 @@ func statusRow(line string) bool {
 	return m != nil && statusGlyphRe.MatchString(m[2])
 }
 
-// promptTitleRe marks a title that reads as a prompt — a question, an
-// instruction ending ':', or a select-word. A "Todos"/"Plan"-style
-// heading fails it, which is the honest outcome for a non-interactive
-// list (Rule 7: nil when uncertain).
-var promptTitleRe = regexp.MustCompile(`(?i)\b(select|choose|pick|which|what|enter|confirm|proceed|continue|approve|allow)\b|[?:]\s*$`)
+// promptTitleRe marks a title that reads as a prompt — a question or
+// explicit selection/action language. A trailing colon alone is prose
+// punctuation, not interactivity evidence: markdown/output enumerations
+// constantly follow colon-ended lead-ins. A "Todos"/"Plan"-style heading
+// fails it, which is the honest outcome for a non-interactive list
+// (Rule 7: nil when uncertain).
+var promptTitleRe = regexp.MustCompile(`(?i)\b(select|choose|pick|which|what|enter|confirm|proceed|continue|approve|allow)\b|\?\s*$`)
 
 func promptishTitle(title string) bool { return promptTitleRe.MatchString(title) }
 

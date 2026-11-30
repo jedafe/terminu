@@ -31,6 +31,12 @@ func (devinAdapter) Pin() AdapterPin {
 // carry no number and are extraction noise, not options.
 var devinBareOpt = regexp.MustCompile(`^\s*(❭\s*)?(\d+)\s+(\S.*)$`)
 
+// devinLegacyOpt is the pre-v3000 hypothesis menu row: `1) Label`.
+// Dotted `1. Label` rows are prose/markdown/todo output in the real CLI;
+// current v3000 menus use the bare-number grammar above with explicit
+// selection chrome, so dotted rows must never feed this legacy fallback.
+var devinLegacyOpt = regexp.MustCompile(`^\s*[│║┃|]?\s*\d+\)\s+\S`)
+
 type devinOptRow struct {
 	y        int
 	n        int
@@ -64,18 +70,31 @@ func (devinAdapter) Detect(s *screen.Screen, ctx *SessionCtx) *StateMatch {
 				}
 				continue
 			}
-			if !numberedOpt.MatchString(line) {
+			if !devinLegacyOpt.MatchString(line) {
 				continue
 			}
 			if statusRow(line) {
-				continue // "1. [x] …" — todo/status row, not a menu option
+				continue // "1) [x] …" — todo/status row, not a menu option
 			}
 			head := y
-			for head-1 >= r.Y0 && numberedOpt.MatchString(s.RowText(head-1)) {
+			for head-1 >= r.Y0 && devinLegacyOpt.MatchString(s.RowText(head-1)) {
 				head--
 			}
 			rows := collectNumbered(s, head, r.Y1)
 			if rows == nil || rows[0] != head {
+				continue
+			}
+			// collectNumbered accepts dotted rows for other tools; the
+			// legacy devin fallback only survives when every row carries
+			// the parenthesized menu marker. Dotted rows are output lists.
+			legacy := true
+			for _, ry := range rows {
+				if !devinLegacyOpt.MatchString(s.RowText(ry)) {
+					legacy = false
+					break
+				}
+			}
+			if !legacy {
 				continue
 			}
 			// Any status row inside the run makes the whole block a

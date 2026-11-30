@@ -53,6 +53,40 @@ func TestDevinTodoListIsNotAPrompt(t *testing.T) {
 	}
 }
 
+// Live false positive (2026-11-30): Devin's final answer rendered a
+// markdown ordered list beneath a colon-ended lead-in. The lead-in is
+// prose, not a question; the list is output, not a menu. v3000 menus
+// carry selection chrome instead (the bare-menu path above).
+func TestDevinMarkdownNumberedListIsNotAPrompt(t *testing.T) {
+	s := screen.New(80, 24, 0)
+	feed(s, "After that, Phase 05 proceeds through:\r\n\r\n"+
+		"1. `builder_fields` / `builder_templates` migrations + sqlc\r\n"+
+		"2. Schema CRUD API with brokered/audited admin writes\r\n"+
+		"3. Deterministic assembly engine + workload-pack seeds\r\n"+
+		"4. MCP-surface awareness from agent config files\r\n"+
+		"5. Touch-native builder UI\r\n"+
+		"6. Copy-mode delivery\r\n\r\n"+
+		"❭ Ask Devin to build features, fix bugs, or work on your code")
+	if m := Devin().Detect(s, ctx()); m != nil {
+		t.Fatalf("markdown ordered list must not detect: %+v", m)
+	}
+}
+
+// v3000's todo rendering carries the status glyph before the number and
+// uses dotted rows. Even when contiguous it is a status display, never
+// an option menu (Rule 7).
+func TestDevinV3000TodoListIsNotAPrompt(t *testing.T) {
+	s := screen.New(80, 24, 0)
+	feed(s, " ● Updated todo list (3 items)\r\n"+
+		" │ ● 1. inspect the repo\r\n"+
+		" │ ○ 2. apply the fix\r\n"+
+		" └ ○ 3. commit\r\n\r\n"+
+		"❭ Guide Devin while it works")
+	if m := Devin().Detect(s, ctx()); m != nil {
+		t.Fatalf("v3000 todo list must not detect: %+v", m)
+	}
+}
+
 func TestAiderOptionPrompt(t *testing.T) {
 	s := screen.New(80, 24, 0)
 	feed(s, "tokens: 4.2k\r\n")

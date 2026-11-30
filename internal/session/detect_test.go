@@ -65,6 +65,46 @@ func TestDetectionFeed(t *testing.T) {
 	t.Fatal("screen model never saw the output")
 }
 
+// Detection transitions are per-attach broadcasts, not a competitive
+// channel: two panes watching the same session both need prompt and
+// prompt_clear. A slow pane receives the newest transition, never a stale
+// queued wait after the wait has already resolved.
+func TestStateSubscribeBroadcastsToEveryAttach(t *testing.T) {
+	s := &ptySession{}
+	a, unsuba := s.SubscribeState()
+	defer unsuba()
+	b, unsubb := s.SubscribeState()
+	defer unsubb()
+
+	wait := StateUpdate{State: domain.StateWaitingForInput}
+	s.notifyState(wait)
+	for name, ch := range map[string]<-chan StateUpdate{"a": a, "b": b} {
+		select {
+		case got := <-ch:
+			if got.State != wait.State {
+				t.Fatalf("%s first state = %s", name, got.State)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("%s missed first broadcast", name)
+		}
+	}
+
+	working := StateUpdate{State: domain.StateWorking}
+	waitingAgain := StateUpdate{State: domain.StateWaitingForInput}
+	s.notifyState(working)
+	s.notifyState(waitingAgain) // replaces working in both unconsumed feeds
+	for name, ch := range map[string]<-chan StateUpdate{"a": a, "b": b} {
+		select {
+		case got := <-ch:
+			if got.State != waitingAgain.State {
+				t.Fatalf("%s coalesced state = %s, want newest", name, got.State)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("%s missed coalesced broadcast", name)
+		}
+	}
+}
+
 // Full pipeline: real PTY → gate quiescence → fg binder → generic G1 →
 // waiting transition → session_state_log + agent.state on the bus.
 func TestRegistryPipeline(t *testing.T) {

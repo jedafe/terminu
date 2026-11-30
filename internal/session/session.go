@@ -60,7 +60,7 @@ type ptySession struct {
 	scr    *screen.Screen // §06 headless model — fed in readLoop
 	gt     *gate.Gate     // trigger gate — emits scan events on s.done
 
-	stateUp chan StateUpdate // detection transitions → session-WS frames
+	stateSubs map[chan StateUpdate]struct{} // per-attach detection transition feeds
 }
 
 // StateUpdate is one deduped detection transition for the session socket:
@@ -362,17 +362,17 @@ func (m *Manager) spawn(ctx context.Context, rec *domain.Session, cmdArgv, envPa
 		return nil, err
 	}
 	s := &ptySession{
-		rec:      rec,
-		cmd:      cmd,
-		ptmx:     ptmx,
-		buf:      newRing(m.cfg.SessionBufferKB * 1024),
-		conns:    map[*Client]struct{}{},
-		done:     make(chan struct{}),
-		readDone: make(chan struct{}),
-		stateUp:  make(chan StateUpdate, 8),
-		mgr:      m,
-		scr:      screen.New(rec.Cols, rec.Rows, m.cfg.ScreenScrollback),
-		gt:       gate.New(time.Duration(m.cfg.QuiescenceMS)*time.Millisecond, m.cfg.ScanBottomRows),
+		rec:       rec,
+		cmd:       cmd,
+		ptmx:      ptmx,
+		buf:       newRing(m.cfg.SessionBufferKB * 1024),
+		conns:     map[*Client]struct{}{},
+		done:      make(chan struct{}),
+		readDone:  make(chan struct{}),
+		stateSubs: make(map[chan StateUpdate]struct{}),
+		mgr:       m,
+		scr:       screen.New(rec.Cols, rec.Rows, m.cfg.ScreenScrollback),
+		gt:        gate.New(time.Duration(m.cfg.QuiescenceMS)*time.Millisecond, m.cfg.ScanBottomRows),
 	}
 	return s, nil
 }
@@ -564,8 +564,34 @@ func (s *ptySession) Screen() *screen.Screen { return s.scr }
 // GateEvents exposes the trigger-gate channel for the adapter runner.
 func (s *ptySession) GateEvents() <-chan gate.Event { return s.gt.Events }
 
-// StateUpdates is the session-WS feed of deduped detection transitions.
-func (s *ptySession) StateUpdates() <-chan StateUpdate { return s.stateUp }
+// SubscribeState registers one session-WS feed of deduped detection
+// transitions. Every attach gets its own feed: splits/two browsers must all
+// receive prompt and prompt_clear, not race one shared channel. The feed
+// coalesces to the newest transition when a client is behind — detection
+// state is a current-value surface, so a stale queued transition is worse
+// than no queued transition.
+func (s *ptySession) SubscribeState() (<-chan StateUpdate, func()) {
+	ch := make(chan StateUpdate, 1)
+	s.mu.Lock()
+	if s.stateSubs == nil {
+		s.stateSubs = make(map[chan StateUpdate]struct{})
+	}
+	s.stateSubs[ch] = struct{}{}
+	s.mu.Unlock()
+
+	var once sync.Once
+	unsubscribe := func() {
+		once.Do(func() {
+			s.mu.Lock()
+			if _, ok := s.stateSubs[ch]; ok {
+				delete(s.stateSubs, ch)
+				close(ch)
+			}
+			s.mu.Unlock()
+		})
+	}
+	return ch, unsubscribe
+}
 
 // CurrentState is the attach-time resync value for the state/prompt
 // frames: the registry's last transition, else the record's state.
@@ -576,13 +602,27 @@ func (s *ptySession) CurrentState() StateUpdate {
 	return StateUpdate{State: s.rec.State}
 }
 
-// notifyState pushes a transition to attached session sockets — never
-// blocks (an overflow drops to the next transition, client resyncs on
-// reattach anyway via the `state` frame cadence).
+// notifyState pushes a transition to every attached session socket without
+// blocking the detector. A full per-attach feed holds a superseded pending
+// transition; replace it with the newest one so prompt_clear can't strand
+// behind an already-obsolete wait.
 func (s *ptySession) notifyState(u StateUpdate) {
-	select {
-	case s.stateUp <- u:
-	default:
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for ch := range s.stateSubs {
+		select {
+		case ch <- u:
+			continue
+		default:
+		}
+		select {
+		case <-ch:
+		default:
+		}
+		select {
+		case ch <- u:
+		default:
+		}
 	}
 }
 

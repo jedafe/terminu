@@ -203,6 +203,11 @@ func (s *Server) wsSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Subscribe before the attach-time resync so a transition racing the
+	// snapshot lands in this attach's own feed instead of being missed.
+	ups, unsubscribe := sess.SubscribeState()
+	defer unsubscribe()
+
 	// Resync detection state for late attaches: emit the registry's last
 	// transition (covers a prompt raised while no client was watching).
 	var pending *adapter.Region
@@ -211,7 +216,6 @@ func (s *Server) wsSession(w http.ResponseWriter, r *http.Request) {
 	}
 
 	go func() {
-		ups := sess.StateUpdates()
 		for {
 			select {
 			case frame, ok := <-client.C:
@@ -234,7 +238,10 @@ func (s *Server) wsSession(w http.ResponseWriter, r *http.Request) {
 				if err != nil {
 					return
 				}
-			case u := <-ups:
+			case u, ok := <-ups:
+				if !ok {
+					return
+				}
 				var err error
 				if pending, err = sendStateFrames(c, u, pending); err != nil {
 					return
