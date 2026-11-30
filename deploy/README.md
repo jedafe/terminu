@@ -69,5 +69,15 @@ scripts/ci/container-smoke.sh terminu:local dist/tu-budget
 ```
 
 They assert the §12 hard lines: cold start under 3 s, idle RSS under
-150 MB, median input echo under 50 ms, and reconnect resync under 3 s over
-the real websocket contract.
+150 MB, median input echo under 50 ms with 10 ms simulated one-way
+websocket latency, and reconnect resync under 3 s over the real websocket
+contract.
+
+The publish steps are executable scripts rather than workflow-only YAML.
+Their argument validation and exact command plans can be rehearsed without
+touching GitHub or GHCR:
+
+```sh
+scripts/release/publish-binary.sh v0.0.0-review dist/terminu-server dist/terminu-server.sha256 --dry-run
+scripts/release/publish-container.sh terminu:local jedafe/terminu v0.0.0-review --dry-run
+```

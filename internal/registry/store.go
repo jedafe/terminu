@@ -30,6 +30,7 @@ type Registry struct {
 	mu   sync.RWMutex
 	byID map[string]*Manifest // resolved winners only
 
+	scanMu  sync.Mutex // serializes inventory scans; scan cost must not multiply
 	appsMu  sync.RWMutex
 	apps    []AppEntry // PATH+registry inventory (apps.go)
 	appsAt  time.Time

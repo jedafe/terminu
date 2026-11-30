@@ -72,9 +72,9 @@ func run() error {
 	if err := reg.Sync(ctx); err != nil {
 		return fmt.Errorf("registry sync: %w", err)
 	}
-	// §04: the installed-CLI inventory scans $PATH at boot, then
-	// refreshes periodically so new installs surface unprompted.
-	reg.RefreshApps()
+	// §04: the installed-CLI inventory starts in the background. Keeping
+	// the filesystem scan off the boot critical path makes cold start a
+	// property of the daemon rather than of the host's PATH size/mount health.
 	go reg.ScanLoop(ctx)
 	// §06: declared adapter pins persist; the fixture suite replays at
 	// boot so /api/adapters/{tool} reads a current pass/fail record.

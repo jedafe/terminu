@@ -295,6 +295,7 @@ func (s *Server) commandContext(w http.ResponseWriter, r *http.Request) {
 // the ⌘ apps modal: $PATH executables merged with every application
 // the registry carries manifests for.
 func (s *Server) appsInventory(w http.ResponseWriter, r *http.Request) {
+	s.reg.EnsureApps()
 	entries, at := s.reg.Apps()
 	writeJSON(w, 200, map[string]any{
 		"apps": entries, "count": len(entries), "scanned_at": at,

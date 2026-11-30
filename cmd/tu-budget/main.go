@@ -13,10 +13,13 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/coder/websocket"
@@ -33,6 +36,8 @@ type options struct {
 	minReplayBytes   int64
 	generatedLines   int
 	operationTimeout time.Duration
+	netemOneWayMS    float64
+	expectShellUser  string
 }
 
 type result struct {
@@ -41,6 +46,9 @@ type result struct {
 	ResyncMS       float64   `json:"resync_ms"`
 	ReplayBytes    int64     `json:"replay_bytes"`
 	SessionID      string    `json:"session_id"`
+	NetemOneWayMS  float64   `json:"netem_one_way_ms"`
+	ShellUserOK    bool      `json:"shell_user_verified"`
+	RecoveredDrop  bool      `json:"scrollback_recovered_after_drop"`
 }
 
 func main() {
@@ -62,6 +70,8 @@ func run() error {
 	flag.Int64Var(&o.minReplayBytes, "min-replay-bytes", 16384, "minimum scrollback bytes the resync must replay")
 	flag.IntVar(&o.generatedLines, "lines", 384, "scrollback lines to generate before resync")
 	flag.DurationVar(&o.operationTimeout, "operation-timeout", 3*time.Second, "per-operation timeout")
+	flag.Float64Var(&o.netemOneWayMS, "netem-one-way-ms", 10, "simulated one-way websocket network latency in ms (0 disables)")
+	flag.StringVar(&o.expectShellUser, "expect-shell-user", "", "when set, prove the spawned shell runs as this user")
 	flag.Parse()
 	if o.baseURL == "" || o.user == "" || o.pass == "" {
 		return errors.New("-url, -user, and -pass are required")
@@ -72,9 +82,20 @@ func run() error {
 	if o.generatedLines <= 0 {
 		return errors.New("-lines must be positive")
 	}
+	if o.netemOneWayMS < 0 {
+		return errors.New("-netem-one-way-ms must be non-negative")
+	}
 
 	ctx := context.Background()
 	hc := &httpClient{base: strings.TrimRight(o.baseURL, "/"), hc: &http.Client{Timeout: 10 * time.Second}}
+	if o.netemOneWayMS > 0 {
+		proxied, closeProxy, err := startLatencyProxy(o.baseURL, time.Duration(o.netemOneWayMS*float64(time.Millisecond)))
+		if err != nil {
+			return fmt.Errorf("latency proxy: %w", err)
+		}
+		defer closeProxy()
+		hc.wsBase = proxied
+	}
 	if err := hc.login(ctx, o.user, o.pass); err != nil {
 		return fmt.Errorf("login: %w", err)
 	}
@@ -125,6 +146,23 @@ func run() error {
 		return fmt.Errorf("clear input line: %w", err)
 	}
 
+	shellUserOK := false
+	if o.expectShellUser != "" {
+		userMarker := "TERMINU_USER:" + o.expectShellUser
+		// The typed echo contains TERMINU_USER:${u}, never the expanded
+		// expected user, so waiting for userMarker proves shell execution.
+		probe := "u=$(id -un); echo TERMINU_USER:${u}\r"
+		if err := writeBinary(c1, []byte(probe), o.operationTimeout); err != nil {
+			_ = c1.Close(websocket.StatusInternalError, "user probe write failed")
+			return fmt.Errorf("write shell-user probe: %w", err)
+		}
+		if err := r1.waitOutput(userMarker, o.operationTimeout); err != nil {
+			_ = c1.Close(websocket.StatusInternalError, "user probe missing")
+			return fmt.Errorf("shell user probe: expected %q: %w", userMarker, err)
+		}
+		shellUserOK = true
+	}
+
 	seed := fmt.Sprintf("%d", time.Now().UnixNano())
 	marker := "TERMINU_BUDGET_READY_" + seed
 	// The echoed command must not contain the contiguous marker, or the wait
@@ -135,10 +173,12 @@ func run() error {
 		_ = c1.Close(websocket.StatusInternalError, "generator write failed")
 		return fmt.Errorf("write scrollback generator: %w", err)
 	}
-	if err := r1.waitOutput(marker, 10*time.Second); err != nil {
-		_ = c1.Close(websocket.StatusInternalError, "generation incomplete")
-		return fmt.Errorf("generate scrollback: %w", err)
-	}
+	// A fast generator can legitimately overflow the first attachment's
+	// bounded live queue before a delayed network path drains it. That is
+	// the contract the drop+resync path exists for: the PTY and ring keep
+	// going, so accept a dropped first socket when the reconnect can prove
+	// the marker. Anything else remains a hard failure.
+	generationErr := r1.waitOutput(marker, 10*time.Second)
 	_ = c1.Close(websocket.StatusNormalClosure, "resync test")
 
 	c2, err := hc.dialSession(ctx, sessionID)
@@ -153,10 +193,20 @@ func run() error {
 		return fmt.Errorf("resync attach: %w", err)
 	}
 	resyncMS := elapsedMS(start)
+	recoveredDrop := false
+	if generationErr != nil {
+		if !bytes.Contains(r2.output, []byte(marker)) {
+			if err := r2.waitOutput(marker, 10*time.Second); err != nil {
+				return fmt.Errorf("generate scrollback: first attachment: %v; post-resync proof: %w", generationErr, err)
+			}
+		}
+		recoveredDrop = true
+	}
 
 	res := result{
 		InputMedianMS: inputMedian, InputSamplesMS: samples,
 		ResyncMS: resyncMS, ReplayBytes: replayBytes, SessionID: sessionID,
+		NetemOneWayMS: o.netemOneWayMS, ShellUserOK: shellUserOK, RecoveredDrop: recoveredDrop,
 	}
 	out, err := json.MarshalIndent(res, "", "  ")
 	if err != nil {
@@ -201,6 +251,7 @@ func writeBinary(c *websocket.Conn, data []byte, timeout time.Duration) error {
 
 type httpClient struct {
 	base   string
+	wsBase string // optional latency-simulated websocket endpoint
 	hc     *http.Client
 	cookie string
 }
@@ -285,7 +336,11 @@ func (c *httpClient) authorize(req *http.Request) {
 }
 
 func (c *httpClient) dialSession(ctx context.Context, id string) (*websocket.Conn, error) {
-	u := c.base + "/ws/session/" + id
+	base := c.base
+	if c.wsBase != "" {
+		base = c.wsBase
+	}
+	u := base + "/ws/session/" + id
 	if strings.HasPrefix(u, "http://") {
 		u = "ws://" + strings.TrimPrefix(u, "http://")
 	} else if strings.HasPrefix(u, "https://") {
@@ -306,6 +361,158 @@ func (c *httpClient) dialSession(ctx context.Context, id string) (*websocket.Con
 		return nil, err
 	}
 	return conn, nil
+}
+
+// latencyProxy is a small TCP netem used only by the budget client. It
+// models an asymmetric-network building block — one-way delay — without
+// serializing throughput: chunks are timestamped and released after the
+// delay, so streamed scrollback can pipeline just like packets on a LAN.
+type latencyProxy struct {
+	ln     net.Listener
+	target string
+	delay  time.Duration
+	done   chan struct{}
+	mu     sync.Mutex
+	conns  map[net.Conn]struct{}
+}
+
+func startLatencyProxy(baseURL string, delay time.Duration) (string, func(), error) {
+	u, err := url.Parse(baseURL)
+	if err != nil {
+		return "", nil, err
+	}
+	if u.Scheme != "http" {
+		return "", nil, fmt.Errorf("latency simulation supports plain http targets, got %q", u.Scheme)
+	}
+	host := u.Host
+	if u.Port() == "" {
+		host = net.JoinHostPort(u.Hostname(), "80")
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return "", nil, err
+	}
+	p := &latencyProxy{
+		ln: ln, target: host, delay: delay,
+		done: make(chan struct{}), conns: map[net.Conn]struct{}{},
+	}
+	go p.accept()
+	closeProxy := func() {
+		close(p.done)
+		_ = ln.Close()
+		p.mu.Lock()
+		for c := range p.conns {
+			_ = c.Close()
+		}
+		p.mu.Unlock()
+	}
+	return "http://" + ln.Addr().String(), closeProxy, nil
+}
+
+func (p *latencyProxy) accept() {
+	for {
+		client, err := p.ln.Accept()
+		if err != nil {
+			return
+		}
+		go p.handle(client)
+	}
+}
+
+func (p *latencyProxy) track(c net.Conn) func() {
+	p.mu.Lock()
+	p.conns[c] = struct{}{}
+	p.mu.Unlock()
+	return func() {
+		p.mu.Lock()
+		delete(p.conns, c)
+		p.mu.Unlock()
+	}
+}
+
+func (p *latencyProxy) handle(client net.Conn) {
+	upstream, err := net.DialTimeout("tcp", p.target, 5*time.Second)
+	if err != nil {
+		_ = client.Close()
+		return
+	}
+	untrackClient := p.track(client)
+	untrackUpstream := p.track(upstream)
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		pumpDelayed(upstream, client, p.delay, p.done)
+	}()
+	go func() {
+		defer wg.Done()
+		pumpDelayed(client, upstream, p.delay, p.done)
+	}()
+	go func() {
+		wg.Wait()
+		_ = client.Close()
+		_ = upstream.Close()
+		untrackClient()
+		untrackUpstream()
+	}()
+}
+
+type delayedPacket struct {
+	data    []byte
+	release time.Time
+}
+
+// pumpDelayed copies src → dst through a release-ordered delay queue.
+// Reading continues while prior packets wait, which is the important
+// difference from sleep-per-read: latency is simulated without turning a
+// 20 ms RTT into 20 ms of additional cost for every scrollback chunk.
+func pumpDelayed(dst net.Conn, src net.Conn, delay time.Duration, done <-chan struct{}) {
+	packets := make(chan delayedPacket, 128)
+	writeDone := make(chan struct{})
+	go func() {
+		defer close(writeDone)
+		for pkt := range packets {
+			if wait := time.Until(pkt.release); wait > 0 {
+				t := time.NewTimer(wait)
+				select {
+				case <-t.C:
+				case <-done:
+					t.Stop()
+					return
+				}
+			}
+			for len(pkt.data) > 0 {
+				n, err := dst.Write(pkt.data)
+				if err != nil {
+					return
+				}
+				pkt.data = pkt.data[n:]
+			}
+		}
+	}()
+
+	buf := make([]byte, 32*1024)
+	for {
+		n, err := src.Read(buf)
+		if n > 0 {
+			data := append([]byte(nil), buf[:n]...)
+			select {
+			case packets <- delayedPacket{data: data, release: time.Now().Add(delay)}:
+			case <-done:
+				close(packets)
+				<-writeDone
+				return
+			}
+		}
+		if err != nil {
+			break
+		}
+	}
+	close(packets)
+	<-writeDone
+	if tcp, ok := dst.(*net.TCPConn); ok {
+		_ = tcp.CloseWrite()
+	}
 }
 
 func readErr(r io.Reader) string {

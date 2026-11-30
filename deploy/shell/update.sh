@@ -54,7 +54,7 @@ git submodule update --init
 # The SPA is go:embed'd into the binary — rebuild it first, then swap
 # the embedded asset dir before `go build`.
 (cd apps/web && bun install && bun run build)
-rsync -a --delete apps/web/build/ internal/server/web/
+rsync -a --delete --exclude='/.keep' apps/web/build/ internal/server/web/
 
 # Atomic binary swap — writing over a running executable can ETXTBSY.
 go build -o "$BIN.new" ./cmd/terminu-server

@@ -52,10 +52,11 @@ type AppEntry struct {
 	Sources   []string `json:"sources,omitempty"`
 }
 
-// ScanLoop refreshes the PATH inventory on an interval until ctx ends —
-// boot calls RefreshApps synchronously first so the route never serves
-// an empty list during startup.
+// ScanLoop refreshes the PATH inventory immediately and then on an
+// interval until ctx ends. Callers run it in a goroutine: the scan is
+// useful inventory work, not part of the daemon's cold-start critical path.
 func (r *Registry) ScanLoop(ctx context.Context) {
+	r.RefreshApps()
 	t := time.NewTicker(appsScanInterval)
 	defer t.Stop()
 	for {
@@ -70,8 +71,11 @@ func (r *Registry) ScanLoop(ctx context.Context) {
 
 // RefreshApps rebuilds the inventory: executables on $PATH + the
 // well-known per-user dirs, merged with every application the registry
-// knows. Cheap — one readdir per dir.
+// knows. Scans are serialized — a first-demand route and the background
+// scanner must not multiply a slow filesystem walk.
 func (r *Registry) RefreshApps() {
+	r.scanMu.Lock()
+	defer r.scanMu.Unlock()
 	home := hostctx.Home()
 	seenDir := map[string]bool{}
 	var dirs []string
@@ -185,6 +189,19 @@ func (r *Registry) ResolveExe(exe string) string {
 		return filepath.Join(dir, exe)
 	}
 	return ""
+}
+
+// EnsureApps blocks only the inventory consumer until the first scan has
+// completed. Boot does not call it; the apps modal does. That keeps cold
+// start stable while preventing the route from presenting an empty cache
+// as though the host had no executables.
+func (r *Registry) EnsureApps() {
+	r.appsMu.RLock()
+	scanned := !r.appsAt.IsZero()
+	r.appsMu.RUnlock()
+	if !scanned {
+		r.RefreshApps()
+	}
 }
 
 // Apps returns the cached inventory + when it was built.

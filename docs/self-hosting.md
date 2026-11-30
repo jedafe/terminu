@@ -156,8 +156,11 @@ terminu ALL=(japa) NOPASSWD: ALL
 ```
 
 Understand what this grants: the `terminu` service can operate as `japa`.
-That is the point of host placement, but it is not a least-privilege
-container boundary.
+That is the point of host placement. A narrower-looking sudoers rule cannot
+meaningfully contain it — a terminal service must be able to execute
+arbitrary commands as the target user — so do not treat sudoers syntax as a
+security boundary. Isolate the service account and choose container mode if
+that privilege grant is unacceptable.
 
 Install `/etc/systemd/system/terminu.service`:
 
@@ -192,8 +195,18 @@ curl -fsS "http://10.0.25.1:7701/api/system/health"
 ```
 
 Host-mode sessions are spawned through non-interactive sudo as `TU_HOST_USER`,
-with structured argv and the requested working directory preserved. If startup
-works but spawning fails, check the sudoers entry first — `sudo -n` cannot prompt.
+with structured argv and the requested working directory preserved. The working
+directory is entered after the account switch, so private home directories work.
+If startup works but spawning fails, check the sudoers entry first — `sudo -n`
+cannot prompt.
+
+On a systemd host with separate service/session users, the exact placement can
+be smoke-tested without touching the production service:
+
+```sh
+scripts/ci/host-placement-smoke.sh \
+  dist/terminu-server dist/tu-budget terminu japa
+```
 
 ## Placement 3 — server container
 
@@ -312,6 +325,6 @@ operations; its integrity is part of the security model.
 | Health probe fails | service logs, `TU_BIND`/`TU_PORT`, proxy target |
 | Login works locally but not through proxy | `TU_PUBLIC_URL`, `TU_ALLOWED_ORIGINS`, proxy websocket headers |
 | Every client is rate-limited together | configure `TU_TRUSTED_PROXY` for the proxy address |
-| Host-mode spawn fails | `TU_HOST_USER`, sudoers, `sudo -n` non-interactive behavior |
+| Host-mode spawn fails | `TU_HOST_USER`, sudoers, `sudo -n`, target-home traversal; run `scripts/ci/host-placement-smoke.sh` |
 | Container cannot see host files | expected in container mode; use host placement or explicit nsenter |
 | Shell is not the one expected | set `TU_DEFAULT_SHELL` explicitly |

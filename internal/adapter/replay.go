@@ -7,6 +7,7 @@ package adapter
 
 import (
 	"log/slog"
+	"strings"
 
 	"github.com/jedafe/terminu/internal/screen"
 )
@@ -37,8 +38,10 @@ type SmokeResult struct {
 
 // SmokeAll replays every embedded fixture through the same screen model
 // Detect reads in production. `generic/` fixtures drive DetectGeneric;
-// tool dirs drive their curated adapter. Pass = replay clean, Detect
-// non-nil, no panic.
+// tool dirs drive their curated adapter. Positive fixtures pass when
+// Detect is non-nil; versions ending in `neg` are negative evidence and
+// pass only when Detect is nil. Both directions are release evidence —
+// treating a correct negative as a failure makes boot warnings meaningless.
 func SmokeAll() []SmokeResult {
 	refs := ListFixtures()
 	out := make([]SmokeResult, 0, len(refs))
@@ -78,9 +81,17 @@ func smokeOne(ref FixtureRef) (res SmokeResult) {
 		res.Err = "unknown tool"
 		return
 	}
-	res.Pass = m != nil
-	if !res.Pass {
-		res.Err = "no match"
+	negative := strings.HasSuffix(ref.Version, "neg")
+	if negative {
+		res.Pass = m == nil
+		if !res.Pass {
+			res.Err = "negative fixture matched"
+		}
+	} else {
+		res.Pass = m != nil
+		if !res.Pass {
+			res.Err = "no match"
+		}
 	}
 	return
 }

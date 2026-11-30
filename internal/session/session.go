@@ -121,19 +121,25 @@ func (m *Manager) spawnArgv(t domain.Target, rec *domain.Session, cmdArgv, envPa
 			// through the target shell's -c, re-splitting argv elements
 			// that contain spaces (fish's `-C source <file>`) and
 			// dropping the requested cwd (a login shell always lands in
-			// the target home). `-H` fixes HOME, `--chdir` carries the
-			// working dir (defaulting to the session user's home — the
-			// login-shell contract), and the env wrapper inside argv
-			// applies profile env AFTER sudo env_reset.
+			// the target home). `-H` fixes HOME. The cwd is applied by a
+			// fixed POSIX-sh trampoline after the account switch rather
+			// than sudo --chdir: sudo evaluates --chdir before the switch,
+			// so a service user cannot traverse the target user's private
+			// home even though the target user could. cwd and argv travel
+			// as positional parameters — never interpolated into the shell
+			// program text — and `"$@"` re-expands them without resplitting.
+			// Unlike a self-binary trampoline, this also works when the
+			// daemon install path is deliberately not traversable by the
+			// target account.
 			cwd := rec.Cwd
 			if cwd == "" {
 				cwd = hostctx.Home()
 			}
-			sudo := []string{"-n", "-Hu", u}
-			if cwd != "" {
-				sudo = append(sudo, "--chdir", cwd)
+			if cwd == "" {
+				cwd = "/"
 			}
-			sudo = append(sudo, "--")
+			argv = hostChdirArgv(cwd, argv)
+			sudo := []string{"-n", "-Hu", u, "--"}
 			return "sudo", append(sudo, argv...), nil
 		}
 		return argv[0], argv[1:], nil
@@ -208,6 +214,15 @@ func argvParse(s string) []string {
 		return nil
 	}
 	return out
+}
+
+// hostChdirArgv carries cwd and command through /bin/sh without shell
+// interpolation: the program text is constant, while cwd/argv occupy
+// positional parameters. After `shift`, `"$@"` expands each original argv
+// element exactly once, including elements containing spaces.
+func hostChdirArgv(cwd string, argv []string) []string {
+	out := []string{"/bin/sh", "-c", `cd "$1" || exit 126; shift; exec "$@"`, "terminu-host-exec", cwd}
+	return append(out, argv...)
 }
 
 // withEnvPairs wraps argv in `env K=V …` so assignments survive sudo
@@ -318,8 +333,9 @@ func (m *Manager) spawn(ctx context.Context, rec *domain.Session, cmdArgv, envPa
 	if m.cfg.LocalTargetMode != "nsenter" {
 		// Unset cwd defaults to the service user's home, not the daemon's
 		// WorkingDirectory — shells should open where the user lives.
-		// When sudo -iu crosses into another account it owns cwd+env
-		// itself; setting Dir to a foreign home would fail the spawn.
+		// A cross-account sudo spawn owns cwd itself through the positional
+		// trampoline; setting Dir to a foreign home here would fail before
+		// sudo even started.
 		sudoing := m.cfg.LocalTargetMode == "host" && m.cfg.HostUser != "" && m.cfg.HostUser != currentUser()
 		if !sudoing {
 			if rec.Cwd == "" {

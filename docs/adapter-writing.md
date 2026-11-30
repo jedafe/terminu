@@ -54,6 +54,10 @@ session. Capture separate fixtures for:
 - ordinary busy/output screens that must not match
 - markdown/todo/progress enumerations that look like menus but are not interactive
 
+Name negative-fixture version directories with a `neg` suffix (for example
+`g2neg`) so boot-time smoke replay knows they pass only when detection
+returns `nil`. Positive fixtures use ordinary version names.
+
 The `.cast` file is asciinema-v2 output. The replay harness feeds it
 through the same vendored VT model used in production, so your test is
 validating the adapter against the real rendering pipeline rather than a

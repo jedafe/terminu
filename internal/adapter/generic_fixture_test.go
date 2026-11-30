@@ -121,3 +121,21 @@ func TestFixtureG2NegativePlan(t *testing.T) {
 		}
 	}
 }
+
+func TestSmokeAllHonorsNegativeFixtures(t *testing.T) {
+	var sawPositive, sawNegative bool
+	for _, res := range SmokeAll() {
+		if !res.Pass {
+			t.Errorf("%s smoke failed: %s", res.Path, res.Err)
+		}
+		if res.Path == "fixtures/generic/g2/menu.cast" {
+			sawPositive = true
+		}
+		if res.Path == "fixtures/generic/g2neg/plan.cast" {
+			sawNegative = true
+		}
+	}
+	if !sawPositive || !sawNegative {
+		t.Fatalf("fixture inventory incomplete: positive=%v negative=%v", sawPositive, sawNegative)
+	}
+}

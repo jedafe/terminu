@@ -29,7 +29,7 @@ git pull --ff-only
 git submodule update --init
 
 (cd apps/web && bun install && bun run build)
-rsync -a --delete apps/web/build/ internal/server/web/
+rsync -a --delete --exclude='/.keep' apps/web/build/ internal/server/web/
 
 go build -o "$BIN.new" ./cmd/terminu-server
 mv "$BIN.new" "$BIN"

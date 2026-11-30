@@ -41,3 +41,11 @@ func TestArgvRoundTrip(t *testing.T) {
 		t.Fatalf("corrupt: got %v", got)
 	}
 }
+
+func TestHostChdirArgvUsesConstantProgramAndPositionalArgs(t *testing.T) {
+	got := hostChdirArgv("/home/op dir", []string{"env", "MSG=hello world", "zsh", "-l"})
+	want := []string{"/bin/sh", "-c", `cd "$1" || exit 126; shift; exec "$@"`, "terminu-host-exec", "/home/op dir", "env", "MSG=hello world", "zsh", "-l"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %#v want %#v", got, want)
+	}
+}
