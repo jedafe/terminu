@@ -6,3 +6,4 @@ apps/web/.svelte-kit
 apps/web/build
 internal/server/web
 *.log
+dist

@@ -3,11 +3,12 @@
 /apps/web/node_modules/
 /apps/web/build/
 /apps/web/.svelte-kit/
-/internal/server/web/
-!internal/server/web/index.html
+/internal/server/web/*
+!/internal/server/web/.keep
 *.db
 *.db-wal
 *.db-shm
 .DS_Store
 .playwright-mcp/
 /bin/
+/dist/

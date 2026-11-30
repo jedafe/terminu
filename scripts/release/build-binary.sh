@@ -6,6 +6,10 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 OUT="${1:-$ROOT/dist/terminu-server}"
+case "$OUT" in
+	/*) ;;
+	*) OUT="$PWD/$OUT" ;;
+esac
 mkdir -p "$(dirname "$OUT")"
 
 cd "$ROOT/apps/web"
@@ -14,7 +18,7 @@ bun run build
 
 cd "$ROOT"
 mkdir -p internal/server/web
-rsync -a --delete apps/web/build/ internal/server/web/
+rsync -a --delete --exclude='/.keep' apps/web/build/ internal/server/web/
 
 TMP_OUT="$OUT.tmp.$$"
 trap 'rm -f "$TMP_OUT"' EXIT

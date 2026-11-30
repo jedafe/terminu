@@ -5,7 +5,10 @@ import { defineConfig } from 'vite';
 // remote dev instance retarget the API proxy / widen allowedHosts without
 // editing this file. Defaults preserve the local loopback flow.
 const apiOrigin = process.env.TU_WEB_DEV_API_ORIGIN ?? 'http://127.0.0.1:7700';
-const devPort = Number.parseInt(process.env.TU_WEB_DEV_PORT ?? '5173', 10) || 5173;
+const devPortRaw = process.env.TU_WEB_DEV_PORT ?? '5173';
+const devPort = /^\d+$/.test(devPortRaw) && Number(devPortRaw) > 0 && Number(devPortRaw) < 65536
+	? Number(devPortRaw)
+	: 5173;
 const allowedHosts = (process.env.TU_WEB_DEV_ALLOWED_HOSTS ?? '')
 	.split(',')
 	.map((h) => h.trim())

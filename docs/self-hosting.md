@@ -47,6 +47,9 @@ Generate a session secret with any CSPRNG, for example:
 openssl rand -base64 32
 ```
 
+Store it durably in the deployment's environment file. Treat it as stable
+operational state: changing it invalidates existing login sessions.
+
 The complete configuration surface is in [environment.md](environment.md).
 
 ## Networking and TLS

@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -75,6 +76,12 @@ func main() {
 	}()
 	go func() { _, _ = copyErr(ptmx, os.Stdin) }()
 
+	if dir := filepath.Dir(out); dir != "." {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			fmt.Fprintln(os.Stderr, "create fixture dir:", err)
+			os.Exit(1)
+		}
+	}
 	f, err := os.Create(out)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "create:", err)

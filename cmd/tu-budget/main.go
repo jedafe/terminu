@@ -23,16 +23,16 @@ import (
 )
 
 type options struct {
-	baseURL         string
-	user            string
-	pass            string
-	shell           string
-	samples         int
-	maxInputMS      float64
-	maxResyncMS     float64
-	minReplayBytes  int64
-	generatedLines  int
-	operationTimout time.Duration
+	baseURL          string
+	user             string
+	pass             string
+	shell            string
+	samples          int
+	maxInputMS       float64
+	maxResyncMS      float64
+	minReplayBytes   int64
+	generatedLines   int
+	operationTimeout time.Duration
 }
 
 type result struct {
@@ -61,7 +61,7 @@ func run() error {
 	flag.Float64Var(&o.maxResyncMS, "max-resync-ms", 3000, "maximum reconnect/resync latency")
 	flag.Int64Var(&o.minReplayBytes, "min-replay-bytes", 16384, "minimum scrollback bytes the resync must replay")
 	flag.IntVar(&o.generatedLines, "lines", 384, "scrollback lines to generate before resync")
-	flag.DurationVar(&o.operationTimout, "operation-timeout", 3*time.Second, "per-operation timeout")
+	flag.DurationVar(&o.operationTimeout, "operation-timeout", 3*time.Second, "per-operation timeout")
 	flag.Parse()
 	if o.baseURL == "" || o.user == "" || o.pass == "" {
 		return errors.New("-url, -user, and -pass are required")
@@ -89,7 +89,7 @@ func run() error {
 		return fmt.Errorf("session websocket: %w", err)
 	}
 	r1 := &sessionReader{c: c1}
-	if _, _, err := r1.attach(0, o.operationTimout); err != nil {
+	if _, _, err := r1.attach(0, o.operationTimeout); err != nil {
 		_ = c1.Close(websocket.StatusInternalError, "attach failed")
 		return fmt.Errorf("initial attach: %w", err)
 	}
@@ -107,11 +107,11 @@ func run() error {
 	for i := 0; i < o.samples; i++ {
 		token := fmt.Sprintf("TUQ%dX%d", time.Now().UnixNano()%100000000, i)
 		start := time.Now()
-		if err := writeBinary(c1, []byte(token), o.operationTimout); err != nil {
+		if err := writeBinary(c1, []byte(token), o.operationTimeout); err != nil {
 			_ = c1.Close(websocket.StatusInternalError, "write failed")
 			return fmt.Errorf("input sample %d write: %w", i, err)
 		}
-		if err := r1.waitOutput(token, o.operationTimout); err != nil {
+		if err := r1.waitOutput(token, o.operationTimeout); err != nil {
 			_ = c1.Close(websocket.StatusInternalError, "echo missing")
 			return fmt.Errorf("input sample %d echo: %w", i, err)
 		}
@@ -120,7 +120,7 @@ func run() error {
 	inputMedian := median(samples)
 
 	// Clear the unsubmitted echo-measurement line before typing the generator.
-	if err := writeBinary(c1, []byte{0x15}, o.operationTimout); err != nil { // ctrl-u
+	if err := writeBinary(c1, []byte{0x15}, o.operationTimeout); err != nil { // ctrl-u
 		_ = c1.Close(websocket.StatusInternalError, "clear failed")
 		return fmt.Errorf("clear input line: %w", err)
 	}
@@ -131,7 +131,7 @@ func run() error {
 	// would finish before the shell generated output. Splitting it across a
 	// shell variable keeps typed echo and generated output distinct.
 	cmd := fmt.Sprintf("i=0; while [ \"$i\" -lt %d ]; do printf 'terminu-budget-line-%%03d-abcdefghijklmnopqrstuvwxyz0123456789\\n' \"$i\"; i=$((i+1)); done; m=TERMINU_BUDGET_REA; echo ${m}DY_%s\r", o.generatedLines, seed)
-	if err := writeBinary(c1, []byte(cmd), o.operationTimout); err != nil {
+	if err := writeBinary(c1, []byte(cmd), o.operationTimeout); err != nil {
 		_ = c1.Close(websocket.StatusInternalError, "generator write failed")
 		return fmt.Errorf("write scrollback generator: %w", err)
 	}
