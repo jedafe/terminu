@@ -14,6 +14,8 @@ COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
 COPY --from=web /build/build ./internal/server/web
+# .gz siblings — static.go serves them when the client accepts gzip.
+RUN bash scripts/release/precompress-web.sh
 RUN CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o /out/terminu-server ./cmd/terminu-server
 
 # util-linux ships nsenter — required for TU_LOCAL_TARGET_MODE=nsenter

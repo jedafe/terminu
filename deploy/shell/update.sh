@@ -55,6 +55,9 @@ git submodule update --init
 # the embedded asset dir before `go build`.
 (cd apps/web && bun install && bun run build)
 rsync -a --delete --exclude='/.keep' apps/web/build/ internal/server/web/
+# Precompressed .gz siblings let static.go serve the heavy assets under
+# Content-Encoding — see scripts/release/precompress-web.sh.
+bash scripts/release/precompress-web.sh
 
 # Atomic binary swap — writing over a running executable can ETXTBSY.
 go build -o "$BIN.new" ./cmd/terminu-server

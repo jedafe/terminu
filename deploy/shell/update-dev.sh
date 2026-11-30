@@ -30,6 +30,9 @@ git submodule update --init
 
 (cd apps/web && bun install && bun run build)
 rsync -a --delete --exclude='/.keep' apps/web/build/ internal/server/web/
+# Same .gz precompression as the prod path — dev serves the embedded SPA
+# byte-identical to what promote.sh ships.
+bash scripts/release/precompress-web.sh
 
 go build -o "$BIN.new" ./cmd/terminu-server
 mv "$BIN.new" "$BIN"

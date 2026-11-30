@@ -4,6 +4,7 @@ package server
 
 import (
 	"embed"
+	"io"
 	"io/fs"
 	"net/http"
 	"path"
@@ -19,10 +20,20 @@ func (s *Server) staticHandler() http.HandlerFunc {
 	if err != nil {
 		sub = webFS
 	}
-	fileServer := http.FileServer(http.FS(sub))
+	return serveStatic(sub)
+}
+
+// serveStatic serves fsys with SPA fallback. Deploy builds ship
+// precompressed ".gz" siblings for the heavy assets
+// (scripts/precompress-web.sh) — served when the client accepts gzip;
+// absent siblings fall through to the plain file, so un-built local
+// trees behave exactly as before.
+func serveStatic(fsys fs.FS) http.HandlerFunc {
+	fileServer := http.FileServer(http.FS(fsys))
 	return func(w http.ResponseWriter, r *http.Request) {
 		p := path.Clean("/" + r.URL.Path)
-		if f, err := sub.Open(strings.TrimPrefix(p, "/")); err == nil {
+		name := strings.TrimPrefix(p, "/")
+		if f, err := fsys.Open(name); err == nil {
 			f.Close()
 			// Vite emits content-hashed names under _app/immutable —
 			// safe to cache effectively forever. Everything else (the
@@ -33,6 +44,9 @@ func (s *Server) staticHandler() http.HandlerFunc {
 			} else {
 				w.Header().Set("Cache-Control", "no-cache")
 			}
+			if serveGzipVariant(w, r, fsys, name) {
+				return
+			}
 			fileServer.ServeHTTP(w, r)
 			return
 		}
@@ -41,4 +55,41 @@ func (s *Server) staticHandler() http.HandlerFunc {
 		r.URL.Path = "/"
 		fileServer.ServeHTTP(w, r)
 	}
+}
+
+// serveGzipVariant streams name+".gz" when present and the client accepts
+// gzip. ServeContent derives Content-Type from the real name — .gz carries
+// no meaningful extension — and keeps conditional-request handling.
+func serveGzipVariant(w http.ResponseWriter, r *http.Request, fsys fs.FS, name string) bool {
+	if !acceptsEncoding(r, "gzip") {
+		return false
+	}
+	f, err := fsys.Open(name + ".gz")
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil || st.IsDir() {
+		return false
+	}
+	rs, ok := f.(io.ReadSeeker)
+	if !ok {
+		return false
+	}
+	w.Header().Set("Content-Encoding", "gzip")
+	w.Header().Add("Vary", "Accept-Encoding")
+	http.ServeContent(w, r, name, st.ModTime(), rs)
+	return true
+}
+
+// acceptsEncoding checks the Accept-Encoding token list — a substring scan
+// would match "xgzip" and send bytes the client cannot decode.
+func acceptsEncoding(r *http.Request, enc string) bool {
+	for tok := range strings.SplitSeq(r.Header.Get("Accept-Encoding"), ",") {
+		if strings.EqualFold(strings.TrimSpace(strings.SplitN(tok, ";", 2)[0]), enc) {
+			return true
+		}
+	}
+	return false
 }
