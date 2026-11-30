@@ -566,13 +566,27 @@
 	let pullStart = -1;
 	let pullX = -1;
 	let gestureSel = false;
+	// ghostty-web has no touch scroller — xterm scrolled its DOM
+	// viewport natively, ghostty only listens for wheel/mouse — so the
+	// touch layer owns drag-scroll: the gesture offsets the pointerdown
+	// viewportY by whole cell rows (drag down = further into scrollback).
+	let scrollDrag: { y: number; vy: number } | null = null;
+	function cellH() {
+		return (
+			term?.renderer?.getMetrics()?.height ||
+			el.clientHeight / Math.max(1, term?.rows ?? 24)
+		);
+	}
 	function armPull(e: PointerEvent) {
 		pullStart = -1;
 		if (!onpull && !onpullrelease) return;
 		if (e.pointerType !== 'touch') return;
 		if (gestureSel) return;
 		if (tuiMouse()) return;
-		if ((term?.getViewportY() ?? 0) !== 0) return;
+		// xterm's viewportY===0 (oldest scrollback line on top) is
+		// ghostty's viewportY===scrollbackLength — distance-back hits the
+		// cap when the viewport can't scroll further up.
+		if (Math.floor(term?.getViewportY() ?? 0) < scrollbackLength()) return;
 		pullStart = e.clientY;
 		pullX = e.clientX;
 	}
@@ -595,6 +609,10 @@
 			lpAt = Date.now();
 			lpTimer = setTimeout(lpFire, LP_MS);
 			armPull(e);
+			scrollDrag =
+				!gestureSel && !tuiMouse() && pullStart < 0
+					? { y: e.clientY, vy: term?.getViewportY() ?? 0 }
+					: null;
 		});
 		// While a select gesture is armed, own the whole gesture: no
 		// scroll claim, no compat events — the synthetic stream below
@@ -606,12 +624,14 @@
 			},
 			{ passive: false }
 		);
-		// Same scroll-claim guard as the shell: while a pull is armed,
-		// cancel the browser's claim or the drag dies as pointercancel.
+		// Same scroll-claim guard as the shell: while a pull is armed
+		// (or a scroll/select drag is running), cancel the browser's
+		// claim or the drag dies as pointercancel.
 		el.addEventListener(
 			'touchmove',
 			(e) => {
-				if ((pullStart >= 0 || touchSel) && e.cancelable) e.preventDefault();
+				if ((pullStart >= 0 || touchSel || scrollDrag) && e.cancelable)
+					e.preventDefault();
 			},
 			{ passive: false }
 		);
@@ -621,8 +641,16 @@
 				const dy = e.clientY - pullStart;
 				const dx = Math.abs(e.clientX - pullX);
 				// reversed or horizontal-dominant → select/scroll gesture
-				if (dy < -6 || (dx > 12 && dx > Math.abs(dy))) pullStart = -1;
-				else onpull?.(dy > 0 ? dy : 0);
+				if (dy < -6 || (dx > 12 && dx > Math.abs(dy))) {
+					pullStart = -1;
+					// The drag didn't become a pull — hand it back to
+					// scrolling so the gesture isn't dead until pointerup.
+					scrollDrag = { y: e.clientY, vy: term?.getViewportY() ?? 0 };
+				} else onpull?.(dy > 0 ? dy : 0);
+			}
+			if (scrollDrag && pullStart < 0 && e.pointerType === 'touch') {
+				const vy = scrollDrag.vy + (e.clientY - scrollDrag.y) / cellH();
+				term?.scrollToLine(Math.max(0, Math.min(scrollbackLength(), vy)));
 			}
 			if (touchSel && selDown && e.pointerType === 'touch') {
 				if (!selLive) {
@@ -669,6 +697,7 @@
 				selLive = false;
 				selDown = null;
 			}
+			scrollDrag = null;
 			gestureSel = false;
 			forceSelectGesture = false;
 			cancelLp();
@@ -684,6 +713,7 @@
 				selLive = false;
 				selDown = null;
 			}
+			scrollDrag = null;
 			gestureSel = false;
 			forceSelectGesture = false;
 			cancelLp();
