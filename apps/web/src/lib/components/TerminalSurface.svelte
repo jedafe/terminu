@@ -9,7 +9,8 @@
 	import { loadGhostty } from '$lib/ghostty';
 	import { GHOSTTY_DISPOSE_CLEANUP } from '$lib/ghostty-cleanup';
 	import { OscOutputProcessor } from '$lib/osc-output';
-	import { findNextInBuffer } from '$lib/terminal-search';
+	import { findNextInBuffer, type SearchHit } from '$lib/terminal-search';
+	import { countLf, restoredViewportY } from '$lib/viewport-restore';
 
 	let {
 		sessionId,
@@ -41,14 +42,17 @@
 	const output = new OscOutputProcessor();
 	let nativeMouseTracking: (() => boolean) | null = null;
 	let forceSelectGesture = false;
-	let searchHit: { line: number; column: number; width: number } | null = null;
-	let hitBox: { left: number; top: number; width: number; height: number } | null = $state(null);
+	let searchHit: SearchHit | null = null;
+	let hitBoxes: { left: number; top: number; width: number; height: number }[] = $state([]);
 
 	// Custom scroll thumb — ghostty's built-in canvas scrollbar is suppressed
 	// because this overlay already owns the touch-friendly terminal chrome.
 	let vshow = $state(false);
 	let vtop = $state(0);
 	let vheight = $state(0);
+	// Scrollback line cap handed to the Terminal — the viewport restore
+	// needs it to know when buffer length stops reflecting new output.
+	let scrollbackCap = 2000;
 
 	function scrollbackLength() {
 		if (!term) return 0;
@@ -132,13 +136,13 @@
 			if (cancelled) return;
 			const { ghostty, Terminal, FitAddon } = ghosttyWeb;
 
-			const scrollbackLines = kb > 0 ? Math.max(500, Math.ceil((kb * 1024) / 64)) : 2000;
+			scrollbackCap = kb > 0 ? Math.max(500, Math.ceil((kb * 1024) / 64)) : 2000;
 			term = new Terminal({
 				ghostty,
 				fontFamily: 'ui-monospace, "JetBrains Mono", Menlo, monospace',
 				fontSize: 14,
 				cursorBlink: true,
-				scrollback: scrollbackLines,
+				scrollback: scrollbackCap,
 				// the prior renderer scrolled discontinuously; instant positioning also keeps
 				// the custom thumb and selection math exact on touch drags.
 				smoothScrollDuration: 0,
@@ -211,7 +215,25 @@
 							})
 							.catch(() => {});
 					}
-					if (processed.data.length) term.write(processed.data);
+					if (processed.data.length) {
+						// ghostty snaps the viewport to bottom on every write;
+						// xterm keeps a scrollback-reading viewport anchored.
+						// Snapshot, write, restore — the in-write snap never
+						// reaches a render frame.
+						const vy = term.getViewportY();
+						const sb = scrollbackLength();
+						term.write(processed.data);
+						if (vy > 0) {
+							const target = restoredViewportY(
+								vy,
+								sb,
+								scrollbackLength(),
+								countLf(processed.data),
+								sb >= scrollbackCap
+							);
+							if (target !== term.getViewportY()) term.scrollToLine(target);
+						}
+					}
 					updateThumb();
 				},
 				open: () => {
@@ -765,33 +787,35 @@
 
 	function positionSearchHit() {
 		if (!term || !searchHit || !el) {
-			hitBox = null;
-			return;
-		}
-		const row = searchHit.line - topLine();
-		if (row < 0 || row >= term.rows) {
-			hitBox = null;
+			hitBoxes = [];
 			return;
 		}
 		const canvas = el.querySelector('canvas');
 		const metrics = term.renderer?.getMetrics();
 		if (!canvas || !metrics) {
-			hitBox = null;
+			hitBoxes = [];
 			return;
 		}
+		const top = topLine();
 		const cr = canvas.getBoundingClientRect();
 		const hr = el.getBoundingClientRect();
-		hitBox = {
-			left: cr.left - hr.left + searchHit.column * metrics.width,
-			top: cr.top - hr.top + row * metrics.height,
-			width: Math.max(metrics.width, searchHit.width * metrics.width),
-			height: metrics.height
-		};
+		const boxes = [];
+		for (const seg of searchHit.segments) {
+			const row = seg.line - top;
+			if (row < 0 || row >= term.rows) continue;
+			boxes.push({
+				left: cr.left - hr.left + seg.column * metrics.width,
+				top: cr.top - hr.top + row * metrics.height,
+				width: Math.max(metrics.width, seg.width * metrics.width),
+				height: metrics.height
+			});
+		}
+		hitBoxes = boxes;
 	}
 
 	function clearSearch() {
 		searchHit = null;
-		hitBox = null;
+		hitBoxes = [];
 	}
 
 	function doSearch() {
@@ -838,15 +862,15 @@
 		</div>
 	{/if}
 
-	{#if hitBox}
+	{#each hitBoxes as box}
 		<div
 			class="searchhit"
-			style:left="{hitBox.left}px"
-			style:top="{hitBox.top}px"
-			style:width="{hitBox.width}px"
-			style:height="{hitBox.height}px"
+			style:left="{box.left}px"
+			style:top="{box.top}px"
+			style:width="{box.width}px"
+			style:height="{box.height}px"
 		></div>
-	{/if}
+	{/each}
 
 	{#if status === 'reconnecting'}
 		<div class="banner">reconnecting…</div>
