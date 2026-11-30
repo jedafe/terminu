@@ -43,6 +43,11 @@ function decodeBase64Utf8(payload: string): string | null {
 // allocator-dependent handling. All other bytes pass through unchanged.
 export class OscOutputProcessor {
 	private pending: Uint8Array | null = null;
+	// An unterminated OSC past MAX_OSC_BUFFER is discarded rather than
+	// buffered (memory DoS) or rendered (garbage on the grid). Discarding
+	// ends at the next terminator — per spec a bare ESC also aborts an OSC,
+	// so the bytes after it are processed normally.
+	private discarding = false;
 
 	process(input: Uint8Array): OscOutput {
 		let data = input;
@@ -60,6 +65,31 @@ export class OscOutputProcessor {
 		const scanLimit = data.length > 0 && data[data.length - 1] === ESC ? data.length - 1 : data.length;
 
 		while (i < scanLimit - 1) {
+			if (this.discarding) {
+				let j = i;
+				for (; j < scanLimit; j++) {
+					if (data[j] === BEL) {
+						j++;
+						break;
+					}
+					if (data[j] === ESC) {
+						// ESC\ ends the discard; any other ESC aborts the OSC
+						// and begins a new sequence — resume at the ESC.
+						if (j + 1 < scanLimit && data[j + 1] === ST) j += 2;
+						break;
+					}
+				}
+				if (j >= scanLimit) {
+					cursor = scanLimit;
+					i = scanLimit;
+					break;
+				}
+				this.discarding = false;
+				i = j;
+				cursor = j;
+				continue;
+			}
+
 			if (data[i] !== ESC || data[i + 1] !== OSC) {
 				i++;
 				continue;
@@ -87,8 +117,9 @@ export class OscOutputProcessor {
 				if (tail.length <= MAX_OSC_BUFFER) {
 					this.pending = tail;
 				} else {
-					// A hostile/buggy unterminated OSC must not grow memory forever.
-					parts.push(tail);
+					// A hostile/buggy unterminated OSC must not grow memory
+					// forever — swallow it instead of painting it.
+					this.discarding = true;
 				}
 				cursor = data.length;
 				break;

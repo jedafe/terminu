@@ -77,4 +77,38 @@ describe('terminal-search', () => {
 		};
 		expect(findNextInBuffer(buffer, 'foobar', 0)).toBeNull();
 	});
+
+	test('charAt + skipChars step through repeated matches', () => {
+		const lines = ['hit one hit two', 'hit three'];
+		const buffer: SearchBuffer = {
+			length: lines.length,
+			getLine: (y) => lineOf(lines[y])
+		};
+		const first = findNextInBuffer(buffer, 'hit', 0);
+		expect(first?.charAt).toBe(0);
+		const second = findNextInBuffer(buffer, 'hit', first!.line, first!.charAt + 1);
+		expect(second?.charAt).toBe(8);
+		expect(second?.line).toBe(0);
+		const third = findNextInBuffer(buffer, 'hit', second!.line, second!.charAt + 1);
+		expect(third?.line).toBe(1);
+		// Past the last match the circular scan wraps to the first — the
+		// caller needs no fallback, one call cycles like xterm's findNext.
+		expect(findNextInBuffer(buffer, 'hit', third!.line, third!.charAt + 1)?.charAt).toBe(0);
+	});
+
+	test('skipChars stays group-relative when the hit sits on a continuation row', () => {
+		// "xneedle" on the continuation row — group head is row 0.
+		const buffer: SearchBuffer = {
+			length: 2,
+			getLine: (y) =>
+				y === 0 ? wrappedLineOf(fullRow('pad'), true) : wrappedLineOf('xneedle yneedle', false)
+		};
+		const hit = findNextInBuffer(buffer, 'needle', 0);
+		expect(hit?.line).toBe(1);
+		// hit.line is a continuation row — the scan must normalize to the
+		// group head before applying skipChars.
+		const next = findNextInBuffer(buffer, 'needle', hit!.line, hit!.charAt + 1);
+		expect(next?.line).toBe(1);
+		expect(next?.column).toBe(9);
+	});
 });

@@ -43,4 +43,26 @@ describe('OscOutputProcessor', () => {
 		expect(text(out.data)).toBe('xy');
 		expect(out.copies).toEqual(['copy']);
 	});
+
+	test('oversized unterminated OSC is swallowed, not rendered', () => {
+		const p = new OscOutputProcessor();
+		// >1MiB OSC with no terminator — previously pushed to the grid.
+		const huge = bytes(`pre\x1b]8;;http://x/${'a'.repeat(1024 * 1024 + 7)}`);
+		const out = p.process(huge);
+		expect(text(out.data)).toBe('pre');
+		// Continuation chunks keep discarding until a terminator.
+		const mid = p.process(bytes(`${'b'.repeat(64)}still-garbage`));
+		expect(text(mid.data)).toBe('');
+		// BEL ends the discard; following bytes flow normally.
+		const done = p.process(bytes(`junk\x07post`));
+		expect(text(done.data)).toBe('post');
+	});
+
+	test('discard mode honors ST and resumes inside a chunk', () => {
+		const p = new OscOutputProcessor();
+		p.process(bytes(`\x1b]52;c;${'x'.repeat(1024 * 1024 + 9)}`));
+		// Remaining payload + ST + normal text arrive together.
+		const out = p.process(bytes(`tail\x1b\\resumed`));
+		expect(text(out.data)).toBe('resumed');
+	});
 });

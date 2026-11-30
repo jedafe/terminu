@@ -881,6 +881,23 @@
 		positionSearchHit();
 	}
 
+	// Enter in the search box steps to the next match — the circular scan
+	// wraps past the end, so one call cycles like xterm's findNext.
+	function searchNext() {
+		if (!term || !searchQ) return;
+		const hit = searchHit
+			? findNextInBuffer(term.buffer.active, searchQ, searchHit.line, searchHit.charAt + 1)
+			: findNextInBuffer(term.buffer.active, searchQ, topLine());
+		if (!hit) {
+			clearSearch();
+			return;
+		}
+		searchHit = hit;
+		scrollToTopLine(hit.line - 2);
+		updateThumb();
+		positionSearchHit();
+	}
+
 	let toastMsg = $state('');
 	let toastTimer: ReturnType<typeof setTimeout> | null = null;
 	function toast(m: string) {
@@ -987,7 +1004,13 @@
 				class="searchbox"
 				bind:value={searchQ}
 				oninput={doSearch}
-				placeholder="search buffer"
+				onkeydown={(e) => {
+					if (e.key === 'Enter') {
+						e.preventDefault();
+						searchNext();
+					}
+				}}
+				placeholder="search buffer — ⏎ next"
 				autocapitalize="off"
 				autocorrect="off"
 			/>

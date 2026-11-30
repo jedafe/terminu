@@ -1,0 +1,18 @@
+diff --git a/dist/index.d.ts b/dist/index.d.ts
+index 4d5e7c488e102c2e23d424df242879060c17f5e4..b9bbbb8438c0c78e252485d150b8e2bbd701510d 100644
+--- a/dist/index.d.ts
++++ b/dist/index.d.ts
+@@ -1846,8 +1846,11 @@ export declare class Terminal implements ITerminalCore {
+      */
+     scrollToBottom(): void;
+     /**
+-     * Scroll viewport to a specific line in the buffer
+-     * @param line Line number (0 = top of scrollback, scrollbackLength = bottom)
++     * Scroll the viewport back into scrollback by a distance in lines.
++     * NOTE: this is a DISTANCE, not an absolute buffer index — 0 pins the
++     * viewport to the live bottom edge, scrollbackLength() to the oldest
++     * scrollback line. (Doc corrected; upstream described it as top-indexed.)
++     * @param line Lines to scroll back from the bottom edge
+      */
+     scrollToLine(line: number): void;
+     /**

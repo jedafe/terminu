@@ -26,6 +26,9 @@ export type SearchHit = {
 	line: number;
 	column: number;
 	width: number;
+	// Char offset into the logical line's joined text where the match
+	// began — passed back as skipChars(+1) to find the NEXT occurrence.
+	charAt: number;
 	// One entry per physical row the match touches — the overlay draws a
 	// box per segment so a wrap-spanning hit highlights both rows.
 	segments: SearchSegment[];
@@ -80,17 +83,26 @@ function groupCells(buffer: SearchBuffer, startY: number): { text: string; cells
 
 // Circular forward scan over the active buffer. Physical rows are grouped
 // into soft-wrapped logical lines so matches spanning a wrap boundary are
-// found and reported as one hit per affected row.
-export function findNextInBuffer(buffer: SearchBuffer, query: string, startLine = 0): SearchHit | null {
+// found and reported as one hit per affected row. skipChars applies to the
+// first scanned group only — pass hit.charAt + 1 to step past a match.
+export function findNextInBuffer(
+	buffer: SearchBuffer,
+	query: string,
+	startLine = 0,
+	skipChars = 0
+): SearchHit | null {
 	const q = query.toLowerCase();
 	if (!q || buffer.length <= 0) return null;
-	const start = Math.max(0, Math.min(buffer.length - 1, Math.floor(startLine)));
+	let start = Math.max(0, Math.min(buffer.length - 1, Math.floor(startLine)));
+	// A startLine mid-wrap is a continuation row — anchor at the group head
+	// so skipChars stays in joined-text coordinates.
+	while (start > 0 && buffer.getLine(start - 1)?.isWrapped) start--;
 	for (let off = 0; off < buffer.length; off++) {
 		const y = (start + off) % buffer.length;
 		// Continuation rows belong to the group starting above them.
 		if (buffer.getLine((y - 1 + buffer.length) % buffer.length)?.isWrapped) continue;
 		const { text, cells } = groupCells(buffer, y);
-		const at = text.toLowerCase().indexOf(q);
+		const at = text.toLowerCase().indexOf(q, y === start ? skipChars : 0);
 		if (at < 0) continue;
 		const segments: SearchSegment[] = [];
 		for (let i = at; i < at + q.length; i++) {
@@ -105,7 +117,7 @@ export function findNextInBuffer(buffer: SearchBuffer, query: string, startLine 
 		}
 		const first = segments[0];
 		if (!first) continue;
-		return { line: first.line, column: first.column, width: first.width, segments };
+		return { line: first.line, column: first.column, width: first.width, charAt: at, segments };
 	}
 	return null;
 }

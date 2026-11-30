@@ -21,5 +21,8 @@
   "dependencies": {
     "ghostty-web": "0.4.0-next.25.g835eb27",
     "interactjs": "^1.10.29"
+  },
+  "patchedDependencies": {
+    "ghostty-web@0.4.0-next.25.g835eb27": "patches/ghostty-web@0.4.0-next.25.g835eb27.patch"
   }
 }
