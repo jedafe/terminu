@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"net/http"
 	"path"
+	"strconv"
 	"strings"
 )
 
@@ -59,11 +60,11 @@ func serveStatic(fsys fs.FS) http.HandlerFunc {
 
 // serveGzipVariant streams name+".gz" when present and the client accepts
 // gzip. ServeContent derives Content-Type from the real name — .gz carries
-// no meaningful extension — and keeps conditional-request handling.
+// no meaningful extension — and keeps conditional-request handling. Vary
+// and the source file's mtime apply whether or not the variant serves:
+// caches must key on Accept-Encoding either way, and Last-Modified tracks
+// content, not when the release pipeline happened to run gzip.
 func serveGzipVariant(w http.ResponseWriter, r *http.Request, fsys fs.FS, name string) bool {
-	if !acceptsEncoding(r, "gzip") {
-		return false
-	}
 	f, err := fsys.Open(name + ".gz")
 	if err != nil {
 		return false
@@ -73,21 +74,42 @@ func serveGzipVariant(w http.ResponseWriter, r *http.Request, fsys fs.FS, name s
 	if err != nil || st.IsDir() {
 		return false
 	}
+	w.Header().Add("Vary", "Accept-Encoding")
+	if !acceptsEncoding(r, "gzip") {
+		return false
+	}
 	rs, ok := f.(io.ReadSeeker)
 	if !ok {
 		return false
 	}
+	mod := st.ModTime()
+	if src, err := fs.Stat(fsys, name); err == nil {
+		mod = src.ModTime()
+	}
 	w.Header().Set("Content-Encoding", "gzip")
-	w.Header().Add("Vary", "Accept-Encoding")
-	http.ServeContent(w, r, name, st.ModTime(), rs)
+	http.ServeContent(w, r, name, mod, rs)
 	return true
 }
 
 // acceptsEncoding checks the Accept-Encoding token list — a substring scan
-// would match "xgzip" and send bytes the client cannot decode.
+// would match "xgzip", and a bare token match would ignore "gzip;q=0",
+// either of which sends bytes the client cannot decode.
 func acceptsEncoding(r *http.Request, enc string) bool {
 	for tok := range strings.SplitSeq(r.Header.Get("Accept-Encoding"), ",") {
-		if strings.EqualFold(strings.TrimSpace(strings.SplitN(tok, ";", 2)[0]), enc) {
+		parts := strings.Split(tok, ";")
+		if !strings.EqualFold(strings.TrimSpace(parts[0]), enc) {
+			continue
+		}
+		rejected := false
+		for _, p := range parts[1:] {
+			kv := strings.SplitN(p, "=", 2)
+			if len(kv) == 2 && strings.EqualFold(strings.TrimSpace(kv[0]), "q") {
+				if v, err := strconv.ParseFloat(strings.TrimSpace(kv[1]), 64); err == nil && v <= 0 {
+					rejected = true
+				}
+			}
+		}
+		if !rejected {
 			return true
 		}
 	}

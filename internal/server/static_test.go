@@ -7,12 +7,18 @@ import (
 	"net/http/httptest"
 	"testing"
 	"testing/fstest"
+	"time"
+)
+
+var (
+	srcMod = time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	gzMod  = time.Date(2026, 2, 3, 4, 5, 6, 0, time.UTC)
 )
 
 func staticFS() fstest.MapFS {
 	return fstest.MapFS{
-		"a.js":      &fstest.MapFile{Data: []byte("plain-js"), Mode: 0o644},
-		"a.js.gz":   &fstest.MapFile{Data: []byte("gzip-js"), Mode: 0o644},
+		"a.js":      &fstest.MapFile{Data: []byte("plain-js"), Mode: 0o644, ModTime: srcMod},
+		"a.js.gz":   &fstest.MapFile{Data: []byte("gzip-js"), Mode: 0o644, ModTime: gzMod},
 		"wasm.wasm": &fstest.MapFile{Data: []byte("plain-wasm"), Mode: 0o644},
 	}
 }
@@ -74,5 +80,33 @@ func TestStaticAcceptEncodingIsTokenAware(t *testing.T) {
 	rec := staticRequest(t, staticFS(), "/a.js", "xgzip, deflate")
 	if got := rec.Header().Get("Content-Encoding"); got != "" {
 		t.Fatalf("substring match leaked: Content-Encoding %q", got)
+	}
+}
+
+func TestStaticAcceptEncodingHonorsQZero(t *testing.T) {
+	for _, ae := range []string{"gzip;q=0", "gzip;q=0.0", "br, GZIP ; q=0.00", "gzip; Q=0"} {
+		rec := staticRequest(t, staticFS(), "/a.js", ae)
+		if got := rec.Header().Get("Content-Encoding"); got != "" {
+			t.Fatalf("q=0 ignored for %q: Content-Encoding %q", ae, got)
+		}
+	}
+	rec := staticRequest(t, staticFS(), "/a.js", "gzip;q=0.5")
+	if got := rec.Header().Get("Content-Encoding"); got != "gzip" {
+		t.Fatalf("q=0.5 should still accept: Content-Encoding %q", got)
+	}
+}
+
+func TestStaticVaryPresentOnPlainPathWhenGzExists(t *testing.T) {
+	rec := staticRequest(t, staticFS(), "/a.js", "")
+	if got := rec.Header().Get("Vary"); got != "Accept-Encoding" {
+		t.Fatalf("plain response must still declare variance: Vary = %q", got)
+	}
+}
+
+func TestStaticGzipLastModifiedTracksSource(t *testing.T) {
+	rec := staticRequest(t, staticFS(), "/a.js", "gzip")
+	want := srcMod.UTC().Format(http.TimeFormat)
+	if got := rec.Header().Get("Last-Modified"); got != want {
+		t.Fatalf("Last-Modified = %q, want source mtime %q", got, want)
 	}
 }
