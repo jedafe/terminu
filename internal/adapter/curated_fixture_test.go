@@ -7,8 +7,9 @@ import (
 )
 
 // Ref: .teos/specs/adapter-design.md §7/§8 — curated tool adapters.
-// These fixtures are hypothesis transcripts (the §7 tables), not real
-// captures — that's why the pins carry no VerifiedAt.
+// The 1.0/0.x fixture set is hypothesis transcripts (the §7 tables);
+// devin/3000.15.14 is a real capture set and carries the adapter's
+// VerifiedAt pin.
 
 func TestClaudeMatches(t *testing.T) {
 	a := Claude()
@@ -152,6 +153,78 @@ func TestFixtureDevinFreetext(t *testing.T) {
 	}
 	if m.Kind != domain.WaitFreetext || m.Confidence != domain.ConfidenceMedium {
 		t.Fatalf("match = %+v", m)
+	}
+}
+
+func TestFixtureDevinLoginOptions3000(t *testing.T) {
+	s := replay(t, "fixtures/devin/3000.15.14/login-options.cast")
+	m := Devin().Detect(s, ctx())
+	if m == nil {
+		t.Fatal("no match")
+	}
+	if m.Kind != domain.WaitOption || m.Confidence != domain.ConfidenceHigh {
+		t.Fatalf("match = %+v", m)
+	}
+	if m.Prompt.Title != "How would you like to log in?" {
+		t.Fatalf("title = %q", m.Prompt.Title)
+	}
+	if len(m.Prompt.Options) != 3 {
+		t.Fatalf("options = %+v", m.Prompt.Options)
+	}
+	for i, want := range []string{"1", "2", "3"} {
+		if m.Prompt.Options[i].Hint != want {
+			t.Fatalf("option %d hint = %+v", i, m.Prompt.Options[i])
+		}
+	}
+	if !m.Prompt.Options[0].Default {
+		t.Fatalf("selected first row should be default: %+v", m.Prompt.Options)
+	}
+	if m.Evidence == "" {
+		t.Fatal("evidence mandatory")
+	}
+}
+
+func TestFixtureDevinTrustOptions3000(t *testing.T) {
+	s := replay(t, "fixtures/devin/3000.15.14/trust-options.cast")
+	m := Devin().Detect(s, ctx())
+	if m == nil {
+		t.Fatal("no match")
+	}
+	if m.Kind != domain.WaitOption || m.Confidence != domain.ConfidenceHigh {
+		t.Fatalf("match = %+v", m)
+	}
+	if m.Prompt.Title != "Do you trust the authors of this directory?" {
+		t.Fatalf("title = %q", m.Prompt.Title)
+	}
+	if len(m.Prompt.Options) != 2 || m.Prompt.Options[0].Hint != "1" || m.Prompt.Options[1].Hint != "2" {
+		t.Fatalf("options = %+v", m.Prompt.Options)
+	}
+}
+
+func TestFixtureDevinTokenEntry3000(t *testing.T) {
+	s := replay(t, "fixtures/devin/3000.15.14/token-entry.cast")
+	m := Devin().Detect(s, ctx())
+	if m == nil {
+		t.Fatal("no match")
+	}
+	if m.Kind != domain.WaitFreetext || m.Confidence != domain.ConfidenceHigh {
+		t.Fatalf("match = %+v", m)
+	}
+	if m.Prompt.Title != "Code:" {
+		t.Fatalf("title = %q", m.Prompt.Title)
+	}
+	if m.Evidence == "" {
+		t.Fatal("evidence mandatory")
+	}
+}
+
+func TestDevinPinCoversCapturedVersion(t *testing.T) {
+	pin := Devin().Pin()
+	if pin.VerifiedAt == "" {
+		t.Fatal("captured devin fixture set must carry VerifiedAt")
+	}
+	if !Satisfies(pin.Constraint, "3000.15.14") {
+		t.Fatalf("pin constraint %q does not cover captured version", pin.Constraint)
 	}
 }
 

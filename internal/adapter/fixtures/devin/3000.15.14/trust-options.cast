@@ -1,0 +1,7 @@
+{"version":2,"width":80,"height":24,"timestamp":1796032004,"env":{"TERM":"xterm-256color"}}
+[0.144591205,"o","\u001b]10;?\u0007\u001b]11;?\u0007\u001b[c"]
+[1.144255293,"o","\u001b]10;?\u0007\u001b]11;?\u0007\u001b[c"]
+[2.145545778,"o","\u001b[?u\u001b[c"]
+[4.146620901,"o","\u001b[?2004h"]
+[4.146710105,"o","\u001b[6n"]
+[4.150443316,"o","\u001b[?2026h\r\r\n \u001b[1m\u001b[38;2;220;220;170m✱\u001b[0m Do you trust the authors of this directory?\r\n   \u001b[38;2;124;124;124mFor security, devin should not be run in directories with untrusted content.\u001b[0m\r\n\r\n \u001b[38;2;220;220;170m/tmp/tu-fixture-trust2\u001b[0m\r\n\r\n \u001b[1m\u001b[38;2;94;196;255m\u001b[48;2;31;31;31m❭\u001b[0m\u001b[48;2;31;31;31m \u001b[0m\u001b[38;2;124;124;124m\u001b[48;2;31;31;31m1\u001b[0m\u001b[48;2;31;31;31m \u001b[0m\u001b[1m\u001b[38;2;94;196;255m\u001b[48;2;31;31;31mYes, trust\u001b[0m\u001b[48;2;31;31;31m\u001b[K\u001b[0m\r\n   \u001b[38;2;124;124;124m2\u001b[0m No, exit\r\n\r\n \u001b[38;2;124;124;124m↑↓\u001b[0m \u001b[38;2;124;124;124mselect\u001b[0m \u001b[38;2;124;124;124m·\u001b[0m \u001b[38;2;124;124;124m↵\u001b[0m \u001b[38;2;124;124;124mconfirm\u001b[0m \u001b[38;2;124;124;124m·\u001b[0m \u001b[38;2;124;124;124mesc\u001b[0m \u001b[38;2;124;124;124mcancel\u001b[0m\u001b[?25l\u001b[?2026l"]

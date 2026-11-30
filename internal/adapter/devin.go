@@ -1,11 +1,12 @@
 // Ref: .teos/specs/adapter-design.md §7.2 — devin (Devin CLI).
 // Interactive numbered option lists (org selection, project prompts)
-// plus bare `>` free-text questions. Thinner public docs — the pin
-// stays unverified and patterns ride the shared numbered/lettered
-// grammar at generic-plus-one confidence.
+// plus free-text setup questions. v3000.15.14 fixtures verify the
+// bare-number menu grammar (`❭ 1 …`) and auth token input chrome.
 package adapter
 
 import (
+	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/jedafe/terminu/internal/domain"
@@ -22,11 +23,29 @@ func (devinAdapter) MatchesProcess(proc string, argv []string) bool {
 }
 
 func (devinAdapter) Pin() AdapterPin {
-	return AdapterPin{Tool: "devin", Constraint: ">=1.0 <2.0"}
+	return AdapterPin{Tool: "devin", Constraint: ">=3000.15 <3000.16", VerifiedAt: "2026-11-30"}
+}
+
+// devinBareOpt matches the current Devin menu row: `❭ 1 Label` on the
+// selected row and `2 Label` on the rest. Description lines between rows
+// carry no number and are extraction noise, not options.
+var devinBareOpt = regexp.MustCompile(`^\s*(❭\s*)?(\d+)\s+(\S.*)$`)
+
+type devinOptRow struct {
+	y        int
+	n        int
+	label    string
+	selected bool
 }
 
 func (devinAdapter) Detect(s *screen.Screen, ctx *SessionCtx) *StateMatch {
 	for _, r := range s.DefaultScope(ctx.ScanBottomRows) {
+		if m := detectDevinTokenInput(s, r); m != nil {
+			return m
+		}
+		if m := detectDevinBareMenu(s, r); m != nil {
+			return m
+		}
 		for y := r.Y1 - 1; y >= r.Y0; y-- {
 			line := s.RowText(y)
 			// Bare `>` prompt: an input marker as the last non-empty
@@ -84,4 +103,106 @@ func (devinAdapter) Detect(s *screen.Screen, ctx *SessionCtx) *StateMatch {
 		}
 	}
 	return nil
+}
+
+func detectDevinBareMenu(s *screen.Screen, r screen.ScanRange) *StateMatch {
+	var rows []devinOptRow
+	for y := r.Y0; y < r.Y1; y++ {
+		m := devinBareOpt.FindStringSubmatch(s.RowText(y))
+		if m == nil {
+			continue
+		}
+		n, err := strconv.Atoi(m[2])
+		if err != nil {
+			continue
+		}
+		rows = append(rows, devinOptRow{y: y, n: n, label: m[3], selected: m[1] != ""})
+	}
+	if len(rows) < 2 {
+		return nil
+	}
+	chrome := false
+	for i, row := range rows {
+		if row.n != i+1 {
+			return nil
+		}
+		if row.selected {
+			chrome = true
+		}
+	}
+	if !chrome {
+		chrome = devinSelectFooter(s, r)
+	}
+	if !chrome {
+		return nil
+	}
+	ty, title := findDevinPromptTitle(s, rows[0].y-1, 8)
+	if title == "" {
+		return nil
+	}
+	opts := make([]PromptOption, len(rows))
+	for i, row := range rows {
+		opts[i] = PromptOption{
+			Label:   strconv.Itoa(row.n) + " " + row.label,
+			Hint:    strconv.Itoa(row.n),
+			Default: row.selected,
+		}
+	}
+	return &StateMatch{
+		State: domain.StateWaitingForInput,
+		Kind:  domain.WaitOption, Confidence: domain.ConfidenceHigh,
+		Prompt:   &Prompt{Kind: domain.WaitOption, Title: title, Options: opts},
+		Region:   Region{Y0: tyOr(rows[0].y, ty), Y1: rows[len(rows)-1].y + 1},
+		Evidence: "devin bare-number select menu under '" + title + "'",
+	}
+}
+
+func devinSelectFooter(s *screen.Screen, r screen.ScanRange) bool {
+	for y := r.Y0; y < r.Y1; y++ {
+		line := s.RowText(y)
+		if strings.Contains(line, "↑↓") && strings.Contains(line, "select") &&
+			strings.Contains(line, "↵") && strings.Contains(line, "confirm") {
+			return true
+		}
+	}
+	return false
+}
+
+func findDevinPromptTitle(s *screen.Screen, start, rows int) (int, string) {
+	for y := start; y >= 0 && start-y < rows; y-- {
+		title := strings.TrimSpace(s.RowText(y))
+		if title == "" || !promptishTitle(title) {
+			continue
+		}
+		title = strings.TrimSpace(strings.TrimPrefix(title, "✱ "))
+		return y, title
+	}
+	return -1, ""
+}
+
+func detectDevinTokenInput(s *screen.Screen, r screen.ScanRange) *StateMatch {
+	_, cy, vis := s.Cursor()
+	if !vis || cy < r.Y0 || cy >= r.Y1 {
+		return nil
+	}
+	if !strings.Contains(s.RowText(cy), "❭ Paste the code from the sign-in page") {
+		return nil
+	}
+	label := false
+	for y := cy - 1; y >= r.Y0 && cy-y <= 6; y-- {
+		if strings.Contains(s.RowText(y), "Code:") {
+			label = true
+			break
+		}
+	}
+	if !label {
+		return nil
+	}
+	return &StateMatch{
+		State: domain.StateWaitingForInput,
+		Kind:  domain.WaitFreetext, Confidence: domain.ConfidenceHigh,
+		Prompt:   &Prompt{Kind: domain.WaitFreetext, Title: "Code:"},
+		Region:   Region{Y0: cy, Y1: cy + 1},
+		Evidence: "devin auth token input row with cursor",
+	}
 }
