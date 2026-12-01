@@ -66,6 +66,11 @@
 		await tick();
 		if (kbdArmed || !coarsePtr()) iline?.focus();
 	}
+	function closeTyping() {
+		kbdOpen = false;
+		kbdArmed = false;
+		iline?.blur();
+	}
 	// The shell tracks the *visual* viewport, not 100dvh: on mobile the
 	// keyboard shrinks the visual viewport without always resizing the
 	// layout one (iOS), and without this the keybar sits under the
@@ -288,6 +293,9 @@
 	function ptrDown(e: PointerEvent) {
 		if (e.pointerType !== 'touch' || ptrBusy) return;
 		const t = e.target as Element;
+		// Typing chrome follows intent: terminal/input interactions keep or
+		// raise it; touching anywhere else dismisses it and drops the OS keyboard.
+		if (coarsePtr() && kbdOpen && !t.closest('.pterm, .keybar, .iline')) closeTyping();
 		// Pull zone is the top bar only — everywhere else scrolls,
 		// drags, or drives keys of its own. The terminal has its own
 		// pull at scroll-top.
@@ -911,9 +919,6 @@
 			onclose={() => (kbdOpen = false)}
 		/>
 	{/if}
-	{#if coarsePtr() && !kbdOpen}
-		<button class="kbdlaunch" aria-label="show keyboard" onclick={() => void openTyping()}>⌨</button>
-	{/if}
 	{#if !coarsePtr() || kbdOpen}
 		<KeyBar
 			oninject={inject}
@@ -926,11 +931,6 @@
 				} else {
 					kbdOpen = !kbdOpen;
 				}
-			}}
-			oncollapse={() => {
-				kbdOpen = false;
-				kbdArmed = false;
-				iline?.blur();
 			}}
 			kbdOn={coarsePtr() ? kbdArmed : kbdOpen}
 		/>
@@ -1429,24 +1429,4 @@
 		color: #ff8080;
 	}
 
-	.kbdlaunch {
-		position: fixed;
-		right: calc(10px + env(safe-area-inset-right, 0px));
-		bottom: calc(10px + env(safe-area-inset-bottom, 0px));
-		z-index: 24;
-		width: 48px;
-		height: 48px;
-		border: 1px solid #22304a;
-		border-radius: 12px;
-		background: #141b26ee;
-		color: #9db2ce;
-		font-size: 20px;
-		box-shadow: 0 4px 16px #0008;
-		touch-action: manipulation;
-	}
-	@media (pointer: fine) {
-		.kbdlaunch {
-			display: none;
-		}
-	}
 </style>

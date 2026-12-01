@@ -24,17 +24,10 @@
 	let focused = $state(false);
 	let hasText = $state(false);
 
-	const coarse = () =>
-		typeof matchMedia !== 'undefined' && matchMedia('(pointer: coarse)').matches;
-
-	// When armed, the InputLine is the typing surface — pull focus
-	// back on every blur except a deliberate move
-	// to another field (search box, prompt reply) or the session drawer.
-	// The renderer's own helper textarea does NOT count — its focus is
-	// the unreliable path this component exists to replace. TerminalSurface
-	// already neutralizes ghostty's helper on touch devices; the class
-	// exclusion here is belt-and-braces for any focus that lands anyway
-	// (browser focus restoration, a race before open() completes).
+	// Focus is deliberate: terminal/input taps raise the keyboard;
+	// moving elsewhere leaves it down. TerminalSurface still neutralizes
+	// ghostty's helper textarea on touch devices — this DOM input is the
+	// reliable typing path.
 	export function focus() {
 		inp?.focus();
 	}
@@ -44,21 +37,6 @@
 
 	function onBlur() {
 		focused = false;
-		if (!coarse() || !armed) return;
-		const el = document.activeElement as HTMLElement | null;
-		// Deliberate focus moves stand — any real control (button,
-		// link, field, drawer/keybar/menu contents) keeps it. We only
-		// pull focus back when it falls to the page/terminal itself.
-		if (el && el !== document.body) {
-			if (
-				el.closest('.panel, .topbar') ||
-				el.matches(
-					'input:not(.xterm-helper-textarea):not(.ghostty-helper-textarea), textarea:not(.xterm-helper-textarea):not(.ghostty-helper-textarea), [contenteditable="true"], button, a[href], select, [role="button"]'
-				)
-			)
-				return;
-		}
-		requestAnimationFrame(() => inp?.focus());
 	}
 
 	onMount(() => {
@@ -66,23 +44,6 @@
 		// suggestion strip); valid per spec but not in TS's DOM lib yet.
 		inp.setAttribute('inputmode', 'verbatim');
 		if (armed) inp.focus();
-		// Re-arm on real pointer contact — persistent, not one-shot —
-		// but only on dead space / the terminal surface. Taps on real
-		// controls (buttons, links, menus, keybar, drawer) belong to
-		// those controls and must not resurrect the keyboard.
-		const rearm = (e: PointerEvent) => {
-			if (!armed) return;
-			const t = e.target as HTMLElement | null;
-			if (
-				t?.closest(
-					'button, a[href], input, textarea, select, [role="button"], .keybar, .panel, .tools, .poverlay, .topbar, .amodal, .aback, .newmenu, .newback, .ctx, .ctxshade, .kbdlaunch'
-				)
-			)
-				return;
-			inp.focus();
-		};
-		window.addEventListener('pointerdown', rearm);
-		return () => window.removeEventListener('pointerdown', rearm);
 	});
 
 	// Armed keybar modifiers apply to the next keystroke from here too —
