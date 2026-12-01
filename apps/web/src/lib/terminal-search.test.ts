@@ -156,7 +156,7 @@ describe('terminal-search', () => {
 // Regression harness backed by the real pinned WASM — the fixtures above
 // encode what we BELIEVE the polarity is; these prove it end-to-end.
 describe('terminal-search against the real ghostty WASM buffer', () => {
-	const wasmPath = new URL('../../node_modules/ghostty-web/ghostty-vt.wasm', import.meta.url)
+	const wasmPath = new URL('../../static/ghostty-vt.wasm', import.meta.url)
 		.pathname;
 
 	function screenBuffer(term: {

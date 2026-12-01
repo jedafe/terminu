@@ -1,4 +1,4 @@
-import wasmUrl from 'ghostty-web/ghostty-vt.wasm?url';
+const wasmUrl = '/ghostty-vt.wasm';
 
 let loading: Promise<{
 	ghostty: import('ghostty-web').Ghostty;

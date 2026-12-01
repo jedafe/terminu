@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { Ghostty } from 'ghostty-web';
 import { GHOSTTY_DISPOSE_CLEANUP } from './ghostty-cleanup';
 
-const wasmPath = new URL('../../node_modules/ghostty-web/ghostty-vt.wasm', import.meta.url).pathname;
+const wasmPath = new URL('../../static/ghostty-vt.wasm', import.meta.url).pathname;
 
 // Regression coverage for coder/ghostty-web#141 as it applies to pane
 // churn: writing grapheme/wide cells and then freeing the terminal must not
