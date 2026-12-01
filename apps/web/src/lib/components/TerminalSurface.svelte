@@ -162,6 +162,10 @@
 			: Promise.resolve();
 
 		void (async () => {
+			const dprOverride = Number(new URLSearchParams(location.search).get('tudpr'));
+			if (Number.isFinite(dprOverride) && dprOverride > 0) {
+				(window as unknown as { GHOSTTY_DPR_OVERRIDE?: number }).GHOSTTY_DPR_OVERRIDE = dprOverride;
+			}
 			// §02: the renderer cap derives from TU_SESSION_BUFFER_KB — the
 			// same knob the server ring enforces. Upstream #140: ghostty's
 			// scrollback option is documented as lines but the WASM page
