@@ -2,7 +2,11 @@
 // attach{last_seq} → hello{next_seq} → binary seq-frames / ctl frames.
 // Reconnects with the last seen seq — the resync contract.
 export type SessionEvents = {
-	data: (payload: Uint8Array) => void;
+	// live=false marks frames replayed from the ring (everything before
+	// hello): they are history, not queries the shell is still waiting on —
+	// a terminal-generated answer to them would hit the PTY as unsolicited
+	// input and echo as garbage at the prompt.
+	data: (payload: Uint8Array, live: boolean) => void;
 	eof: (exitCode: number | null) => void;
 	error: (code: string, message: string) => void;
 	open: (nextSeq: number) => void;
@@ -42,6 +46,7 @@ export class SessionClient {
 	private lastSeq = 0;
 	private tries = 0;
 	private closed = false;
+	private live = false;
 	private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
 	constructor(
@@ -57,6 +62,7 @@ export class SessionClient {
 		this.ws = ws;
 
 		ws.onopen = () => {
+			this.live = false; // replay precedes hello on every (re)attach
 			ws.send(JSON.stringify({ type: 'attach', last_seq: this.lastSeq }));
 		};
 		ws.onmessage = (e) => {
@@ -68,7 +74,7 @@ export class SessionClient {
 				);
 				if (seq > this.lastSeq) {
 					this.lastSeq = seq;
-					this.ev.data(buf.subarray(8));
+					this.ev.data(buf.subarray(8), this.live);
 				}
 				// seq <= lastSeq: boundary duplicate from snapshot+subscribe — drop.
 				return;
@@ -77,6 +83,7 @@ export class SessionClient {
 			switch (msg.type) {
 				case 'hello':
 					this.tries = 0;
+					this.live = true;
 					this.ev.open(msg.next_seq);
 					break;
 				case 'eof':

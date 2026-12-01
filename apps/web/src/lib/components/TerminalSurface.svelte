@@ -34,6 +34,10 @@
 	let term: Terminal;
 	let fit: FitAddon;
 	let client: SessionClient;
+	// Replayed ring data must not push terminal-generated answers (DSR/CPR/
+	// DA replies) back onto the PTY — the shell stopped waiting long ago,
+	// so they echo as garbage. Scoped to the synchronous write() call.
+	let suppressResponses = false;
 	let dead = $state(false);
 	let status = $state<'connecting' | 'live' | 'reconnecting' | 'dead'>('connecting');
 	let searchOpen = $state(false);
@@ -242,11 +246,15 @@
 
 			// Physical keys and key-bar bytes share one input path. Key-bar and
 			// InputLine injection intentionally bypass this emitter entirely.
-			term.onData((d) => client?.send(d));
+			// The gate drops terminal-generated answers during ring replay —
+			// see suppressResponses in the data handler below.
+			term.onData((d) => {
+				if (!suppressResponses) client?.send(d);
+			});
 			term.onScroll(() => updateThumb());
 
 			client = new SessionClient(sessionId, {
-				data: (p) => {
+				data: (p, live) => {
 					const processed = output.process(p);
 					for (const text of processed.copies) {
 						void navigator.clipboard
@@ -264,7 +272,17 @@
 						// reaches a render frame.
 						const vy = term.getViewportY();
 						const sb = scrollbackLength();
-						term.write(processed.data);
+						// A replayed query (DSR/DA/CPR from the ring) regenerates
+						// an answer the shell stopped waiting for long ago —
+						// forwarding it writes unsolicited bytes onto the PTY
+						// which echo as garbage at the prompt. Live queries are
+						// the only ones still expecting a reply.
+						suppressResponses = !live;
+						try {
+							term.write(processed.data);
+						} finally {
+							suppressResponses = false;
+						}
 						if (vy > 0) {
 							const target = restoredViewportY(
 								vy,

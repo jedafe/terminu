@@ -95,10 +95,16 @@ trap '__tu_preclear_inline_tui' DEBUG
 // idempotent (a rewrite at startup self-heals drifted files).
 // An empty dataDir yields a zero Env (plain spawns) rather than
 // writing cwd-relative trees.
+// Returned paths are absolute: spawn sets cmd.Dir to the session cwd,
+// so a relative TU_DATA_DIR would resolve against the shell's cwd, not
+// the server's — silently failing the source/--rcfile/ZDOTDIR wiring.
 func Materialize(dataDir string) Env {
 	var e Env
 	if dataDir == "" {
 		return e
+	}
+	if abs, err := filepath.Abs(dataDir); err == nil {
+		dataDir = abs
 	}
 	e.ZshDir = writeZshTree(dataDir)
 	e.FishFile = writeFile(filepath.Join(dataDir, "fish", "terminu.fish"), fishScript)
