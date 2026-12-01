@@ -146,14 +146,20 @@
 
 		// unicode-range fonts are lazy, and canvas fillText does not
 		// trigger their load — the fallback webfont would never download
-		// and braille/box glyphs would paint as tofu forever. Load it
-		// explicitly once; live terminal content repaints constantly, so
-		// no manual repaint is needed after the font arrives.
-		if (document.fonts) {
-			document.fonts
-				.load('16px "Terminu Fallback Mono"', '\u280b\u2800\u250c\u2500\u2588')
-				.catch(() => {});
-		}
+		// and braille/box glyphs would paint as tofu forever. Worse, the
+		// first paint races the fetch: replayed scrollback renders before
+		// the font arrives and canvas never repaints on font load, which
+		// is why tofu appeared on first open but not after reload (warm
+		// cache won the race). Await the load before opening the terminal;
+		// it runs parallel with the ghostty chunk fetch, so it costs no
+		// added latency, and the timeout keeps a missing font from ever
+		// blocking the terminal.
+		const fallbackFont = document.fonts
+			? Promise.race([
+					document.fonts.load('16px "Terminu Fallback Mono"', '\u280b\u2800\u250c\u2500\u2588'),
+					new Promise((r) => setTimeout(r, 2000))
+				]).catch(() => {})
+			: Promise.resolve();
 
 		void (async () => {
 			// §02: the renderer cap derives from TU_SESSION_BUFFER_KB — the
@@ -167,7 +173,7 @@
 				.then((r) => (r.ok ? r.json() : null))
 				.then((b) => (typeof b?.data?.session_buffer_kb === 'number' ? b.data.session_buffer_kb : 0))
 				.catch(() => 0);
-			const [ghosttyWeb, kb] = await Promise.all([loadGhostty(), version]);
+			const [ghosttyWeb, kb] = await Promise.all([loadGhostty(), version, fallbackFont]);
 			if (cancelled) return;
 			const { ghostty, Terminal, FitAddon } = ghosttyWeb;
 

@@ -5,9 +5,13 @@ TU_ZSH_DIR=${ZDOTDIR}
 
 [[ -f "$HOME/.zshrc" ]] && source "$HOME/.zshrc"
 
-# PROMPT_SP clears a possibly-partial line before each prompt — fine — but
-# its inverse-% marker wraps into a stray glyph when spawn/fit cols differ.
-# Keep the clear, drop the marker.
+# PROMPT_SP preserves a possibly-partial line before each prompt by
+# spitting COLUMNS spaces and returning — but those spaces are emitted at
+# the spawn width, and when the client fits the pane narrower (every
+# mobile open) the wrap leaves a blank line ahead of every prompt. The
+# partial-line edge case it guards is rarer than the blank-line artifact
+# it causes on a reflowing terminal, so drop it entirely.
+unsetopt PROMPT_SP
 PROMPT_EOL_MARK=''
 
 # Managed prompt — two-line (user@host)-[~/cwd] over a bare $.
