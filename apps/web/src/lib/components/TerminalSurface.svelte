@@ -11,6 +11,7 @@
 	import { OscOutputProcessor } from '$lib/osc-output';
 	import { findNextInBuffer, type SearchHit } from '$lib/terminal-search';
 	import { estimateRowsAdded, restoredViewportY } from '$lib/viewport-restore';
+	import { OwnedCanvasRenderer } from '$lib/terminal/owned-canvas-renderer';
 
 	let {
 		sessionId,
@@ -286,6 +287,44 @@
 			// Experimental owned renderer: keep ghostty's terminal/input/metrics
 			// machinery, but hide its canvas and mirror the same WASM cells into
 			// DOM rows. Query-gated while mobile corruption is being validated.
+			if (new URLSearchParams(location.search).get('renderer') === 'owned') {
+				const canvas = el.querySelector('canvas') as HTMLCanvasElement | null;
+				if (canvas && term.renderer) {
+					term.renderer.render = () => {};
+					const owned = new OwnedCanvasRenderer(canvas, {
+						fontSize: 14,
+						fontFamily: 'ui-monospace, "JetBrains Mono", Menlo, monospace, "Terminu Fallback Mono"',
+						background: '#0a0e14',
+						foreground: '#e6e6e6',
+						cursor: '#4cc9f0',
+						cursorBlink: true
+					});
+					owned.resize(term.cols, term.rows);
+					const wt = term.wasmTerm!;
+					const model = {
+						get cols() { return term.cols; },
+						get rows() { return term.rows; },
+						getCursor: () => wt.getCursor(),
+						getDimensions: () => wt.getDimensions(),
+						getLine: (row: number) => wt.getLine(row),
+						getScrollbackLine: (offset: number) => term.getScrollbackLine(offset),
+						getScrollbackLength: () => wt.getScrollbackLength(),
+						getViewportY: () => term.getViewportY(),
+						getGraphemeString: (row: number, col: number) => wt.getGraphemeString(row, col),
+						needsFullRedraw: () => wt.needsFullRedraw(),
+						isRowDirty: (row: number) => wt.isRowDirty(row),
+						clearDirty: () => wt.clearDirty()
+					};
+					let frame = 0;
+					const loop = () => {
+						owned.render(model, false);
+						frame = requestAnimationFrame(loop);
+					};
+					loop();
+					domMirrorStop = () => cancelAnimationFrame(frame);
+				}
+			}
+
 			if (new URLSearchParams(location.search).get('renderer') === 'dom') {
 				const canvas = el.querySelector('canvas');
 				if (canvas) canvas.style.opacity = '0';
