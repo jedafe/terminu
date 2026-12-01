@@ -2,6 +2,26 @@ diff --git a/dist/ghostty-web.js b/dist/ghostty-web.js
 index bb02e76ebacbb954d2a4f006caece5c15dad95ac..2dea99af0ef6742975faf0d616af3ebf34bf787b 100644
 --- a/dist/ghostty-web.js
 +++ b/dist/ghostty-web.js
+@@ -2106,8 +2106,17 @@ const l = class n {
+         } else
+           N += " ";
+       }
+-      w >= 0 ? N = N.substring(0, w) : N = "", I += N, D < E && (I += `
+-`);
++      w >= 0 ? N = N.substring(0, w) : N = "", I += N;
++      if (D < E) {
++        const nx = D + 1;
++        // Join soft-wrapped rows on copy: a continuation row (isRowWrapped,
++        // xterm semantics) continues its head — inserting a newline there
++        // corrupts one logical line into many. Wrap metadata exists only
++        // for screen rows; scrollback rows keep the newline rather than
++        // guessing (upstream gap — the WASM exposes no scrollback flags).
++        (nx < C || !this.wasmTerm.isRowWrapped(nx - C)) && (I += `
++`);
++      }
+     }
+     return I;
+   }
 @@ -2143,8 +2143,8 @@ const l = class n {
     * Select all text in the terminal
     */

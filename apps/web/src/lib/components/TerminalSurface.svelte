@@ -212,7 +212,19 @@
 				true
 			);
 			term.open(el);
-			if (touchPrimary) el.setAttribute('contenteditable', 'false');
+			if (touchPrimary) {
+				el.setAttribute('contenteditable', 'false');
+				// ghostty's hidden helper textarea is focused unconditionally
+				// by its canvas touchend/mousedown listeners — preventDefault
+				// on touchstart does not stop real touchend listeners. On
+				// touch devices InputLine owns the OS keyboard, so the helper
+				// must never take focus: neutralize it and tag it so
+				// InputLine's deliberate-focus detection ignores it too.
+				for (const ta of el.querySelectorAll('textarea')) {
+					ta.classList.add('ghostty-helper-textarea');
+					ta.focus = () => {};
+				}
+			}
 
 			// Terminu's select gesture is the mode-aware escape hatch. ghostty's
 			// input handler otherwise reports mouse input even during the
@@ -256,14 +268,22 @@
 			client = new SessionClient(sessionId, {
 				data: (p, live) => {
 					const processed = output.process(p);
-					for (const text of processed.copies) {
-						void navigator.clipboard
-							?.writeText(text)
-							.then(() => {
-								window.dispatchEvent(new CustomEvent('clipboard.copy', { detail: { source: 'osc52' } }));
-								toast('copied to clipboard');
-							})
-							.catch(() => {});
+					// OSC52 clipboard writes are external side effects, exactly
+					// like the terminal-query responses suppressed below: replay
+					// reconstructs the grid but must not re-fire them — a resync
+					// would otherwise overwrite the user's current clipboard
+					// with a stale copy from deep in the ring. Trade-off: a copy
+					// emitted while no client was attached is never delivered.
+					if (live) {
+						for (const text of processed.copies) {
+							void navigator.clipboard
+								?.writeText(text)
+								.then(() => {
+									window.dispatchEvent(new CustomEvent('clipboard.copy', { detail: { source: 'osc52' } }));
+									toast('copied to clipboard');
+								})
+								.catch(() => {});
+						}
 					}
 					if (processed.data.length) {
 						// ghostty snaps the viewport to bottom on every write;

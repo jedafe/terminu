@@ -30,8 +30,11 @@
 	// "Always active" on touch devices: the InputLine is the typing
 	// surface — pull focus back on every blur except a deliberate move
 	// to another field (search box, prompt reply) or the session drawer.
-	// xterm's own helper textarea does NOT count — its focus is the
-	// unreliable path this component exists to replace.
+	// The renderer's own helper textarea does NOT count — its focus is
+	// the unreliable path this component exists to replace. TerminalSurface
+	// already neutralizes ghostty's helper on touch devices; the class
+	// exclusion here is belt-and-braces for any focus that lands anyway
+	// (browser focus restoration, a race before open() completes).
 	export function focus() {
 		inp?.focus();
 	}
@@ -50,7 +53,7 @@
 			if (
 				el.closest('.panel, .topbar') ||
 				el.matches(
-					'input:not(.xterm-helper-textarea), textarea:not(.xterm-helper-textarea), [contenteditable="true"], button, a[href], select, [role="button"]'
+					'input:not(.xterm-helper-textarea):not(.ghostty-helper-textarea), textarea:not(.xterm-helper-textarea):not(.ghostty-helper-textarea), [contenteditable="true"], button, a[href], select, [role="button"]'
 				)
 			)
 				return;
