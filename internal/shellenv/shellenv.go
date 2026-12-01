@@ -27,7 +27,7 @@ type Env struct {
 // the PATH bins users expect plus binary-backed integrations.
 const fishScript = `# terminu managed init — sourced via fish -C (after user config)
 fish_add_path $HOME/.local/bin $HOME/bin $HOME/.bun/bin
-command -q fzf; and fzf --fish | source
+command -q fzf; and fzf --fish 2>/dev/null | source
 command -q zoxide; and zoxide init fish | source
 
 # Managed prompt — two-line (user@host)-[~/cwd] over a bare $.

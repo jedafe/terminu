@@ -163,7 +163,7 @@
 			scrollbackCap = kb > 0 ? Math.max(500, Math.ceil((kb * 1024) / 64)) : 2000;
 			term = new Terminal({
 				ghostty,
-				fontFamily: 'ui-monospace, "JetBrains Mono", Menlo, monospace',
+				fontFamily: 'ui-monospace, "JetBrains Mono", Menlo, monospace, "Terminu Fallback Mono"',
 				fontSize: 14,
 				cursorBlink: true,
 				scrollback:

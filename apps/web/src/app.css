@@ -1,3 +1,15 @@
+/* Broad-coverage monospace fallback — the system monospace on mobile
+   (Android especially) has no braille/box-drawing/block glyphs, so CLI
+   TUIs (devin's braille spinners, fzf borders) paint as tofu. unicode-range
+   keeps the font lazy: the browser downloads it only when a glyph in
+   these ranges actually renders. */
+@font-face {
+	font-family: 'Terminu Fallback Mono';
+	src: url('/fonts/DejaVuSansMono.ttf') format('truetype');
+	font-display: swap;
+	unicode-range: U+2500-2FFF;
+}
+
 html,
 body {
 	margin: 0;
