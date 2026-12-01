@@ -370,6 +370,24 @@
 				open: () => {
 					status = 'live';
 					sendResize();
+					// Rows painted while the geometry/font/layout is still
+					// settling can hold corrupt glyphs — overlapping paint,
+					// wrong codepoints — and nothing repaints them afterward
+					// in an idle shell. zsh self-heals because ZLE repaints
+					// the prompt rows constantly; bash/fish keep the corrupt
+					// paint frozen. A one-line scroll round-trip once the
+					// replay has settled forces a full viewport repaint from
+					// the clean cells. Two passes cover slow viewport-chrome
+					// settling on mobile; clamped so at-cap edges no-op.
+					for (const ms of [400, 1200]) {
+						setTimeout(() => {
+							if (!term) return;
+							const y = term.getViewportY();
+							const cap = scrollbackLength();
+							term.scrollToLine(Math.max(0, Math.min(cap, y + 1)));
+							term.scrollToLine(Math.max(0, Math.min(cap, y)));
+						}, ms);
+					}
 				},
 				eof: (code) => {
 					status = 'dead';
