@@ -2,6 +2,7 @@ const ESC = 0x1b;
 const BEL = 0x07;
 const OSC = 0x5d; // ]
 const ST = 0x5c; // reverse solidus
+const K = 0x6b; // ESC k <title> ESC \ — GNU screen window-title string
 const MAX_OSC_BUFFER = 1024 * 1024;
 
 export type OscOutput = {
@@ -90,7 +91,10 @@ export class OscOutputProcessor {
 				continue;
 			}
 
-			if (data[i] !== ESC || data[i + 1] !== OSC) {
+			// Upstream #153: ESC k is an unassigned ESC final — the parser
+			// ignores it, so a screen window-title string leaks its payload
+			// as visible text. Consume it like an OSC; same ST/BEL frame.
+			if (data[i] !== ESC || (data[i + 1] !== OSC && data[i + 1] !== K)) {
 				i++;
 				continue;
 			}
@@ -140,6 +144,9 @@ export class OscOutputProcessor {
 
 	// Returns true when the sequence is consumed rather than forwarded.
 	private handleOsc(seq: Uint8Array, copies: string[]): boolean {
+		// ESC k <title> ESC \ — screen's window-title string. Consumed, not
+		// parsed (the title could feed tab labels later; for now drop it).
+		if (seq[1] === K) return true;
 		const stTerminated = seq.length >= 2 && seq[seq.length - 2] === ESC && seq[seq.length - 1] === ST;
 		const bodyBytes = seq.subarray(2, seq.length - (stTerminated ? 2 : 1));
 		const body = new TextDecoder().decode(bodyBytes);

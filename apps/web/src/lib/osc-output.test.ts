@@ -65,4 +65,18 @@ describe('OscOutputProcessor', () => {
 		const out = p.process(bytes(`tail\x1b\\resumed`));
 		expect(text(out.data)).toBe('resumed');
 	});
+
+	test('consumes screen ESC k title strings, payload never paints', () => {
+		const p = new OscOutputProcessor();
+		const out = p.process(bytes('a\x1bkmy-window-title\x1b\\b'));
+		expect(text(out.data)).toBe('ab');
+	});
+
+	test('ESC k split across chunks is still consumed', () => {
+		const p = new OscOutputProcessor();
+		const a = p.process(bytes('x\x1bkpar'));
+		const b = p.process(bytes('tial-title\x1b\\y'));
+		expect(text(a.data)).toBe('x');
+		expect(text(b.data)).toBe('y');
+	});
 });

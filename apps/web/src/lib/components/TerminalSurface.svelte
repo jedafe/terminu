@@ -125,9 +125,12 @@
 
 		void (async () => {
 			// §02: the renderer cap derives from TU_SESSION_BUFFER_KB — the
-			// same knob the server ring enforces. ghostty counts lines, the
-			// ring counts bytes: at ~64 bytes/average-line the line count
-			// covers the byte window without unbounded renderer growth.
+			// same knob the server ring enforces. Upstream #140: ghostty's
+			// scrollback option is documented as lines but the WASM page
+			// pool interprets it as BYTES — pages are 64KB holding ~80 rows
+			// at 120 cols (~0.8KB/line), so the line estimate converts at
+			// ~1KB/line into a page budget. scrollbackCap stays the line
+			// estimate for the at-cap viewport-restore heuristic below.
 			const version = fetch('/api/system/version', { credentials: 'same-origin' })
 				.then((r) => (r.ok ? r.json() : null))
 				.then((b) => (typeof b?.data?.session_buffer_kb === 'number' ? b.data.session_buffer_kb : 0))
@@ -142,7 +145,8 @@
 				fontFamily: 'ui-monospace, "JetBrains Mono", Menlo, monospace',
 				fontSize: 14,
 				cursorBlink: true,
-				scrollback: scrollbackCap,
+				scrollback:
+					kb > 0 ? Math.min(16 * 1024 * 1024, Math.max(2 * 1024 * 1024, scrollbackCap * 1024)) : 8 * 1024 * 1024,
 				// the prior renderer scrolled discontinuously; instant positioning also keeps
 				// the custom thumb and selection math exact on touch drags.
 				smoothScrollDuration: 0,
@@ -165,6 +169,44 @@
 			// on every terminal tap. Desktop IME keeps the native path.
 			const touchPrimary = matchMedia('(hover: none)').matches;
 			if (touchPrimary) el.focus = () => {};
+			// ghostty's keyboard path drops the ESC prefix for Alt+<printable>
+			// (upstream #203) and never copies on Ctrl+Shift+C (#204). Reclaim
+			// both here — registered before open() so it precedes ghostty's own
+			// keydown listener on this element even when el is the event target.
+			// ASCII printables under Alt are Meta — readline, emacs and tmux
+			// bindings depend on the prefix. Non-ASCII keys pass through so
+			// macOS Option glyphs (π, å…) and AltGr output still type; ctrl is
+			// excluded so AltGr never reads as Meta.
+			el.addEventListener(
+				'keydown',
+				(e) => {
+					if (
+						e.altKey &&
+						!e.ctrlKey &&
+						!e.metaKey &&
+						!e.isComposing &&
+						e.key.length === 1 &&
+						e.key.charCodeAt(0) < 128
+					) {
+						e.preventDefault();
+						e.stopImmediatePropagation();
+						client?.send('\x1b' + e.key);
+						return;
+					}
+					if (e.ctrlKey && e.shiftKey && e.key === 'C' && term?.hasSelection()) {
+						e.preventDefault();
+						e.stopImmediatePropagation();
+						const t = term.getSelection();
+						if (t) {
+							void navigator.clipboard
+								?.writeText(t)
+								.then(() => toast('copied to clipboard'))
+								.catch(() => {});
+						}
+					}
+				},
+				true
+			);
 			term.open(el);
 			if (touchPrimary) el.setAttribute('contenteditable', 'false');
 
