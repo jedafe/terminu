@@ -297,7 +297,9 @@
 						background: '#0a0e14',
 						foreground: '#e6e6e6',
 						cursor: '#4cc9f0',
-						cursorBlink: true
+						cursorBlink: true,
+						selectionBackground: '#264f78',
+						selectionForeground: '#1e1e1e'
 					});
 					owned.resize(term.cols, term.rows);
 					const wt = term.wasmTerm!;
