@@ -164,10 +164,6 @@
 			: Promise.resolve();
 
 		void (async () => {
-			const dprOverride = Number(new URLSearchParams(location.search).get('tudpr'));
-			if (Number.isFinite(dprOverride) && dprOverride > 0) {
-				(window as unknown as { GHOSTTY_DPR_OVERRIDE?: number }).GHOSTTY_DPR_OVERRIDE = dprOverride;
-			}
 			// §02: the renderer cap derives from TU_SESSION_BUFFER_KB — the
 			// same knob the server ring enforces. Upstream #140: ghostty's
 			// scrollback option is documented as lines but the WASM page
@@ -251,6 +247,10 @@
 				},
 				true
 			);
+			const useOwnedRenderer = new URLSearchParams(location.search).get('renderer') === 'owned';
+			if (useOwnedRenderer) {
+				(term as unknown as { startRenderLoop?: () => void }).startRenderLoop = () => {};
+			}
 			term.open(el);
 			if (touchPrimary) {
 				el.setAttribute('contenteditable', 'false');
@@ -285,9 +285,9 @@
 			chrome.scrollbarOpacity = 0;
 
 			// Experimental owned renderer: keep ghostty's terminal/input/metrics
-			// machinery, but hide its canvas and mirror the same WASM cells into
-			// DOM rows. Query-gated while mobile corruption is being validated.
-			if (new URLSearchParams(location.search).get('renderer') === 'owned') {
+			// machinery temporarily, but paint through Terminu's canvas renderer.
+			// Query-gated until the input/selection boundary is also owned.
+			if (useOwnedRenderer) {
 				const canvas = el.querySelector('canvas') as HTMLCanvasElement | null;
 				if (canvas && term.renderer) {
 					term.renderer.render = () => {};
@@ -313,6 +313,7 @@
 						getScrollbackLength: () => wt.getScrollbackLength(),
 						getViewportY: () => term.getViewportY(),
 						getGraphemeString: (row: number, col: number) => wt.getGraphemeString(row, col),
+						getScrollbackGraphemeString: (offset: number, col: number) => wt.getScrollbackGraphemeString(offset, col),
 						getSelection: () =>
 							(
 								term as unknown as {
@@ -338,69 +339,6 @@
 					loop();
 					domMirrorStop = () => cancelAnimationFrame(frame);
 				}
-			}
-
-			if (new URLSearchParams(location.search).get('renderer') === 'dom') {
-				const canvas = el.querySelector('canvas');
-				if (canvas) canvas.style.opacity = '0';
-				if (term.renderer) term.renderer.render = () => {};
-				const box = document.createElement('div');
-				box.className = 'domterm';
-				el.appendChild(box);
-				const rowEls: HTMLDivElement[] = [];
-				const cache: string[] = [];
-				const rgb = (r: number, g: number, b: number) => `rgb(${r},${g},${b})`;
-				const renderDom = () => {
-					if (!term?.wasmTerm || !term.renderer) return;
-					const m = term.renderer.getMetrics();
-					box.style.font = `14px/${m.height}px ui-monospace, "JetBrains Mono", Menlo, monospace, "Terminu Fallback Mono"`;
-					while (rowEls.length < term.rows) {
-						const d = document.createElement('div');
-						d.className = 'domrow';
-						box.appendChild(d);
-						rowEls.push(d);
-					}
-					const vy = Math.max(0, Math.floor(term.getViewportY()));
-					const sb = scrollbackLength();
-					const cur = term.wasmTerm.getCursor();
-					for (let y = 0; y < term.rows; y++) {
-						const line = vy > 0 && y < vy ? term.getScrollbackLine(sb - vy + y) : term.wasmTerm.getLine(y - vy);
-						const row = rowEls[y];
-						row.style.height = `${m.height}px`;
-						let key = '';
-						for (const c of line ?? []) key += `${c.codepoint},${c.fg_r},${c.fg_g},${c.fg_b},${c.bg_r},${c.bg_g},${c.bg_b},${c.flags},${c.width};`;
-						key += cur.y === y - vy ? `@${cur.x}` : '';
-						if (cache[y] === key) continue;
-						cache[y] = key;
-						row.replaceChildren();
-						for (let x = 0; x < (line?.length ?? 0); x++) {
-							const c = line![x];
-							if (!c.width) continue;
-							const sp = document.createElement('span');
-							sp.textContent = c.grapheme_len > 0 ? term.wasmTerm.getGraphemeString(y - vy, x) : String.fromCodePoint(c.codepoint || 32);
-							sp.style.color = rgb(c.fg_r, c.fg_g, c.fg_b);
-							if (c.bg_r || c.bg_g || c.bg_b) sp.style.background = rgb(c.bg_r, c.bg_g, c.bg_b);
-							if (c.flags & 1) sp.style.fontWeight = 'bold';
-							if (c.flags & 2) sp.style.fontStyle = 'italic';
-							if (c.flags & 4) sp.style.textDecoration = 'underline';
-							if (vy === 0 && cur.visible && cur.y === y && cur.x === x) {
-								sp.style.background = '#4cc9f0';
-								sp.style.color = '#0a0e14';
-							}
-							row.appendChild(sp);
-						}
-					}
-				};
-				let frame = 0;
-				const loop = () => {
-					renderDom();
-					frame = requestAnimationFrame(loop);
-				};
-				loop();
-				domMirrorStop = () => {
-					cancelAnimationFrame(frame);
-					box.remove();
-				};
 			}
 
 			// ghostty's capture-phase wheel handler stops propagation before its
@@ -495,23 +433,6 @@
 				open: () => {
 					status = 'live';
 					sendResize();
-					// Rows painted while the geometry/font/layout is still
-					// settling can hold corrupt glyphs — overlapping paint,
-					// wrong codepoints — and nothing repaints them afterward
-					// in an idle shell. zsh self-heals because ZLE repaints
-					// the prompt rows constantly; bash/fish keep the corrupt
-					// paint frozen. Force a real full repaint once the replay
-					// has settled: the former one-line scroll round-trip was
-					// synchronous, so the renderer only ever observed the final
-					// viewportY and the forced-scrollback path never ran. Two
-					// passes cover slow viewport-chrome settling on mobile.
-					for (const ms of [400, 1200]) {
-						setTimeout(() => {
-							if (term?.renderer && term.wasmTerm) {
-								term.renderer.render(term.wasmTerm, true, term.getViewportY(), term, 0);
-							}
-						}, ms);
-					}
 				},
 				eof: (code) => {
 					status = 'dead';
@@ -1564,13 +1485,6 @@
 		color: #e6e6e6;
 		padding: 0 10px;
 		font: 13px ui-monospace, monospace;
-	}
-	:global(.domterm) {
-		position: absolute;
-		inset: 0;
-		white-space: pre;
-		pointer-events: none;
-		font-variant-ligatures: none;
 	}
 	:global(.domrow) {
 		overflow: hidden;

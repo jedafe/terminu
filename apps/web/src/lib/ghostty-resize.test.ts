@@ -1,5 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import { Ghostty } from 'ghostty-web';
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 
 const wasmPath = new URL('../../static/ghostty-vt.wasm', import.meta.url).pathname;
 const replay = new TextEncoder().encode(
@@ -7,6 +9,11 @@ const replay = new TextEncoder().encode(
 );
 
 describe('ghostty resize memory hygiene', () => {
+	test('vendored wasm is the reviewed zero-page build', () => {
+		const hash = createHash('sha256').update(readFileSync(wasmPath)).digest('hex');
+		expect(hash).toBe('0789394612a79e22abc37ecf952e360aecfa7ec737d416ef3d664d1b9277fdbd');
+	});
+
 	test('row-only resize after ASCII output never manufactures non-ASCII cells', async () => {
 		const ghostty = await Ghostty.load(wasmPath);
 		for (let i = 0; i < 25; i++) {

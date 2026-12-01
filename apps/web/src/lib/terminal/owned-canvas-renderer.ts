@@ -35,6 +35,7 @@ export interface OwnedTerminalModel {
 	getScrollbackLength?(): number;
 	getViewportY?(): number;
 	getGraphemeString?(row: number, col: number): string;
+	getScrollbackGraphemeString?(offset: number, col: number): string;
 	getSelection?(): OwnedSelection | null;
 	needsFullRedraw?(): boolean;
 	isRowDirty?(row: number): boolean;
@@ -100,7 +101,7 @@ export class OwnedCanvasRenderer {
 		this.ctx = ctx;
 		this.fontSize = options.fontSize ?? 14;
 		this.fontFamily = options.fontFamily ?? 'monospace';
-		this.dpr = options.devicePixelRatio ?? window.devicePixelRatio ?? 1;
+		this.dpr = options.devicePixelRatio ?? 1;
 		this.background = options.background ?? '#0a0e14';
 		this.foreground = options.foreground ?? '#e6e6e6';
 		this.cursorColor = options.cursor ?? '#4cc9f0';
@@ -175,7 +176,8 @@ export class OwnedCanvasRenderer {
 		line: OwnedCell[],
 		viewportRow: number,
 		screenRow: number,
-		selection: OwnedSelection | null
+		selection: OwnedSelection | null,
+		scrollbackOffset: number | null
 	) {
 		const y = viewportRow * this.metrics.height;
 		const w = model.cols * this.metrics.width;
@@ -223,10 +225,12 @@ export class OwnedCanvasRenderer {
 			this.ctx.fillStyle = selected ? this.selectionForeground : this.css(fr, fg, fb);
 			if (c.flags & FAINT) this.ctx.globalAlpha = 0.55;
 			const text =
-				c.grapheme_len && model.getGraphemeString
-					? model.getGraphemeString(screenRow, x)
+				c.grapheme_len && (scrollbackOffset !== null ? model.getScrollbackGraphemeString : model.getGraphemeString)
+					? scrollbackOffset !== null
+						? model.getScrollbackGraphemeString!(scrollbackOffset, x)
+						: model.getGraphemeString!(screenRow, x)
 					: String.fromCodePoint(c.codepoint || 32);
-			this.ctx.fillText(text, cx, y + this.metrics.baseline, cw);
+			this.ctx.fillText(text, cx, y + this.metrics.baseline);
 			this.ctx.globalAlpha = 1;
 
 			if (c.flags & UNDERLINE) {
@@ -276,11 +280,12 @@ export class OwnedCanvasRenderer {
 				c.grapheme_len && model.getGraphemeString
 					? model.getGraphemeString(cur.y, cur.x)
 					: String.fromCodePoint(c.codepoint || 32);
-			this.ctx.fillText(text, x, y + this.metrics.baseline, this.metrics.width * c.width);
+			this.ctx.fillText(text, x, y + this.metrics.baseline);
 		}
 	}
 
 	render(model: OwnedTerminalModel, force = false) {
+		this.dpr = window.devicePixelRatio || 1;
 		const dims = model.getDimensions();
 		const expectedW = Math.max(1, Math.round(dims.cols * this.metrics.width * this.dpr));
 		const expectedH = Math.max(1, Math.round(dims.rows * this.metrics.height * this.dpr));
@@ -346,7 +351,7 @@ export class OwnedCanvasRenderer {
 		for (const y of rows) {
 			const screenRow = y - viewportY;
 			const line = this.lineFor(model, y, viewportY, sb);
-			if (line) this.drawLine(model, line, y, screenRow, selection);
+			if (line) this.drawLine(model, line, y, screenRow, selection, viewportY > 0 && y < viewportY ? sb - viewportY + y : null);
 		}
 		this.drawCursor(model, viewportY);
 		model.clearDirty?.();
