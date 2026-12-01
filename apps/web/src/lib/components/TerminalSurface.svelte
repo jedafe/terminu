@@ -375,17 +375,16 @@
 					// wrong codepoints — and nothing repaints them afterward
 					// in an idle shell. zsh self-heals because ZLE repaints
 					// the prompt rows constantly; bash/fish keep the corrupt
-					// paint frozen. A one-line scroll round-trip once the
-					// replay has settled forces a full viewport repaint from
-					// the clean cells. Two passes cover slow viewport-chrome
-					// settling on mobile; clamped so at-cap edges no-op.
+					// paint frozen. Force a real full repaint once the replay
+					// has settled: the former one-line scroll round-trip was
+					// synchronous, so the renderer only ever observed the final
+					// viewportY and the forced-scrollback path never ran. Two
+					// passes cover slow viewport-chrome settling on mobile.
 					for (const ms of [400, 1200]) {
 						setTimeout(() => {
-							if (!term) return;
-							const y = term.getViewportY();
-							const cap = scrollbackLength();
-							term.scrollToLine(Math.max(0, Math.min(cap, y + 1)));
-							term.scrollToLine(Math.max(0, Math.min(cap, y)));
+							if (term?.renderer && term.wasmTerm) {
+								term.renderer.render(term.wasmTerm, true, term.getViewportY(), term, 0);
+							}
 						}, ms);
 					}
 				},

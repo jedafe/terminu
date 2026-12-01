@@ -1,13 +1,32 @@
 diff --git a/dist/ghostty-web.js b/dist/ghostty-web.js
-index bb02e76ebacbb954d2a4f006caece5c15dad95ac..2dea99af0ef6742975faf0d616af3ebf34bf787b 100644
+index bb02e76ebacbb954d2a4f006caece5c15dad95ac..71e862444d707568ae0f5704d9c6adce06950700 100644
 --- a/dist/ghostty-web.js
 +++ b/dist/ghostty-web.js
-@@ -2106,8 +2106,17 @@ const l = class n {
+@@ -1693,7 +1693,9 @@ class BA {
+    */
+   resize(A, Q) {
+     const g = A * this.metrics.width, E = Q * this.metrics.height;
+-    this.canvas.style.width = `${g}px`, this.canvas.style.height = `${E}px`, this.canvas.width = g * this.devicePixelRatio, this.canvas.height = E * this.devicePixelRatio, this.ctx.scale(this.devicePixelRatio, this.devicePixelRatio), this.ctx.textBaseline = "alphabetic", this.ctx.textAlign = "left", this.ctx.fillStyle = this.theme.background, this.ctx.fillRect(0, 0, g, E);
++    this.canvas.style.width = `${g}px`, this.canvas.style.height = `${E}px`;
++    const C = Math.max(1, Math.round(g * this.devicePixelRatio)), I = Math.max(1, Math.round(E * this.devicePixelRatio));
++    this.canvas.width = C, this.canvas.height = I, this.ctx.setTransform(C / g, 0, 0, I / E, 0, 0), this.ctx.textBaseline = "alphabetic", this.ctx.textAlign = "left", this.ctx.fillStyle = this.theme.background, this.ctx.fillRect(0, 0, g, E);
+   }
+   // ==========================================================================
+   // Main Rendering
+@@ -1705,7 +1707,7 @@ class BA {
+     var U;
+     this.currentBuffer = A;
+     const I = A.getCursor(), D = A.getDimensions(), o = E ? E.getScrollbackLength() : 0;
+-    (U = A.needsFullRedraw) != null && U.call(A) && (Q = !0), (this.canvas.width !== D.cols * this.metrics.width * this.devicePixelRatio || this.canvas.height !== D.rows * this.metrics.height * this.devicePixelRatio) && (this.resize(D.cols, D.rows), Q = !0), g !== this.lastViewportY && (Q = !0, this.lastViewportY = g);
++    (U = A.needsFullRedraw) != null && U.call(A) && (Q = !0), (this.canvas.width !== Math.max(1, Math.round(D.cols * this.metrics.width * this.devicePixelRatio)) || this.canvas.height !== Math.max(1, Math.round(D.rows * this.metrics.height * this.devicePixelRatio))) && (this.resize(D.cols, D.rows), Q = !0), g !== this.lastViewportY && (Q = !0, this.lastViewportY = g);
+     const s = I.x !== this.lastCursorPosition.x || I.y !== this.lastCursorPosition.y;
+     if (s || this.cursorBlink) {
+       if (!Q && !A.isRowDirty(I.y)) {
+@@ -2106,8 +2108,17 @@ const l = class n {
          } else
            N += " ";
        }
 -      w >= 0 ? N = N.substring(0, w) : N = "", I += N, D < E && (I += `
--`);
 +      w >= 0 ? N = N.substring(0, w) : N = "", I += N;
 +      if (D < E) {
 +        const nx = D + 1;
@@ -17,12 +36,12 @@ index bb02e76ebacbb954d2a4f006caece5c15dad95ac..2dea99af0ef6742975faf0d616af3ebf
 +        // for screen rows; scrollback rows keep the newline rather than
 +        // guessing (upstream gap — the WASM exposes no scrollback flags).
 +        (nx < C || !this.wasmTerm.isRowWrapped(nx - C)) && (I += `
-+`);
+ `);
 +      }
      }
      return I;
    }
-@@ -2143,8 +2143,8 @@ const l = class n {
+@@ -2143,8 +2154,8 @@ const l = class n {
     * Select all text in the terminal
     */
    selectAll() {
@@ -33,7 +52,7 @@ index bb02e76ebacbb954d2a4f006caece5c15dad95ac..2dea99af0ef6742975faf0d616af3ebf
    }
    /**
     * Select text at specific column and row with length
-@@ -2157,8 +2157,7 @@ const l = class n {
+@@ -2157,8 +2168,7 @@ const l = class n {
      for (; I >= E.cols; )
        I -= E.cols, C++;
      C = Math.min(C, E.rows - 1);
@@ -43,6 +62,28 @@ index bb02e76ebacbb954d2a4f006caece5c15dad95ac..2dea99af0ef6742975faf0d616af3ebf
    }
    /**
     * Select entire lines from start to end
+@@ -2655,9 +2665,7 @@ class iA {
+   handleFontChange() {
+     if (!this.renderer || !this.wasmTerm || !this.canvas)
+       return;
+-    this.selectionManager && this.selectionManager.clearSelection(), this.renderer.resize(this.cols, this.rows);
+-    const A = this.renderer.getMetrics();
+-    this.canvas.width = A.width * this.cols, this.canvas.height = A.height * this.rows, this.canvas.style.width = `${A.width * this.cols}px`, this.canvas.style.height = `${A.height * this.rows}px`, this.renderer.render(this.wasmTerm, !0, this.viewportY, this);
++    this.selectionManager && this.selectionManager.clearSelection(), this.renderer.resize(this.cols, this.rows), this.renderer.render(this.wasmTerm, !0, this.viewportY, this);
+   }
+   /**
+    * Parse a CSS color string to 0xRRGGBB format.
+@@ -2839,9 +2847,7 @@ class iA {
+     if (this.assertOpen(), !(A === this.cols && Q === this.rows)) {
+       this.cancelRenderLoop();
+       try {
+-        this.cols = A, this.rows = Q, this.wasmTerm.resize(A, Q), this.renderer.resize(A, Q);
+-        const g = this.renderer.getMetrics();
+-        this.canvas.width = g.width * A, this.canvas.height = g.height * Q, this.canvas.style.width = `${g.width * A}px`, this.canvas.style.height = `${g.height * Q}px`, this.resizeEmitter.fire({ cols: A, rows: Q }), this.renderer.render(this.wasmTerm, !0, this.viewportY, this);
++        this.cols = A, this.rows = Q, this.wasmTerm.resize(A, Q), this.renderer.resize(A, Q), this.resizeEmitter.fire({ cols: A, rows: Q }), this.renderer.render(this.wasmTerm, !0, this.viewportY, this);
+       } catch (g) {
+         console.error("Terminal resize failed:", g);
+       }
 diff --git a/dist/index.d.ts b/dist/index.d.ts
 index 4d5e7c488e102c2e23d424df242879060c17f5e4..e6e64663cdf5bed8f1ef74527fee7b7a572673d4 100644
 --- a/dist/index.d.ts
