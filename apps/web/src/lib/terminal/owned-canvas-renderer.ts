@@ -75,6 +75,7 @@ export class OwnedCanvasRenderer {
 	private cursorOn = true;
 	private blinkStarted = Date.now();
 	private lastViewportY = -1;
+	private lastCursor = { x: -1, y: -1, visible: false, on: true };
 
 	constructor(
 		private canvas: HTMLCanvasElement,
@@ -186,7 +187,7 @@ export class OwnedCanvasRenderer {
 			if (c.flags & ITALIC) style += 'italic ';
 			if (c.flags & BOLD) style += 'bold ';
 			this.ctx.font = `${style}${this.fontSize}px ${this.fontFamily}`;
-			this.ctx.fillStyle = fr || fg || fb ? this.css(fr, fg, fb) : this.foreground;
+			this.ctx.fillStyle = this.css(fr, fg, fb);
 			if (c.flags & FAINT) this.ctx.globalAlpha = 0.55;
 			const text =
 				c.grapheme_len && model.getGraphemeString
@@ -261,17 +262,26 @@ export class OwnedCanvasRenderer {
 			force = true;
 		}
 		if (model.needsFullRedraw?.()) force = true;
+		const cursor = model.getCursor();
+		let cursorRows = new Set<number>();
 		if (this.cursorBlink) {
 			const on = Math.floor((Date.now() - this.blinkStarted) / 530) % 2 === 0;
-			if (on !== this.cursorOn) {
-				this.cursorOn = on;
-				force = true;
-			}
+			if (on !== this.cursorOn) this.cursorOn = on;
+		}
+		if (
+			cursor.x !== this.lastCursor.x ||
+			cursor.y !== this.lastCursor.y ||
+			cursor.visible !== this.lastCursor.visible ||
+			this.cursorOn !== this.lastCursor.on
+		) {
+			if (this.lastCursor.y >= 0) cursorRows.add(this.lastCursor.y);
+			if (cursor.y >= 0) cursorRows.add(cursor.y);
+			this.lastCursor = { x: cursor.x, y: cursor.y, visible: cursor.visible, on: this.cursorOn };
 		}
 
 		const rows = new Set<number>();
 		for (let y = 0; y < dims.rows; y++) {
-			const dirty = viewportY > 0 || force || (model.isRowDirty?.(y) ?? true);
+			const dirty = viewportY > 0 || force || cursorRows.has(y) || (model.isRowDirty?.(y) ?? true);
 			if (!dirty) continue;
 			rows.add(y);
 			if (y > 0) rows.add(y - 1);
