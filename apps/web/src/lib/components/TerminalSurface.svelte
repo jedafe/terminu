@@ -46,6 +46,7 @@
 	const output = new OscOutputProcessor();
 	let nativeMouseTracking: (() => boolean) | null = null;
 	let forceSelectGesture = false;
+	let domMirrorStop: (() => void) | null = null;
 	let searchHit: SearchHit | null = null;
 	let hitBoxes: { left: number; top: number; width: number; height: number }[] = $state([]);
 
@@ -282,6 +283,72 @@
 			chrome.showScrollbar = () => {};
 			chrome.scrollbarOpacity = 0;
 
+			// Experimental owned renderer: keep ghostty's terminal/input/metrics
+			// machinery, but hide its canvas and mirror the same WASM cells into
+			// DOM rows. Query-gated while mobile corruption is being validated.
+			if (new URLSearchParams(location.search).get('renderer') === 'dom') {
+				const canvas = el.querySelector('canvas');
+				if (canvas) canvas.style.opacity = '0';
+				if (term.renderer) term.renderer.render = () => {};
+				const box = document.createElement('div');
+				box.className = 'domterm';
+				el.appendChild(box);
+				const rowEls: HTMLDivElement[] = [];
+				const cache: string[] = [];
+				const rgb = (r: number, g: number, b: number) => `rgb(${r},${g},${b})`;
+				const renderDom = () => {
+					if (!term?.wasmTerm || !term.renderer) return;
+					const m = term.renderer.getMetrics();
+					box.style.font = `14px/${m.height}px ui-monospace, "JetBrains Mono", Menlo, monospace, "Terminu Fallback Mono"`;
+					while (rowEls.length < term.rows) {
+						const d = document.createElement('div');
+						d.className = 'domrow';
+						box.appendChild(d);
+						rowEls.push(d);
+					}
+					const vy = Math.max(0, Math.floor(term.getViewportY()));
+					const sb = scrollbackLength();
+					const cur = term.wasmTerm.getCursor();
+					for (let y = 0; y < term.rows; y++) {
+						const line = vy > 0 && y < vy ? term.getScrollbackLine(sb - vy + y) : term.wasmTerm.getLine(y - vy);
+						const row = rowEls[y];
+						row.style.height = `${m.height}px`;
+						let key = '';
+						for (const c of line ?? []) key += `${c.codepoint},${c.fg_r},${c.fg_g},${c.fg_b},${c.bg_r},${c.bg_g},${c.bg_b},${c.flags},${c.width};`;
+						key += cur.y === y - vy ? `@${cur.x}` : '';
+						if (cache[y] === key) continue;
+						cache[y] = key;
+						row.replaceChildren();
+						for (let x = 0; x < (line?.length ?? 0); x++) {
+							const c = line![x];
+							if (!c.width) continue;
+							const sp = document.createElement('span');
+							sp.textContent = c.grapheme_len > 0 ? term.wasmTerm.getGraphemeString(y - vy, x) : String.fromCodePoint(c.codepoint || 32);
+							sp.style.color = rgb(c.fg_r, c.fg_g, c.fg_b);
+							if (c.bg_r || c.bg_g || c.bg_b) sp.style.background = rgb(c.bg_r, c.bg_g, c.bg_b);
+							if (c.flags & 1) sp.style.fontWeight = 'bold';
+							if (c.flags & 2) sp.style.fontStyle = 'italic';
+							if (c.flags & 4) sp.style.textDecoration = 'underline';
+							if (vy === 0 && cur.visible && cur.y === y && cur.x === x) {
+								sp.style.background = '#4cc9f0';
+								sp.style.color = '#0a0e14';
+							}
+							row.appendChild(sp);
+						}
+					}
+				};
+				let frame = 0;
+				const loop = () => {
+					renderDom();
+					frame = requestAnimationFrame(loop);
+				};
+				loop();
+				domMirrorStop = () => {
+					cancelAnimationFrame(frame);
+					box.remove();
+				};
+			}
+
 			// ghostty's capture-phase wheel handler stops propagation before its
 			// mouse-tracking input handler can report wheel events. Restore the
 			// terminal contract here: a TUI owning the mouse gets SGR/X10 wheel
@@ -476,6 +543,7 @@
 	});
 
 	onDestroy(() => {
+		domMirrorStop?.();
 		cancelLp();
 		client?.detach();
 		if (term) {
@@ -1442,5 +1510,15 @@
 		color: #e6e6e6;
 		padding: 0 10px;
 		font: 13px ui-monospace, monospace;
+	}
+	:global(.domterm) {
+		position: absolute;
+		inset: 0;
+		white-space: pre;
+		pointer-events: none;
+		font-variant-ligatures: none;
+	}
+	:global(.domrow) {
+		overflow: hidden;
 	}
 </style>
