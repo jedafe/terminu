@@ -18,6 +18,13 @@ export interface OwnedCell {
 	grapheme_len?: number;
 }
 
+export interface OwnedSelection {
+	startCol: number;
+	startRow: number;
+	endCol: number;
+	endRow: number;
+}
+
 export interface OwnedTerminalModel {
 	readonly cols: number;
 	readonly rows: number;
@@ -28,6 +35,7 @@ export interface OwnedTerminalModel {
 	getScrollbackLength?(): number;
 	getViewportY?(): number;
 	getGraphemeString?(row: number, col: number): string;
+	getSelection?(): OwnedSelection | null;
 	needsFullRedraw?(): boolean;
 	isRowDirty?(row: number): boolean;
 	clearDirty?(): void;
@@ -43,6 +51,8 @@ export interface OwnedRendererOptions {
 	cursorAccent?: string;
 	cursorStyle?: 'block' | 'underline' | 'bar';
 	cursorBlink?: boolean;
+	selectionBackground?: string;
+	selectionForeground?: string;
 }
 
 interface Metrics {
@@ -72,10 +82,14 @@ export class OwnedCanvasRenderer {
 	private cursorAccent: string;
 	private cursorStyle: 'block' | 'underline' | 'bar';
 	private cursorBlink: boolean;
+	private selectionBackground: string;
+	private selectionForeground: string;
 	private cursorOn = true;
 	private blinkStarted = Date.now();
 	private lastViewportY = -1;
 	private lastCursor = { x: -1, y: -1, visible: false, on: true };
+	private lastSelectionKey = '';
+	private lastSelectionRows: Array<[number, number]> = [];
 
 	constructor(
 		private canvas: HTMLCanvasElement,
@@ -93,6 +107,8 @@ export class OwnedCanvasRenderer {
 		this.cursorAccent = options.cursorAccent ?? '#0a0e14';
 		this.cursorStyle = options.cursorStyle ?? 'block';
 		this.cursorBlink = options.cursorBlink ?? true;
+		this.selectionBackground = options.selectionBackground ?? '#d4d4d4';
+		this.selectionForeground = options.selectionForeground ?? '#1e1e1e';
 		this.metrics = this.measure();
 	}
 
@@ -145,7 +161,22 @@ export class OwnedCanvasRenderer {
 		return model.getLine(viewportRow - viewportY);
 	}
 
-	private drawLine(model: OwnedTerminalModel, line: OwnedCell[], viewportRow: number, screenRow: number) {
+	private isSelected(x: number, y: number, selection: OwnedSelection | null) {
+		if (!selection) return false;
+		const { startCol, startRow, endCol, endRow } = selection;
+		if (startRow === endRow) return y === startRow && x >= startCol && x <= endCol;
+		if (y === startRow) return x >= startCol;
+		if (y === endRow) return x <= endCol;
+		return y > startRow && y < endRow;
+	}
+
+	private drawLine(
+		model: OwnedTerminalModel,
+		line: OwnedCell[],
+		viewportRow: number,
+		screenRow: number,
+		selection: OwnedSelection | null
+	) {
 		const y = viewportRow * this.metrics.height;
 		const w = model.cols * this.metrics.width;
 		this.ctx.clearRect(0, y, w, this.metrics.height);
@@ -156,6 +187,7 @@ export class OwnedCanvasRenderer {
 		for (let x = 0; x < line.length; x++) {
 			const c = line[x];
 			if (!c.width) continue;
+			const selected = this.isSelected(x, viewportRow, selection);
 			let br = c.bg_r,
 				bg = c.bg_g,
 				bb = c.bg_b;
@@ -164,8 +196,8 @@ export class OwnedCanvasRenderer {
 				bg = c.fg_g;
 				bb = c.fg_b;
 			}
-			if (br || bg || bb) {
-				this.ctx.fillStyle = this.css(br, bg, bb);
+			if (selected || br || bg || bb) {
+				this.ctx.fillStyle = selected ? this.selectionBackground : this.css(br, bg, bb);
 				this.ctx.fillRect(x * this.metrics.width, y, this.metrics.width * c.width, this.metrics.height);
 			}
 		}
@@ -173,6 +205,7 @@ export class OwnedCanvasRenderer {
 		for (let x = 0; x < line.length; x++) {
 			const c = line[x];
 			if (!c.width || c.flags & INVISIBLE) continue;
+			const selected = this.isSelected(x, viewportRow, selection);
 			let fr = c.fg_r,
 				fg = c.fg_g,
 				fb = c.fg_b;
@@ -187,7 +220,7 @@ export class OwnedCanvasRenderer {
 			if (c.flags & ITALIC) style += 'italic ';
 			if (c.flags & BOLD) style += 'bold ';
 			this.ctx.font = `${style}${this.fontSize}px ${this.fontFamily}`;
-			this.ctx.fillStyle = this.css(fr, fg, fb);
+			this.ctx.fillStyle = selected ? this.selectionForeground : this.css(fr, fg, fb);
 			if (c.flags & FAINT) this.ctx.globalAlpha = 0.55;
 			const text =
 				c.grapheme_len && model.getGraphemeString
@@ -279,9 +312,30 @@ export class OwnedCanvasRenderer {
 			this.lastCursor = { x: cursor.x, y: cursor.y, visible: cursor.visible, on: this.cursorOn };
 		}
 
+		const selection = model.getSelection?.() ?? null;
+		const selectionKey = selection
+			? `${selection.startCol},${selection.startRow},${selection.endCol},${selection.endRow}`
+			: '';
+		const selectionRows = new Set<number>();
+		const addSelectionRange = (range: [number, number] | null) => {
+			if (!range) return;
+			for (let y = range[0]; y <= range[1]; y++) selectionRows.add(y);
+		};
+		if (selectionKey !== this.lastSelectionKey) {
+			for (const range of this.lastSelectionRows) addSelectionRange(range);
+			addSelectionRange(selection ? [selection.startRow, selection.endRow] : null);
+			this.lastSelectionKey = selectionKey;
+			this.lastSelectionRows = selection ? [[selection.startRow, selection.endRow]] : [];
+		}
+
 		const rows = new Set<number>();
 		for (let y = 0; y < dims.rows; y++) {
-			const dirty = viewportY > 0 || force || cursorRows.has(y) || (model.isRowDirty?.(y) ?? true);
+			const dirty =
+				viewportY > 0 ||
+				force ||
+				cursorRows.has(y) ||
+				selectionRows.has(y) ||
+				(model.isRowDirty?.(y) ?? true);
 			if (!dirty) continue;
 			rows.add(y);
 			if (y > 0) rows.add(y - 1);
@@ -292,7 +346,7 @@ export class OwnedCanvasRenderer {
 		for (const y of rows) {
 			const screenRow = y - viewportY;
 			const line = this.lineFor(model, y, viewportY, sb);
-			if (line) this.drawLine(model, line, y, screenRow);
+			if (line) this.drawLine(model, line, y, screenRow, selection);
 		}
 		this.drawCursor(model, viewportY);
 		model.clearDirty?.();

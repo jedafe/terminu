@@ -311,6 +311,19 @@
 						getScrollbackLength: () => wt.getScrollbackLength(),
 						getViewportY: () => term.getViewportY(),
 						getGraphemeString: (row: number, col: number) => wt.getGraphemeString(row, col),
+						getSelection: () =>
+							(
+								term as unknown as {
+									selectionManager?: {
+										getSelectionCoords?: () => {
+											startCol: number;
+											startRow: number;
+											endCol: number;
+											endRow: number;
+										} | null;
+									};
+								}
+							).selectionManager?.getSelectionCoords?.() ?? null,
 						needsFullRedraw: () => wt.needsFullRedraw(),
 						isRowDirty: (row: number) => wt.isRowDirty(row),
 						clearDirty: () => wt.clearDirty()
