@@ -144,6 +144,17 @@
 		let cancelled = false;
 		let ro: ResizeObserver | null = null;
 
+		// unicode-range fonts are lazy, and canvas fillText does not
+		// trigger their load — the fallback webfont would never download
+		// and braille/box glyphs would paint as tofu forever. Load it
+		// explicitly once; live terminal content repaints constantly, so
+		// no manual repaint is needed after the font arrives.
+		if (document.fonts) {
+			document.fonts
+				.load('16px "Terminu Fallback Mono"', '\u280b\u2800\u250c\u2500\u2588')
+				.catch(() => {});
+		}
+
 		void (async () => {
 			// §02: the renderer cap derives from TU_SESSION_BUFFER_KB — the
 			// same knob the server ring enforces. Upstream #140: ghostty's
