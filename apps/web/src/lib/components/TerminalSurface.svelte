@@ -527,8 +527,11 @@
 		}
 	}
 	function ctxSelectAll() {
-		term.selectAll();
 		endCtx();
+		// ghostty's document click handler clears the selection on any
+		// click outside the canvas — this very click counts. Defer past
+		// the dispatch so the selection survives.
+		setTimeout(() => term?.selectAll(), 0);
 	}
 	function ctxRightClick() {
 		if (ctx) rightClickAt(ctx.x, ctx.y);

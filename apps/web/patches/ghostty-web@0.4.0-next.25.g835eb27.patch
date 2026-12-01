@@ -1,5 +1,30 @@
+diff --git a/dist/ghostty-web.js b/dist/ghostty-web.js
+index bb02e76ebacbb954d2a4f006caece5c15dad95ac..2dea99af0ef6742975faf0d616af3ebf34bf787b 100644
+--- a/dist/ghostty-web.js
++++ b/dist/ghostty-web.js
+@@ -2143,8 +2143,8 @@ const l = class n {
+    * Select all text in the terminal
+    */
+   selectAll() {
+-    const A = this.wasmTerm.getDimensions(), Q = this.getViewportY();
+-    this.selectionStart = { col: 0, absoluteRow: Q }, this.selectionEnd = { col: A.cols - 1, absoluteRow: Q + A.rows - 1 }, this.requestRender(), this.selectionChangedEmitter.fire();
++    const A = this.wasmTerm.getDimensions();
++    this.selectionStart = { col: 0, absoluteRow: 0 }, this.selectionEnd = { col: A.cols - 1, absoluteRow: this.wasmTerm.getScrollbackLength() + A.rows - 1 }, this.requestRender(), this.selectionChangedEmitter.fire();
+   }
+   /**
+    * Select text at specific column and row with length
+@@ -2157,8 +2157,7 @@ const l = class n {
+     for (; I >= E.cols; )
+       I -= E.cols, C++;
+     C = Math.min(C, E.rows - 1);
+-    const D = this.getViewportY();
+-    this.selectionStart = { col: A, absoluteRow: D + Q }, this.selectionEnd = { col: I, absoluteRow: D + C }, this.requestRender(), this.selectionChangedEmitter.fire();
++    this.selectionStart = { col: A, absoluteRow: this.viewportRowToAbsolute(Q) }, this.selectionEnd = { col: I, absoluteRow: this.viewportRowToAbsolute(C) }, this.requestRender(), this.selectionChangedEmitter.fire();
+   }
+   /**
+    * Select entire lines from start to end
 diff --git a/dist/index.d.ts b/dist/index.d.ts
-index 4d5e7c488e102c2e23d424df242879060c17f5e4..b9bbbb8438c0c78e252485d150b8e2bbd701510d 100644
+index 4d5e7c488e102c2e23d424df242879060c17f5e4..e6e64663cdf5bed8f1ef74527fee7b7a572673d4 100644
 --- a/dist/index.d.ts
 +++ b/dist/index.d.ts
 @@ -1846,8 +1846,11 @@ export declare class Terminal implements ITerminalCore {
