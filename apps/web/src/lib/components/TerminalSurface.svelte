@@ -57,6 +57,23 @@
 	// Scrollback line cap handed to the Terminal — the viewport restore
 	// needs it to know when buffer length stops reflecting new output.
 	let scrollbackCap = 2000;
+	// At-cap detection for the viewport restore is self-calibrating: the
+	// WASM page pool evicts a page of rows at a time once the byte budget
+	// is exhausted, so the retained length sawtooths within one page of the
+	// true cap rather than sitting at it. The static line estimate can't
+	// detect this — eviction starts well below it (the byte cost of a row
+	// scales with cols), so a static comparison never fires. Track the
+	// observed maximum length and the largest single-write drop (one
+	// eviction burst); the buffer is at cap when the length sits within
+	// one drop of the maximum. False positives while the buffer is still
+	// filling are harmless: positive growth always takes precedence over
+	// the LF estimate in restoredViewportY.
+	let maxSbSeen = 0;
+	let maxSbDrop = 0;
+
+	function sbAtCap(sbBefore: number) {
+		return sbBefore > 0 && sbBefore >= maxSbSeen - maxSbDrop - 2;
+	}
 
 	function scrollbackLength() {
 		if (!term) return 0;
@@ -303,13 +320,30 @@
 						} finally {
 							suppressResponses = false;
 						}
+						const sbAfter = scrollbackLength();
+						// Feed the at-cap calibration: peaks raise the observed
+						// maximum, eviction bursts (a page of rows dropped in
+						// one write) widen the band. Drops larger than any
+						// plausible page are deliberate scrollback clears
+						// (ED3) — recalibrate rather than let them stretch
+						// the band permanently.
+						if (sbAfter > maxSbSeen) maxSbSeen = sbAfter;
+						const drop = sb - sbAfter;
+						if (drop > maxSbDrop) {
+							if (drop > 2048) {
+								maxSbSeen = sbAfter;
+								maxSbDrop = 0;
+							} else {
+								maxSbDrop = drop;
+							}
+						}
 						if (vy > 0) {
 							const target = restoredViewportY(
 								vy,
 								sb,
-								scrollbackLength(),
+								sbAfter,
 								countLf(processed.data),
-								sb >= scrollbackCap
+								sbAtCap(sb)
 							);
 							if (target !== term.getViewportY()) term.scrollToLine(target);
 						}
@@ -896,8 +930,15 @@
 	}
 
 	export function pasteText(t: string) {
-		// Bracketed paste so CLIs don't execute on newlines.
-		client?.send(`\x1b[200~${t}\x1b[201~`);
+		// Bracketed paste so CLIs don't execute on newlines — but only when
+		// the application actually enabled mode 2004. Sending the markers
+		// unconditionally writes them into programs that never opted in
+		// (cat, read, REPLs) as literal escape bytes — ghostty's own paste
+		// path makes the same mode check.
+		const bp =
+			(term?.wasmTerm as unknown as { hasBracketedPaste?: () => boolean } | undefined)?.hasBracketedPaste?.() ??
+			false;
+		client?.send(bp ? `\x1b[200~${t}\x1b[201~` : t);
 	}
 
 	export function focus() {
