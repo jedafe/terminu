@@ -421,6 +421,14 @@
 					onpromptclear?.();
 				}
 			});
+			// Fit BEFORE connecting: the replay stream must arrive at the
+			// final geometry. Connecting first writes scrollback at the
+			// default size and reflows it mid-stream when the fit lands —
+			// the resize-with-content path corrupts painted rows upstream
+			// (overlapping glyphs, garbage cells) on exactly the mobile
+			// first-open sequence. client.resize dedups to a no-op when the
+			// post-connect fit confirms the same geometry.
+			sendResize();
 			client.connect();
 
 			armTouchLayer();
