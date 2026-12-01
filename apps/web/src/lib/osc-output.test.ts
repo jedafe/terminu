@@ -80,3 +80,16 @@ describe('OscOutputProcessor', () => {
 		expect(text(b.data)).toBe('y');
 	});
 });
+
+describe('OscOutputProcessor reset', () => {
+	test('reset drops a partial sequence carried across a stream reposition', () => {
+		const p = new OscOutputProcessor();
+		// half an OSC52 write — held as pending
+		p.process(enc.encode('\x1b]52;c;AAAA'));
+		p.reset();
+		// after reset the next frame must not glue the stale half onto new bytes
+		const out = p.process(enc.encode('plain text'));
+		expect(new TextDecoder().decode(out.data)).toBe('plain text');
+		expect(out.copies).toEqual([]);
+	});
+});

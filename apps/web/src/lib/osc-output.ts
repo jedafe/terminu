@@ -44,6 +44,14 @@ function decodeBase64Utf8(payload: string): string | null {
 // allocator-dependent handling. All other bytes pass through unchanged.
 export class OscOutputProcessor {
 	private pending: Uint8Array | null = null;
+
+	// The byte stream position is not continuous across a resync-overflow
+	// snapshot — drop any partial sequence carried over from the old
+	// position rather than gluing it onto unrelated bytes.
+	reset() {
+		this.pending = null;
+		this.discarding = false;
+	}
 	// An unterminated OSC past MAX_OSC_BUFFER is discarded rather than
 	// buffered (memory DoS) or rendered (garbage on the grid). Discarding
 	// ends at the next terminator — per spec a bare ESC also aborts an OSC,

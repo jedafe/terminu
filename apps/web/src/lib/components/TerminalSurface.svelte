@@ -10,7 +10,7 @@
 	import { GHOSTTY_DISPOSE_CLEANUP } from '$lib/ghostty-cleanup';
 	import { OscOutputProcessor } from '$lib/osc-output';
 	import { findNextInBuffer, type SearchHit } from '$lib/terminal-search';
-	import { countLf, restoredViewportY } from '$lib/viewport-restore';
+	import { estimateRowsAdded, restoredViewportY } from '$lib/viewport-restore';
 
 	let {
 		sessionId,
@@ -342,7 +342,7 @@
 								vy,
 								sb,
 								sbAfter,
-								countLf(processed.data),
+								estimateRowsAdded(processed.data, term.cols),
 								sbAtCap(sb)
 							);
 							if (target !== term.getViewportY()) term.scrollToLine(target);
@@ -366,7 +366,28 @@
 					);
 				},
 				error: (code, msg) => {
-					if (code !== 'resync_overflow') toast(`${code}: ${msg}`);
+					if (code === 'resync_overflow') {
+						// Bytes the client never saw were evicted from the ring —
+						// the screen state they produced is unrecoverable, and
+						// appending the snapshot to it renders a garbled hybrid
+						// (duplicated shell text, cursor-addressed TUIs painting
+						// onto the wrong grid). Reconstruct consistently instead:
+						// clear to a clean state and let the snapshot rebuild
+						// from there. The marker sits at the discontinuity so the
+						// gap in the output is visible rather than silent.
+						// Trade-off: pre-gap client scrollback is dropped — it
+						// was already disconnected from the present by the lost
+						// window, and keeping it would pretend continuity that
+						// does not exist.
+						output.reset();
+						maxSbSeen = 0;
+						maxSbDrop = 0;
+						term.write(
+							'\x1b[3J\x1b[2J\x1b[H\x1b[2m[output window exceeded — history above the lost window dropped, resynced]\x1b[0m\r\n'
+						);
+					} else {
+						toast(`${code}: ${msg}`);
+					}
 				},
 				close: () => {
 					if (status !== 'dead') status = 'reconnecting';
@@ -906,10 +927,19 @@
 		}
 	}
 
+	let lastCols = 0;
 	function sendResize() {
 		try {
 			fit?.fit();
 			if (term?.cols && term?.rows) client?.resize(term.cols, term.rows);
+			// Width changes rewrap the buffer and rescale the byte cost of a
+			// row — the eviction threshold moves, so the at-cap calibration
+			// starts over rather than firing against a stale maximum.
+			if (term?.cols && lastCols && term.cols !== lastCols) {
+				maxSbSeen = scrollbackLength();
+				maxSbDrop = 0;
+			}
+			if (term?.cols) lastCols = term.cols;
 			updateThumb();
 		} catch {
 			/* hidden pane — fit on next show */
