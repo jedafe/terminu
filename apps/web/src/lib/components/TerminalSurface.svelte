@@ -4,14 +4,15 @@
 	import { onMount, onDestroy } from 'svelte';
 	import { get } from 'svelte/store';
 	import type { Terminal, FitAddon } from 'ghostty-web';
-	import { SessionClient, type PromptFrame } from '$lib/ws';
-	import { touchMode, kbdMods } from '$lib/stores';
+	import { SessionClient, type PromptFrame, type PromptOption } from '$lib/ws';
+	import { touchMode, kbdMods, promptTapMode } from '$lib/stores';
 	import { loadGhostty } from '$lib/ghostty';
 	import { GHOSTTY_DISPOSE_CLEANUP } from '$lib/ghostty-cleanup';
 	import { OscOutputProcessor } from '$lib/osc-output';
 	import { findNextInBuffer, type SearchHit } from '$lib/terminal-search';
 	import { estimateRowsAdded, restoredViewportY } from '$lib/viewport-restore';
 	import { OwnedCanvasRenderer } from '$lib/terminal/owned-canvas-renderer';
+	import { promptOptionBytes } from '$lib/prompt-action';
 
 	let {
 		sessionId,
@@ -1143,6 +1144,25 @@
 
 	let toastMsg = $state('');
 	let toastTimer: ReturnType<typeof setTimeout> | null = null;
+	// Prompt options act through the same WS input path as the keyboard.
+	// The adapter must supply exact bytes; without them there is no safe
+	// answer to send. Insert mode strips one trailing carriage return,
+	// leaving navigation/text keystrokes in the target line editor while
+	// the operator retains the final commit.
+	function answerPrompt(o: PromptOption) {
+		const mode = get(promptTapMode);
+		const bytes = promptOptionBytes(o, mode);
+		if (!bytes) {
+			toast(o.input && mode === 'insert' ? 'press Enter to confirm' : 'no safe input sequence for this option');
+			return;
+		}
+		send(bytes);
+		toast(mode === 'send' ? 'answer sent' : 'answer inserted — press Enter to confirm');
+	}
+	function setPromptTapMode(mode: 'send' | 'insert') {
+		promptTapMode.set(mode);
+	}
+
 	function toast(m: string) {
 		toastMsg = m;
 		if (toastTimer) clearTimeout(toastTimer);
@@ -1193,8 +1213,8 @@
 	{/if}
 
 	{#if prompt}
-		<!-- prompt card — read-only (ADR-007): the detected question and
-		     its options; answering happens in the terminal, not here. -->
+		<!-- prompt card — options act through the terminal input path when
+		     the adapter supplies exact bytes; tap behavior is operator-set. -->
 		<div class="poverlay">
 			<div class="ptitle">
 				{prompt.title}
@@ -1203,10 +1223,21 @@
 			{#if (prompt.options?.length ?? 0) > 0}
 				<div class="prow">
 					{#each prompt.options as o}
-						<span class="popt" class:def={o.default}>
+						<button
+							class="popt"
+							class:def={o.default}
+							disabled={!o.input}
+							title={o.input ? (o.hint ? `input: ${o.hint}` : 'answer') : 'no safe input sequence'}
+							onclick={() => answerPrompt(o)}
+						>
 							{o.label}{#if o.hint}<kbd class="phint">{o.hint}</kbd>{/if}
-						</span>
+						</button>
 					{/each}
+				</div>
+				<div class="pmode">
+					tap:
+					<button class:on={$promptTapMode === 'send'} onclick={() => setPromptTapMode('send')}>send</button>
+					<button class:on={$promptTapMode === 'insert'} onclick={() => setPromptTapMode('insert')}>insert</button>
 				</div>
 			{/if}
 		</div>
@@ -1378,7 +1409,7 @@
 		border-radius: 7px;
 		pointer-events: none;
 	}
-	/* §05 prompt card — read-only display row above the term (ADR-007) */
+	/* §05 prompt card — input-path actionable row above the term (ADR-009) */
 	.poverlay {
 		position: absolute;
 		z-index: 1;
@@ -1432,6 +1463,38 @@
 	.popt.def {
 		background: #1f5c8b;
 		border-color: #2f7cb3;
+	}
+	button.popt {
+		cursor: pointer;
+	}
+	button.popt:disabled {
+		cursor: default;
+		opacity: 0.55;
+	}
+	button.popt:not(:disabled):hover {
+		border-color: #4cc9f0;
+	}
+	.pmode {
+		display: flex;
+		align-items: center;
+		gap: 6px;
+		margin-top: 8px;
+		color: #4a5568;
+		font: 10px ui-monospace, monospace;
+	}
+	.pmode button {
+		border: 1px solid #33415c;
+		border-radius: 5px;
+		background: #0d1420;
+		color: #9db2ce;
+		font: 10px ui-monospace, monospace;
+		padding: 3px 7px;
+		cursor: pointer;
+	}
+	.pmode button.on {
+		color: #e6f2ff;
+		border-color: #2f7cb3;
+		background: #1f5c8b;
 	}
 	.phint {
 		font: 10px/1 ui-monospace, monospace;

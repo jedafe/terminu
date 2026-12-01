@@ -50,11 +50,13 @@ func numberedOptions(s *screen.Screen, rows []int, keyHint bool) []PromptOption 
 	opts := make([]PromptOption, len(rows))
 	for i, y := range rows {
 		m := numberedOpt.FindStringSubmatch(s.RowText(y))
-		o := PromptOption{Label: strings.TrimSpace(m[0]), Hint: arrowHint(i)}
+		o := PromptOption{Label: strings.TrimSpace(m[0]), Hint: arrowHint(i), Input: arrowInput(i)}
 		if keyHint {
 			// Full digits — "10" must show 10, not 1 (pressing 1 picks
-			// row 1, a different answer).
+			// row 1, a different answer). Curated numbered TUIs bind the
+			// digit as a direct shortcut.
 			o.Hint = m[1]
+			o.Input = m[1]
 		}
 		opts[i] = o
 	}

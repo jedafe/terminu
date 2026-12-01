@@ -133,6 +133,7 @@ func collectOpencodeOpts(s *screen.Screen, y0, y1 int) ([]PromptOption, int) {
 					opts = append(opts, PromptOption{
 						Label: tok,
 						Hint:  arrowHint(len(opts)),
+						Input: arrowInput(len(opts)),
 					})
 				}
 			}
@@ -142,6 +143,7 @@ func collectOpencodeOpts(s *screen.Screen, y0, y1 int) ([]PromptOption, int) {
 			opts = append(opts, PromptOption{
 				Label: m[1],
 				Hint:  arrowHint(len(opts)),
+				Input: arrowInput(len(opts)),
 			})
 			continue
 		}

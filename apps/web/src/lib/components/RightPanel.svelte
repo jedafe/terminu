@@ -1,15 +1,32 @@
 <!-- Ref: .teos/plans/2026-11-26-side-panels-design.md — right rail:
      armed-session detail + prompt card + rename (session view),
-     hosting the session-aware commands view. All display-only per
-     ADR-007. -->
+     hosting the session-aware commands view. Prompt cards are input-path actionable per
+     ADR-009. -->
 <script lang="ts">
 	import { onMount } from 'svelte';
-	import { agentStates, prompts, refreshSessions, rightView, commandsVersion } from '$lib/stores';
+	import { get } from 'svelte/store';
+	import { agentStates, prompts, refreshSessions, rightView, commandsVersion, promptTapMode } from '$lib/stores';
 	import { isLive, needsYou, toolBadge, pinUnv, label, fmtAgo, sessionOf } from '$lib/sessionfmt';
 	import { api, ApiError } from '$lib/api';
 	import CommandPalette from './CommandPalette.svelte';
+	import { promptOptionBytes } from '$lib/prompt-action';
+	import type { PromptOption } from '$lib/ws';
 
-	let { sessionId, onclose }: { sessionId: string; onclose: () => void } = $props();
+	let {
+		sessionId,
+		onclose,
+		onsendinput
+	}: {
+		sessionId: string;
+		onclose: () => void;
+		onsendinput?: (sessionId: string, input: string) => void;
+	} = $props();
+
+	function answerPrompt(o: PromptOption) {
+		const bytes = promptOptionBytes(o, get(promptTapMode));
+		if (!bytes) return;
+		onsendinput?.(sessionId, bytes);
+	}
 
 	let sess = $derived(sessionOf(sessionId));
 	let agent = $derived($agentStates[sessionId]);
@@ -128,10 +145,15 @@
 					{#if (prm.options?.length ?? 0) > 0}
 						<div class="prow">
 							{#each prm.options ?? [] as o}
-								<span class="popt" class:def={o.default}
-									>{o.label}{#if o.hint}<kbd class="phint">{o.hint}</kbd>{/if}</span
+								<button class="popt" class:def={o.default} disabled={!o.input} onclick={() => answerPrompt(o)}
+									>{o.label}{#if o.hint}<kbd class="phint">{o.hint}</kbd>{/if}</button
 								>
 							{/each}
+						</div>
+						<div class="pmode">
+							tap:
+							<button class:on={$promptTapMode === 'send'} onclick={() => promptTapMode.set('send')}>send</button>
+							<button class:on={$promptTapMode === 'insert'} onclick={() => promptTapMode.set('insert')}>insert</button>
 						</div>
 					{/if}
 				</div>
@@ -317,6 +339,35 @@
 	.popt.def {
 		background: #1f5c8b;
 		border-color: #2f7cb3;
+	}
+	button.popt {
+		cursor: pointer;
+	}
+	button.popt:disabled {
+		cursor: default;
+		opacity: 0.55;
+	}
+	.pmode {
+		display: flex;
+		align-items: center;
+		gap: 6px;
+		margin-top: 8px;
+		color: #4a5568;
+		font: 10px ui-monospace, monospace;
+	}
+	.pmode button {
+		border: 1px solid #33415c;
+		border-radius: 5px;
+		background: #0d1420;
+		color: #9db2ce;
+		font: 10px ui-monospace, monospace;
+		padding: 3px 7px;
+		cursor: pointer;
+	}
+	.pmode button.on {
+		color: #e6f2ff;
+		border-color: #2f7cb3;
+		background: #1f5c8b;
 	}
 	.phint {
 		font: 10px/1 ui-monospace, monospace;

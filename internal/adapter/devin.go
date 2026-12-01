@@ -164,6 +164,7 @@ func detectDevinBareMenu(s *screen.Screen, r screen.ScanRange) *StateMatch {
 		opts[i] = PromptOption{
 			Label:   strconv.Itoa(row.n) + " " + row.label,
 			Hint:    strconv.Itoa(row.n),
+			Input:   strconv.Itoa(row.n) + "\r",
 			Default: row.selected,
 		}
 	}

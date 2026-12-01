@@ -239,6 +239,20 @@ export const touchMode = writable<'select' | 'mouse'>('mouse');
 // that's what makes keybar-Ctrl + keyboard-c produce \x03.
 export const kbdMods = writable({ ctrl: false, alt: false, shift: false });
 
+// Prompt-option tap behavior. "send" emits the adapter-curated exact
+// answer sequence; "insert" withholds a trailing Enter so the operator
+// can review/edit and commit manually. Persisted locally because it is
+// a client input preference, not server state.
+export type PromptTapMode = 'send' | 'insert';
+const storedPromptTapMode =
+	typeof localStorage !== 'undefined' ? localStorage.getItem('tu.promptTapMode') : null;
+export const promptTapMode = writable<PromptTapMode>(
+	storedPromptTapMode === 'insert' ? 'insert' : 'send'
+);
+if (typeof localStorage !== 'undefined') {
+	promptTapMode.subscribe((v) => localStorage.setItem('tu.promptTapMode', v));
+}
+
 export function disarmMods() {
 	kbdMods.set({ ctrl: false, alt: false, shift: false });
 }

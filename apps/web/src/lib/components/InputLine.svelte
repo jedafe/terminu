@@ -27,8 +27,8 @@
 	const coarse = () =>
 		typeof matchMedia !== 'undefined' && matchMedia('(pointer: coarse)').matches;
 
-	// "Always active" on touch devices: the InputLine is the typing
-	// surface — pull focus back on every blur except a deliberate move
+	// When armed, the InputLine is the typing surface — pull focus
+	// back on every blur except a deliberate move
 	// to another field (search box, prompt reply) or the session drawer.
 	// The renderer's own helper textarea does NOT count — its focus is
 	// the unreliable path this component exists to replace. TerminalSurface
@@ -75,7 +75,7 @@
 			const t = e.target as HTMLElement | null;
 			if (
 				t?.closest(
-					'button, a[href], input, textarea, select, [role="button"], .keybar, .panel, .tools, .poverlay, .topbar'
+					'button, a[href], input, textarea, select, [role="button"], .keybar, .panel, .tools, .poverlay, .topbar, .amodal, .aback, .newmenu, .newback, .ctx, .ctxshade, .kbdlaunch'
 				)
 			)
 				return;

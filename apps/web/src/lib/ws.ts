@@ -24,12 +24,12 @@ export interface StateFrame {
 	evidence?: string;
 }
 // Ref: .teos/conventions/websocket-message-catalog.md — prompt frames
-// are {kind, title, options:[{label, hint}]}; hint is advisory display
-// text only (ADR-007: the input frame is the sole PTY writer — nothing
-// from a prompt frame ever leaves this socket as input).
+// are {kind, title, options:[{label, hint, input?}]}; input is present
+// only when the pinned adapter knows the exact keystroke sequence.
 export interface PromptOption {
 	label: string;
 	hint?: string;
+	input?: string;
 	default?: boolean;
 }
 export interface PromptFrame {

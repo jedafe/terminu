@@ -4,13 +4,14 @@
 // Adapters are pure functions over the screen model: no I/O, no PTY
 // access — Detect() is callable only through the trigger gate. nil is
 // "not confident" — a false negative degrades to the raw pane, a false
-// positive shows a wrong prompt card (display-only per ADR-007: nothing
+// positive shows a wrong prompt card (input requires exact curated bytes: nothing
 // here ever reaches the session's input). Every match carries Evidence;
 // every adapter declares a version Pin.
 package adapter
 
 import (
 	"strconv"
+	"strings"
 
 	"github.com/jedafe/terminu/internal/domain"
 	"github.com/jedafe/terminu/internal/proc"
@@ -76,13 +77,16 @@ type Prompt struct {
 	Options []PromptOption  `json:"options"` // options/confirm/permission; nil for freetext
 }
 
-// PromptOption is one selectable answer. Hint is advisory display text —
-// the key a human would press to pick it ("1", "y", "↓ 2 + Enter"). It is
-// never sent (ADR-007: the terminal input frame is the sole PTY writer).
+// PromptOption is one selectable answer. Hint is the human-readable key
+// summary ("1", "y", "↓ 2 + Enter"). Input, when present, is the exact
+// adapter-curated keystroke sequence for that option; absence means the
+// adapter does not know a safe actuation sequence and the option remains
+// informational.
 type PromptOption struct {
-	Label   string `json:"label"`          // "1. Yes"
-	Hint    string `json:"hint,omitempty"` // answering key, display only
-	Default bool   `json:"default"`        // preselected option
+	Label   string `json:"label"`           // "1. Yes"
+	Hint    string `json:"hint,omitempty"`  // answering key summary
+	Input   string `json:"input,omitempty"` // exact input bytes when known
+	Default bool   `json:"default"`         // preselected option
 }
 
 // arrowHint renders the arrow-select fallback for option i of a numbered
@@ -92,4 +96,10 @@ func arrowHint(i int) string {
 		return "Enter"
 	}
 	return "↓ " + strconv.Itoa(i) + " + Enter"
+}
+
+// arrowInput is the exact key sequence for arrow-select option i: move
+// down i rows, then commit with Enter.
+func arrowInput(i int) string {
+	return strings.Repeat("\x1b[B", i) + "\r"
 }

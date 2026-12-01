@@ -2,7 +2,7 @@
      session drawer + pane grid + key bar. Panes are views over
      server-owned sessions — closing one never kills the process. -->
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { onMount, tick } from 'svelte';
 	import { get } from 'svelte/store';
 	import interact from 'interactjs';
 	import { api, ApiError, type Session } from '$lib/api';
@@ -49,15 +49,23 @@
 	let surfaces: Record<string, TerminalSurface | undefined> = {};
 	let saveTimer: ReturnType<typeof setTimeout> | null = null;
 	let now = $state(Date.now());
-	// Touch-first devices start with the input line open — the on-screen
-	// surface is their only typing path.
+	// Touch-first devices keep typing chrome collapsed until the operator
+	// explicitly asks to type; desktop behavior is unchanged.
 	const coarsePtr = () =>
 		typeof matchMedia !== 'undefined' && matchMedia('(pointer: coarse)').matches;
-	let kbdOpen = $state(coarsePtr());
-	// On touch the field is always ghosted — never rendered — and ⌨
-	// toggles whether it holds focus (keyboard up/down). Green = armed.
-	let kbdArmed = $state(true);
+	let kbdOpen = $state(false);
+	// On touch the field is ghosted — never rendered — and ⌨ toggles
+	// whether it holds focus (keyboard up/down). The full key bar stays
+	// collapsed until the terminal or launcher explicitly asks to type.
+	let kbdArmed = $state(false);
 	let iline: InputLine | undefined = $state();
+
+	async function openTyping() {
+		kbdOpen = true;
+		if (coarsePtr()) kbdArmed = true;
+		await tick();
+		if (kbdArmed || !coarsePtr()) iline?.focus();
+	}
 	// The shell tracks the *visual* viewport, not 100dvh: on mobile the
 	// keyboard shrinks the visual viewport without always resizing the
 	// layout one (iOS), and without this the keybar sits under the
@@ -627,6 +635,11 @@
 		if (ap) surfaces[ap]?.send(seq);
 	}
 
+	function sendSessionInput(sessionId: string, input: string) {
+		const pane = $panes.find((p) => p.sessionId === sessionId);
+		if (pane) surfaces[pane.id]?.send(input);
+	}
+
 	async function paste(paneId?: string) {
 		try {
 			const t = await navigator.clipboard.readText();
@@ -796,7 +809,7 @@
 										bind:this={surfaces[p.id]}
 										sessionId={p.sessionId}
 										active={$activePane === p.id}
-										onrequestinput={() => (kbdOpen = true)}
+										onrequestinput={() => void openTyping()}
 										onpull={termPull}
 										onpullrelease={termPullEnd}
 										onprompt={(pr) =>
@@ -884,7 +897,7 @@
 				>
 			</div>
 			{#if $panels.right.open}
-				<RightPanel sessionId={activeSessionId} onclose={closeRight} />
+				<RightPanel sessionId={activeSessionId} onclose={closeRight} onsendinput={sendSessionInput} />
 			{/if}
 		</aside>
 	</div>
@@ -898,20 +911,30 @@
 			onclose={() => (kbdOpen = false)}
 		/>
 	{/if}
-	<KeyBar
-		oninject={inject}
-		onpaste={() => paste()}
-		ontogglekbd={() => {
-			if (coarsePtr()) {
-				kbdArmed = !kbdArmed;
-				if (kbdArmed) iline?.focus();
-				else iline?.blur();
-			} else {
-				kbdOpen = !kbdOpen;
-			}
-		}}
-		kbdOn={coarsePtr() ? kbdArmed : kbdOpen}
-	/>
+	{#if coarsePtr() && !kbdOpen}
+		<button class="kbdlaunch" aria-label="show keyboard" onclick={() => void openTyping()}>⌨</button>
+	{/if}
+	{#if !coarsePtr() || kbdOpen}
+		<KeyBar
+			oninject={inject}
+			onpaste={() => paste()}
+			ontogglekbd={() => {
+				if (coarsePtr()) {
+					kbdArmed = !kbdArmed;
+					if (kbdArmed) iline?.focus();
+					else iline?.blur();
+				} else {
+					kbdOpen = !kbdOpen;
+				}
+			}}
+			oncollapse={() => {
+				kbdOpen = false;
+				kbdArmed = false;
+				iline?.blur();
+			}}
+			kbdOn={coarsePtr() ? kbdArmed : kbdOpen}
+		/>
+	{/if}
 </div>
 
 <style>
@@ -1404,5 +1427,26 @@
 		margin-top: 14px;
 		font: 11px ui-monospace, monospace;
 		color: #ff8080;
+	}
+
+	.kbdlaunch {
+		position: fixed;
+		right: calc(10px + env(safe-area-inset-right, 0px));
+		bottom: calc(10px + env(safe-area-inset-bottom, 0px));
+		z-index: 24;
+		width: 48px;
+		height: 48px;
+		border: 1px solid #22304a;
+		border-radius: 12px;
+		background: #141b26ee;
+		color: #9db2ce;
+		font-size: 20px;
+		box-shadow: 0 4px 16px #0008;
+		touch-action: manipulation;
+	}
+	@media (pointer: fine) {
+		.kbdlaunch {
+			display: none;
+		}
 	}
 </style>

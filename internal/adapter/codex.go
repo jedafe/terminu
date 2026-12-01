@@ -86,9 +86,11 @@ func (codexAdapter) Detect(s *screen.Screen, ctx *SessionCtx) *StateMatch {
 			opts := make([]PromptOption, len(rows))
 			for i, ry := range rows {
 				mm := letterOpt.FindStringSubmatch(s.RowText(ry))
+				key := string(mm[2][0] | 0x20) // lowercase letter key
 				opts[i] = PromptOption{
 					Label: strings.TrimSpace(mm[1]),
-					Hint:  string(mm[2][0] | 0x20), // lowercase letter key
+					Hint:  key,
+					Input: key,
 				}
 			}
 			return &StateMatch{

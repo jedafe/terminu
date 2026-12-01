@@ -9,11 +9,13 @@
 		oninject,
 		onpaste,
 		ontogglekbd,
+		oncollapse,
 		kbdOn = false
 	}: {
 		oninject: (seq: string) => void;
 		onpaste: () => void;
 		ontogglekbd?: () => void;
+		oncollapse?: () => void;
 		kbdOn?: boolean;
 	} = $props();
 
@@ -94,6 +96,14 @@
 			>{k.label}</button
 		>
 	{/each}
+	{#if oncollapse}
+		<button
+			class="k mod"
+			aria-label="collapse key bar"
+			title="collapse key bar"
+			onpointerdown={(e) => e.preventDefault()}
+			onclick={oncollapse}>⌄</button>
+	{/if}
 	<button class="k" onpointerdown={(e) => e.preventDefault()} onclick={onpaste}>Paste</button>
 </div>
 

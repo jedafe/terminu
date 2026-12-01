@@ -82,6 +82,7 @@ func (aiderAdapter) Detect(s *screen.Screen, ctx *SessionCtx) *StateMatch {
 		opts = append(opts, PromptOption{
 			Label: label,
 			Hint:  strings.ToLower(key), // line-mode: key + Enter
+			Input: strings.ToLower(key) + "\r",
 			// Aider's convention is first-option-on-Enter; its letters
 			// are all uppercase, so case can't pick a default (marking
 			// every option Default made the badge meaningless).
