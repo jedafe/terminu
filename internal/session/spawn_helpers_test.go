@@ -1,8 +1,19 @@
 package session
 
 import (
+	"context"
+	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
+
+	"github.com/jedafe/terminu/internal/adapter"
+	"github.com/jedafe/terminu/internal/config"
+	"github.com/jedafe/terminu/internal/db"
+	"github.com/jedafe/terminu/internal/db/gen"
+	"github.com/jedafe/terminu/internal/domain"
+	"github.com/jedafe/terminu/internal/gate"
+	"github.com/jedafe/terminu/internal/proc"
 )
 
 // withEnvPairs: env must merge into an existing env-wrapper (zsh managed
@@ -47,5 +58,124 @@ func TestHostChdirArgvUsesConstantProgramAndPositionalArgs(t *testing.T) {
 	want := []string{"/bin/sh", "-c", `cd "$1" || exit 126; shift; exec "$@"`, "terminu-host-exec", "/home/op dir", "env", "MSG=hello world", "zsh", "-l"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %#v want %#v", got, want)
+	}
+}
+
+// §03/§05 spawn honesty: a launch-profile spawn records the exact argv,
+// tool binding, and effective cwd on the row, and the profile's adapter
+// survives a non-agent foreground process (the wrapper shell or a helper)
+// instead of being unbound before the agent's first byte.
+func TestSpawnRecordsLaunchMetadataAndPrebinds(t *testing.T) {
+	ctx := context.Background()
+	d, err := db.Open(ctx, filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatalf("db: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+	q := gen.New(d)
+	m := NewManager(&config.Config{
+		DataDir:          t.TempDir(),
+		LocalTargetMode:  "container",
+		SessionBufferKB:  64,
+		QuiescenceMS:     80,
+		ScanBottomRows:   12,
+		ScreenScrollback: 0,
+		MaxSessions:      5,
+	}, q, NewEventBus())
+
+	argv := []string{"sleep", "30"}
+	rec, err := m.Spawn(ctx, domain.SpawnRequest{
+		Target: "local", Name: "claude-profile", Argv: argv, Tool: "claude",
+	})
+	if err != nil {
+		t.Fatalf("spawn: %v", err)
+	}
+	defer func() { _ = m.Kill(ctx, rec.ID) }()
+
+	if rec.Tool != "claude" {
+		t.Fatalf("returned tool = %q want claude", rec.Tool)
+	}
+	if !reflect.DeepEqual(rec.Argv, argv) {
+		t.Fatalf("returned argv = %v want %v", rec.Argv, argv)
+	}
+	row, err := q.GetSession(ctx, rec.ID)
+	if err != nil {
+		t.Fatalf("get row: %v", err)
+	}
+	if row.Tool != "claude" {
+		t.Fatalf("stored tool = %q want claude", row.Tool)
+	}
+	if got := argvParse(row.Argv); !reflect.DeepEqual(got, argv) {
+		t.Fatalf("stored argv = %v want %v", got, argv)
+	}
+	if home, _ := os.UserHomeDir(); home != "" && row.Cwd != home {
+		t.Fatalf("stored cwd = %q want effective cwd %q", row.Cwd, home)
+	}
+	if tool, adapted := m.reg.Bound(rec.ID); !adapted || tool != "claude" {
+		t.Fatalf("initial binding = %q/%v want claude/true", tool, adapted)
+	}
+
+	// A helper/shell foreground that matches no curated adapter must not
+	// unbind the profile's adapter — process matches may replace it, but
+	// an unmatched process is not evidence that the session stopped being
+	// the launched agent.
+	s, err := m.Attach(rec.ID)
+	if err != nil {
+		t.Fatalf("attach: %v", err)
+	}
+	m.reg.handle(s, gate.Event{
+		Reason: gate.ReasonOnDemand,
+		FG:     proc.Info{PID: 424242, PGID: 424242, Comm: "sleep", Argv: argv},
+	}, &adapter.SessionCtx{SessionID: rec.ID, ScanBottomRows: 12})
+	if tool, adapted := m.reg.Bound(rec.ID); !adapted || tool != "claude" {
+		t.Fatalf("post-helper binding = %q/%v want claude/true", tool, adapted)
+	}
+}
+
+// Adapter routing keys on argv as well as the process name. If the first
+// gate snapshot catches a process before cmdline has materialized (or an
+// exec replaces the image without changing pid), a later same-pid snapshot
+// with richer argv must rebind — otherwise node-launched agents can stay
+// unbound for the whole session.
+func TestRegistryRebindsWhenProcessImageMaterializes(t *testing.T) {
+	ctx := context.Background()
+	d, err := db.Open(ctx, filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatalf("db: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+	m := NewManager(&config.Config{
+		DataDir:          t.TempDir(),
+		LocalTargetMode:  "container",
+		SessionBufferKB:  64,
+		QuiescenceMS:     80,
+		ScanBottomRows:   12,
+		ScreenScrollback: 0,
+		MaxSessions:      5,
+	}, gen.New(d), NewEventBus())
+
+	rec, err := m.Spawn(ctx, domain.SpawnRequest{
+		Target: "local", Name: "image-race", Shell: "/bin/bash",
+	})
+	if err != nil {
+		t.Fatalf("spawn: %v", err)
+	}
+	defer func() { _ = m.Kill(ctx, rec.ID) }()
+	s, err := m.Attach(rec.ID)
+	if err != nil {
+		t.Fatalf("attach: %v", err)
+	}
+
+	fg := proc.Info{PID: 434343, PGID: 434343, Comm: "node"}
+	actx := &adapter.SessionCtx{SessionID: rec.ID, ScanBottomRows: 12}
+	m.reg.handle(s, gate.Event{Reason: gate.ReasonOnDemand, FG: fg}, actx)
+	if tool, adapted := m.reg.Bound(rec.ID); adapted || tool != "" {
+		t.Fatalf("empty argv binding = %q/%v want unbound", tool, adapted)
+	}
+
+	fg.Argv = []string{"node", "/usr/local/lib/node_modules/@anthropic-ai/claude/cli.js"}
+	m.reg.handle(s, gate.Event{Reason: gate.ReasonOnDemand, FG: fg}, actx)
+	if tool, adapted := m.reg.Bound(rec.ID); !adapted || tool != "claude" {
+		t.Fatalf("materialized argv binding = %q/%v want claude/true", tool, adapted)
 	}
 }

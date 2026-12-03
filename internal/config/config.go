@@ -261,5 +261,11 @@ func (c *Config) setToml(key, val string) {
 		c.WSMaxFrameKB, _ = strconv.Atoi(val)
 	case "ws.compression":
 		c.WSCompression = val
+	case "rate.read_per_min":
+		c.RateReadPerMin, _ = strconv.Atoi(val)
+	case "rate.mutate_per_min":
+		c.RateMutatePerMin, _ = strconv.Atoi(val)
+	case "trusted.proxy":
+		c.TrustedProxy = val
 	}
 }

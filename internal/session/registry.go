@@ -7,6 +7,7 @@ package session
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"time"
 
@@ -41,13 +42,14 @@ const slashDetectInterval = 3 * time.Second
 // binding is one session's adapter slot + last emitted match. Mutated
 // only by the session's consume goroutine; Bound() reads under b.mu.
 type binding struct {
-	mu      sync.Mutex
-	ad      adapter.Adapter // nil → unadapted (generic tiers run)
-	fg      proc.Info
-	lastKey string      // dedup key of last emitted match
-	lastFG  string      // last fg name emitted — fg moves emit without a state change
-	lastUp  StateUpdate // last emitted transition — session sockets resync from it
-	lastPin string      // last pin_status emitted — probe results emit on edges only
+	mu       sync.Mutex
+	ad       adapter.Adapter // nil → unadapted (generic tiers run)
+	prebound adapter.Adapter // launch-profile fallback — unmatched helpers don't unbind it
+	fg       proc.Info
+	lastKey  string      // dedup key of last emitted match
+	lastFG   string      // last fg name emitted — fg moves emit without a state change
+	lastUp   StateUpdate // last emitted transition — session sockets resync from it
+	lastPin  string      // last pin_status emitted — probe results emit on edges only
 	// Alert re-arm state: a waiting alert is persisted once per wait
 	// episode. Flapping working↔waiting during a redraw can't respawn
 	// rows — re-arm only after the session holds a non-waiting state
@@ -117,6 +119,7 @@ func (r *registry) prebind(id, tool string) {
 	}
 	if ad := adapter.ForTool(tool); ad != nil {
 		b.mu.Lock()
+		b.prebound = ad
 		b.ad = ad
 		b.mu.Unlock()
 	}
@@ -138,15 +141,26 @@ func (r *registry) handle(s *ptySession, e gate.Event, ctx *adapter.SessionCtx) 
 	ctx.Trigger = e.Reason.String()
 
 	b.mu.Lock()
-	if fg.PID != 0 && !fg.Same(b.fg) {
+	if fg.PID != 0 && !sameBindingImage(fg, b.fg) {
 		b.fg = fg
-		b.ad = r.match(fg) // process change → rebind adapter slot
+		matched := r.match(fg) // process change → rebind adapter slot
+		if matched != nil {
+			b.ad = matched
+		} else if b.prebound != nil {
+			// A profile-launched agent often surfaces through a wrapper
+			// shell or helper process before/around the agent itself. An
+			// unmatched foreground is not evidence the launch binding is
+			// gone; only a different curated process may replace it.
+			b.ad = b.prebound
+		} else {
+			b.ad = nil
+		}
 		// Persist the bind: /api/agents' terminal tail reads the row
 		// (the in-memory binding dies with the session), so a detected
 		// agent that was never profile-launched would otherwise vanish
 		// from the registry the moment it exits.
-		if b.ad != nil {
-			tool := b.ad.Pin().Tool
+		if matched != nil {
+			tool := matched.Pin().Tool
 			go func(id string) {
 				_ = r.m.q.SetSessionToolIfEmpty(context.Background(),
 					gen.SetSessionToolIfEmptyParams{Tool: tool, ID: id})
@@ -322,6 +336,15 @@ func transition(prev, st domain.SessionState) string {
 		return string(st)
 	}
 	return string(prev) + "→" + string(st)
+}
+
+// sameBindingImage is the adapter-binding identity of a foreground
+// process. proc.Info.Same is only Unix process identity (pid+pgid); exec
+// can replace the image in the same pid, and /proc cmdline can materialize
+// a tick after comm. Since MatchesProcess keys on argv, either difference
+// must re-run binding even though the process identity is unchanged.
+func sameBindingImage(a, b proc.Info) bool {
+	return a.Same(b) && a.Name() == b.Name() && slices.Equal(a.Argv, b.Argv)
 }
 
 func (r *registry) match(fg proc.Info) adapter.Adapter {

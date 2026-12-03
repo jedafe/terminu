@@ -18,15 +18,18 @@ func TestForegroundDirectChild(t *testing.T) {
 	}
 	defer func() { _ = ptmx.Close(); _ = cmd.Process.Kill() }()
 
-	info, err := Foreground(ptmx)
-	if err != nil {
-		t.Fatalf("foreground: %v", err)
-	}
+	// fork/exec is not atomic: immediately after pty.Start the child can
+	// still carry the test binary's comm/argv. That is a correct foreground
+	// snapshot of the pre-exec image, so wait for the exec to land. The
+	// implementation itself handles the narrower post-exec window where
+	// comm is already new but cmdline has not materialized yet.
+	var info Info
+	waitFor(t, func() bool {
+		info, err = Foreground(ptmx)
+		return err == nil && info.Comm == "sleep"
+	})
 	if info.PID != cmd.Process.Pid {
 		t.Fatalf("pid = %d want %d", info.PID, cmd.Process.Pid)
-	}
-	if info.Comm != "sleep" {
-		t.Fatalf("comm = %q", info.Comm)
 	}
 	if info.Name() != "sleep" || len(info.Argv) != 2 || info.Argv[1] != "30" {
 		t.Fatalf("argv = %v name = %q", info.Argv, info.Name())
@@ -73,10 +76,11 @@ func TestForegroundPIDMatches(t *testing.T) {
 	}
 	defer func() { _ = ptmx.Close(); _ = cmd.Process.Kill() }()
 
-	a, err := Foreground(ptmx)
-	if err != nil {
-		t.Fatalf("foreground: %v", err)
-	}
+	var a Info
+	waitFor(t, func() bool {
+		a, err = Foreground(ptmx)
+		return err == nil && a.Comm == "sleep"
+	})
 	b, err := ForegroundPID(a.PGID)
 	if err != nil {
 		t.Fatalf("foregroundPID: %v", err)

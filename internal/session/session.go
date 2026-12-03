@@ -61,6 +61,7 @@ type ptySession struct {
 	gt     *gate.Gate     // trigger gate — emits scan events on s.done
 
 	stateSubs map[chan StateUpdate]struct{} // per-attach detection transition feeds
+	gateDone  chan struct{}                 // closed when the trigger-gate goroutine leaves
 }
 
 // StateUpdate is one deduped detection transition for the session socket:
@@ -85,10 +86,8 @@ func (m *Manager) spawnArgv(t domain.Target, rec *domain.Session, cmdArgv, envPa
 	// Managed shell env crosses via each shell's own mechanism —
 	// ZDOTDIR → zsh, -C source → fish, --rcfile → bash — all as argv
 	// commands, so sudo env_reset and su can't strip them.
-	login := true
 	argv := m.shellArgv(rec.Shell)
 	if len(cmdArgv) > 0 {
-		login = false
 		argv = cmdArgv
 	}
 	argv = withEnvPairs(argv, envPairs)
@@ -103,8 +102,6 @@ func (m *Manager) spawnArgv(t domain.Target, rec *domain.Session, cmdArgv, envPa
 		var inner string
 		if rec.Cwd != "" {
 			inner = "cd " + shellQuote(rec.Cwd) + " && "
-		} else if login {
-			inner = "cd " + shellQuote("/home/"+user) + " && "
 		}
 		inner += "exec script -qfc " + shellQuote("exec "+quoteJoin(argv)) + " /dev/null"
 		return "nsenter", []string{
@@ -321,6 +318,32 @@ func indexOf(s, sub string) int {
 	return -1
 }
 
+// defaultCwd resolves the home a spawn inherits when the request leaves
+// cwd empty. Host/nsenter placement means the session user's home, not
+// necessarily the daemon account's; the explicit fallback keeps the row
+// truthful even in a minimal container without a passwd home entry.
+func (m *Manager) defaultCwd() string {
+	if m.cfg.LocalTargetMode == "host" || m.cfg.LocalTargetMode == "nsenter" {
+		if u := m.cfg.HostUser; u != "" && u != currentUser() {
+			if ent, err := user.Lookup(u); err == nil && ent.HomeDir != "" {
+				return ent.HomeDir
+			}
+			if h := "/home/" + u; isDir(h) {
+				return h
+			}
+		}
+	}
+	if h, err := os.UserHomeDir(); err == nil && h != "" {
+		return h
+	}
+	return "/"
+}
+
+func isDir(path string) bool {
+	st, err := os.Stat(path)
+	return err == nil && st.IsDir()
+}
+
 // spawn starts the PTY and its read/exit loops. The child is deliberately
 // NOT tied to the caller's context — server-owned sessions outlive the
 // request that created them.
@@ -338,9 +361,6 @@ func (m *Manager) spawn(ctx context.Context, rec *domain.Session, cmdArgv, envPa
 		// sudo even started.
 		sudoing := m.cfg.LocalTargetMode == "host" && m.cfg.HostUser != "" && m.cfg.HostUser != currentUser()
 		if !sudoing {
-			if rec.Cwd == "" {
-				rec.Cwd, _ = os.UserHomeDir()
-			}
 			cmd.Dir = rec.Cwd
 		}
 	}
@@ -373,6 +393,7 @@ func (m *Manager) spawn(ctx context.Context, rec *domain.Session, cmdArgv, envPa
 		mgr:       m,
 		scr:       screen.New(rec.Cols, rec.Rows, m.cfg.ScreenScrollback),
 		gt:        gate.New(time.Duration(m.cfg.QuiescenceMS)*time.Millisecond, m.cfg.ScanBottomRows),
+		gateDone:  make(chan struct{}),
 	}
 	return s, nil
 }
@@ -382,8 +403,11 @@ func (m *Manager) spawn(ctx context.Context, rec *domain.Session, cmdArgv, envPa
 // delete a not-yet-present key and Spawn would then insert a zombie.
 func (s *ptySession) start() {
 	go s.readLoop()
+	go func() {
+		s.gt.Run(s.done, s)
+		close(s.gateDone)
+	}()
 	go s.waitLoop()
-	go s.gt.Run(s.done, s)
 }
 
 // readLoop is the single PTY reader: bytes → ring (seq++) → fan-out →
@@ -599,7 +623,7 @@ func (s *ptySession) CurrentState() StateUpdate {
 	if u := s.mgr.reg.current(s.rec.ID); u.State != "" {
 		return u
 	}
-	return StateUpdate{State: s.rec.State}
+	return StateUpdate{State: s.Rec().State}
 }
 
 // notifyState pushes a transition to every attached session socket without
@@ -722,6 +746,13 @@ func (s *ptySession) close() {
 		select {
 		case <-s.readDone:
 		case <-time.After(time.Second):
+		}
+		// The gate reads the same master fd for TIOCGPGRP. close(done) only
+		// prevents new ticks — a tick already inside Foreground must finish
+		// before Close or the os.File fd state races under -race (and the fd
+		// number could be reused underneath the ioctl in production).
+		if s.gateDone != nil {
+			<-s.gateDone
 		}
 		_ = s.ptmx.Close()
 		s.mu.Lock()

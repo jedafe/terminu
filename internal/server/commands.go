@@ -234,6 +234,8 @@ func (s *Server) commandContext(w http.ResponseWriter, r *http.Request) {
 				// but a lost audit write is never silent.
 				if aerr := s.br.Audit(r.Context(), op, res); aerr != nil {
 					slog.Error("audit write failed", "action", op.Action, "err", aerr)
+					writeErr(w, 500, "internal", "audit write failed")
+					return
 				}
 			}
 			if derr == nil && len(dms) > 0 {

@@ -1,6 +1,10 @@
 package config
 
-import "testing"
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
 
 func TestLoadRequiresSessionSecret(t *testing.T) {
 	t.Setenv("TU_SESSION_SECRET", "")
@@ -29,5 +33,22 @@ func TestLoadRequiresHostUserForNsenter(t *testing.T) {
 	t.Setenv("TU_HOST_USER", "")
 	if _, err := Load(); err == nil {
 		t.Fatal("nsenter without TU_HOST_USER should fail")
+	}
+}
+
+func TestLoadTomlRateAndProxyKeys(t *testing.T) {
+	dir := t.TempDir()
+	body := []byte("session.secret = \"test-secret\"\nrate.read_per_min = \"31\"\nrate.mutate_per_min = \"17\"\ntrusted.proxy = \"loopback\"\n")
+	if err := os.WriteFile(filepath.Join(dir, "terminu.toml"), body, 0o600); err != nil {
+		t.Fatalf("write toml: %v", err)
+	}
+	t.Setenv("TU_DATA_DIR", dir)
+	t.Setenv("TU_SESSION_SECRET", "")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.RateReadPerMin != 31 || cfg.RateMutatePerMin != 17 || cfg.TrustedProxy != "loopback" {
+		t.Fatalf("rate/proxy = %d/%d/%q", cfg.RateReadPerMin, cfg.RateMutatePerMin, cfg.TrustedProxy)
 	}
 }

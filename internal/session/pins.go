@@ -140,7 +140,6 @@ func probeVersion(tool string) string {
 	if exe == "" {
 		return ""
 	}
-	cmd := exec.CommandContext(ctx, exe, "--version")
 	env := make([]string, 0, len(os.Environ()))
 	for _, e := range os.Environ() {
 		if strings.HasPrefix(e, "TU_") {
@@ -148,11 +147,15 @@ func probeVersion(tool string) string {
 		}
 		env = append(env, e)
 	}
-	cmd.Env = env
-	out, err := cmd.Output()
-	if err != nil && len(out) == 0 {
-		// Some tools print the version on stderr or exit non-zero.
-		out, _ = exec.CommandContext(ctx, exe, "version").Output()
+	run := func(arg string) []byte {
+		cmd := exec.CommandContext(ctx, exe, arg)
+		cmd.Env = env                  // every probe argv gets the scrub, not just the first form
+		out, _ := cmd.CombinedOutput() // several CLIs print versions on stderr
+		return out
+	}
+	out := run("--version")
+	if versionRe.FindString(string(out)) == "" {
+		out = run("version")
 	}
 	return versionRe.FindString(string(out))
 }

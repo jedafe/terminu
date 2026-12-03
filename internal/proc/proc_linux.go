@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -70,14 +71,46 @@ func readProc(pid int) (Info, error) {
 		return Info{}, err
 	}
 	info := Info{PID: pid, Comm: strings.TrimSpace(string(comm))}
-	if raw, err := os.ReadFile(base + "/cmdline"); err == nil {
+	// procfs is not atomic across exec: comm can already name the new
+	// program while cmdline still reads empty. Adapter routing depends on
+	// argv (node-launched CLIs especially), so give the exec a small bounded
+	// window to materialize it. Zombies and deliberately empty-argv processes
+	// pay only this fixed worst-case cost, and only when read on a gate tick.
+	for attempt := 0; ; attempt++ {
+		raw, err := os.ReadFile(base + "/cmdline")
+		if err != nil {
+			break // unreadable cmdline already degrades to comm routing
+		}
 		fields := strings.Split(strings.TrimRight(string(raw), "\x00"), "\x00")
 		if len(fields) == 1 && fields[0] == "" {
 			fields = nil
 		}
 		info.Argv = fields
+		if len(fields) > 0 || attempt == 4 || procState(base) == "Z" {
+			break
+		}
+		time.Sleep(time.Millisecond)
 	}
 	return info, nil
+}
+
+// procState extracts the single-letter state field from /proc/<pid>/stat
+// using the same post-comm parsing as statPgid.
+func procState(base string) string {
+	stat, err := os.ReadFile(base + "/stat")
+	if err != nil {
+		return ""
+	}
+	text := string(stat)
+	i := strings.LastIndex(text, ")")
+	if i < 0 {
+		return ""
+	}
+	fields := strings.Fields(text[i+1:])
+	if len(fields) == 0 {
+		return ""
+	}
+	return fields[0]
 }
 
 // statPgid extracts the pgrp field from /proc/<pid>/stat without choking

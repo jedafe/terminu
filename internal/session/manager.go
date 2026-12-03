@@ -187,14 +187,22 @@ func (m *Manager) Spawn(ctx context.Context, req domain.SpawnRequest) (*domain.S
 	if r := []rune(name); len(r) > maxSessionName {
 		name = string(r[:maxSessionName])
 	}
+	cwd := req.Cwd
+	if cwd == "" {
+		// The row must record the cwd the child will actually inherit —
+		// resolving it after INSERT leaves persisted sessions dishonest.
+		cwd = m.defaultCwd()
+	}
 	rec := &domain.Session{
 		ID:     newID(),
 		Name:   name,
 		Target: tgt,
-		Cwd:    req.Cwd,
+		Cwd:    cwd,
 		Shell:  shell,
 		State:  domain.StateStarting,
 		Cols:   cols, Rows: rows,
+		Tool:      req.Tool,
+		Argv:      append([]string(nil), cmdArgv...),
 		CreatedAt: time.Now().UTC(),
 	}
 	if err := m.q.CreateSession(ctx, gen.CreateSessionParams{
@@ -202,6 +210,7 @@ func (m *Manager) Spawn(ctx context.Context, req domain.SpawnRequest) (*domain.S
 		TargetKind: tgt.Kind, TargetID: tgt.ID,
 		Cwd: rec.Cwd, Shell: rec.Shell,
 		State: string(rec.State), Cols: int64(cols), Rows: int64(rows),
+		Tool: rec.Tool, Argv: argvJSON(rec.Argv),
 	}); err != nil {
 		return nil, err
 	}
@@ -221,6 +230,9 @@ func (m *Manager) Spawn(ctx context.Context, req domain.SpawnRequest) (*domain.S
 	m.mu.Lock()
 	m.live[rec.ID] = ps
 	m.mu.Unlock()
+	if rec.Tool != "" {
+		m.reg.prebind(rec.ID, rec.Tool)
+	}
 	m.reg.watch(ps) // detection consumer starts with the PTY
 	ps.start()      // goroutines launch only once the session is reachable
 	m.events.Pub(Event{Type: "session.added", Session: ps.Rec()})
@@ -335,14 +347,20 @@ func (m *Manager) ClearFinished(ctx context.Context) ([]string, error) {
 	if len(ids) == 0 {
 		return ids, nil
 	}
-	if _, err := m.q.DeleteFinishedSessions(ctx); err != nil {
-		return nil, err
-	}
+	// Delete only the ids observed finished. A broad state-based DELETE can
+	// catch a session that exits in the list→delete window; that row would
+	// vanish without scrollback cleanup or a session.removed fanout. Finished
+	// states are terminal, so exact-id deletion cannot race back to life.
+	var deleted []string
 	for _, id := range ids {
+		if err := m.q.DeleteSession(ctx, id); err != nil {
+			return deleted, err
+		}
+		deleted = append(deleted, id)
 		_ = os.Remove(m.scrollbackPath(id))
 		_ = os.Remove(m.scrollbackPath(id) + ".seq")
 	}
-	return ids, nil
+	return deleted, nil
 }
 
 // IsFinished is the delete-eligible state set — the process is gone.
