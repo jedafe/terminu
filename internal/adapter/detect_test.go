@@ -112,6 +112,9 @@ func TestAiderOptionPrompt(t *testing.T) {
 		if o.Hint != wantKeys[i] {
 			t.Fatalf("option %d hint = %+v", i, o)
 		}
+		if o.Input != wantKeys[i]+"\r" {
+			t.Fatalf("option %d input = %q, want line-mode key+Enter", i, o.Input)
+		}
 	}
 	if !m.Prompt.Options[0].Default {
 		t.Fatal("(Y)es should be marked default")
@@ -153,6 +156,11 @@ func TestG1BracketToken(t *testing.T) {
 	}
 	if m.Prompt.Options[0].Hint != "y" {
 		t.Fatalf("yes hint = %+v", m.Prompt.Options[0])
+	}
+	for i, o := range m.Prompt.Options {
+		if o.Input != "" {
+			t.Fatalf("generic option %d must stay informational without curated exact bytes: %+v", i, o)
+		}
 	}
 }
 

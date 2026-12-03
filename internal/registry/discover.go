@@ -111,22 +111,18 @@ func (r *Registry) Discover(ctx context.Context, exe string) ([]*Manifest, error
 	return out, nil
 }
 
-// DiscoverOnce is the auto-discovery path (§04): the context route
-// calls it when a session's foreground process has zero manifests —
-// dedup'd per exe so a binary that hangs/fails --help can't be
-// re-scraped by every palette open; a failed or empty attempt can
-// retry once discoverCooldown passes (install-mid-run case).
-// ran=false means the exe was attempted inside the window (skip audit).
-func (r *Registry) DiscoverOnce(ctx context.Context, exe string) (ms []*Manifest, ran bool, err error) {
+// ReserveDiscovery claims the auto-discovery attempt window for exe.
+// Reservation is separate from execution so the server can run the actual
+// --help scrape inside broker.Execute: a denied broker check never consumes
+// the dedup window, and an audit row is written exactly when execution ran.
+func (r *Registry) ReserveDiscovery(exe string) bool {
 	r.appsMu.Lock()
+	defer r.appsMu.Unlock()
 	if at, ok := r.tried[exe]; ok && time.Since(at) < discoverCooldown {
-		r.appsMu.Unlock()
-		return nil, false, nil
+		return false
 	}
 	r.tried[exe] = time.Now()
-	r.appsMu.Unlock()
-	ms, err = r.Discover(ctx, exe)
-	return ms, true, err
+	return true
 }
 
 // ListDiscovered returns the registry's discovered-source rows.

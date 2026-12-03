@@ -14,7 +14,7 @@ func TestEnsureAppsPopulatesInitialInventoryOnDemand(t *testing.T) {
 	}
 	t.Setenv("PATH", bin)
 
-	r := New(nil, t.TempDir())
+	r := New(nil, t.TempDir(), "")
 	if _, at := r.Apps(); !at.IsZero() {
 		t.Fatalf("inventory unexpectedly pre-scanned at %s", at)
 	}

@@ -11,6 +11,18 @@ import (
 // devin/3000.15.14 is a real capture set and carries the adapter's
 // VerifiedAt pin.
 
+func assertOptionInputs(t *testing.T, opts []PromptOption, want []string) {
+	t.Helper()
+	if len(opts) != len(want) {
+		t.Fatalf("options = %+v, want %d inputs", opts, len(want))
+	}
+	for i, o := range opts {
+		if o.Input != want[i] {
+			t.Fatalf("option %d input = %q, want %q (option %+v)", i, o.Input, want[i], o)
+		}
+	}
+}
+
 func TestClaudeMatches(t *testing.T) {
 	a := Claude()
 	for _, c := range []struct {
@@ -41,6 +53,7 @@ func TestFixtureClaudePermission(t *testing.T) {
 	if len(m.Prompt.Options) != 3 || m.Prompt.Options[0].Hint != "1" {
 		t.Fatalf("options = %+v", m.Prompt.Options)
 	}
+	assertOptionInputs(t, m.Prompt.Options, []string{"1", "2", "3"})
 	if m.Prompt.Title != "Do you want to proceed?" {
 		t.Fatalf("title = %q", m.Prompt.Title)
 	}
@@ -58,6 +71,7 @@ func TestFixtureClaudeTrust(t *testing.T) {
 	if m.Kind != domain.WaitPermission || len(m.Prompt.Options) != 2 {
 		t.Fatalf("match = %+v", m)
 	}
+	assertOptionInputs(t, m.Prompt.Options, []string{"1", "2"})
 }
 
 func TestFixtureCodexApproval(t *testing.T) {
@@ -78,6 +92,7 @@ func TestFixtureCodexApproval(t *testing.T) {
 			t.Fatalf("option %d hint = %+v", i, o)
 		}
 	}
+	assertOptionInputs(t, m.Prompt.Options, []string{"y", "a", "n"})
 }
 
 func TestFixtureGeminiAllowExec(t *testing.T) {
@@ -92,6 +107,7 @@ func TestFixtureGeminiAllowExec(t *testing.T) {
 	if len(m.Prompt.Options) != 3 || m.Prompt.Options[2].Hint != "3" {
 		t.Fatalf("options = %+v", m.Prompt.Options)
 	}
+	assertOptionInputs(t, m.Prompt.Options, []string{"1", "2", "3"})
 }
 
 func TestFixtureOpencodePermission(t *testing.T) {
@@ -113,6 +129,7 @@ func TestFixtureOpencodePermission(t *testing.T) {
 			t.Fatalf("option %d hint = %+v", i, o)
 		}
 	}
+	assertOptionInputs(t, m.Prompt.Options, []string{"\r", "\x1b[B\r", "\x1b[B\x1b[B\r"})
 	// The modal sits mid-screen — outside DefaultScope(12)'s bottom
 	// band: this is what scan_scope: full buys.
 	if _, rows := s.Size(); m.Region.Y0 > rows-12 {
@@ -129,6 +146,7 @@ func TestFixtureOpencodeQuestion(t *testing.T) {
 	if m.Kind != domain.WaitOption || len(m.Prompt.Options) != 3 {
 		t.Fatalf("match = %+v", m)
 	}
+	assertOptionInputs(t, m.Prompt.Options, []string{"\r", "\x1b[B\r", "\x1b[B\x1b[B\r"})
 }
 
 func TestFixtureDevinOptions(t *testing.T) {
@@ -143,6 +161,7 @@ func TestFixtureDevinOptions(t *testing.T) {
 	if m.Prompt.Options[1].Hint != "2" {
 		t.Fatalf("option 1 hint = %+v", m.Prompt.Options[1])
 	}
+	assertOptionInputs(t, m.Prompt.Options, []string{"1", "2", "3"})
 }
 
 func TestFixtureDevinFreetext(t *testing.T) {
@@ -176,6 +195,7 @@ func TestFixtureDevinLoginOptions3000(t *testing.T) {
 			t.Fatalf("option %d hint = %+v", i, m.Prompt.Options[i])
 		}
 	}
+	assertOptionInputs(t, m.Prompt.Options, []string{"1\r", "2\r", "3\r"})
 	if !m.Prompt.Options[0].Default {
 		t.Fatalf("selected first row should be default: %+v", m.Prompt.Options)
 	}
@@ -199,6 +219,7 @@ func TestFixtureDevinTrustOptions3000(t *testing.T) {
 	if len(m.Prompt.Options) != 2 || m.Prompt.Options[0].Hint != "1" || m.Prompt.Options[1].Hint != "2" {
 		t.Fatalf("options = %+v", m.Prompt.Options)
 	}
+	assertOptionInputs(t, m.Prompt.Options, []string{"1\r", "2\r"})
 }
 
 func TestFixtureDevinTokenEntry3000(t *testing.T) {
@@ -246,7 +267,7 @@ func TestFixtureDevinOutputEnumerations3000Negative(t *testing.T) {
 // Negative fixtures: a busy screen must never fabricate a prompt card
 // (§8.4 — false-positive cost is a wrong card over a live session).
 func TestCuratedNegatives(t *testing.T) {
-	for _, a := range []Adapter{Claude(), Codex(), Gemini(), Opencode(), Devin()} {
+	for _, a := range []Adapter{Claude(), Codex(), Gemini(), Opencode(), Devin(), Aider()} {
 		s := replay(t, "fixtures/generic/g4/idle.cast") // log scroll + bare $
 		if m := a.Detect(s, ctx()); m != nil {
 			t.Errorf("%s matched a busy log screen: %+v", a.Pin().Tool, m)

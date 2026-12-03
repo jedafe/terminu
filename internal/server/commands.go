@@ -35,11 +35,10 @@ const slashProbeInterval = 5 * time.Minute
 // processes (shells — their screens are /-path soup) never produce
 // evidence; unknown apps get the strict scan unless a real commands
 // dir exists.
-func slashEvidence(app, cwd string, lines []string) map[string]string {
+func slashEvidence(app, cwd, home string, lines []string) map[string]string {
 	if registry.SlashDenied(app) {
 		return nil
 	}
-	home := hostctx.Home()
 	dirsExist := false
 	for _, d := range registry.SlashCommandDirs(app, home, cwd) {
 		if st, err := os.Stat(d); err == nil && st.IsDir() {
@@ -71,6 +70,16 @@ func slashEvidence(app, cwd string, lines []string) map[string]string {
 	return cmds
 }
 
+// sessionHome resolves filesystem state for the account sessions run as.
+// The value comes from parsed Config (env or TOML), never a second direct
+// environment read that could disagree with spawn placement.
+func (s *Server) sessionHome() string {
+	if s.cfg == nil {
+		return hostctx.HomeFor("")
+	}
+	return hostctx.HomeFor(s.cfg.SessionHostUser())
+}
+
 // slashDetect is the Manager's SetSlashDetect hook — gate events drive
 // it (a rendered /-menu lands here within seconds, not on the next
 // palette open). Same pipeline as the context route: screen
@@ -78,22 +87,28 @@ func slashEvidence(app, cwd string, lines []string) map[string]string {
 // probe → DiscoverSlash's diff-gated persist. §04, observe-only
 // (ADR-007).
 func (s *Server) slashDetect(sessionID, app, cwd string, lines []string) {
-	cmds := slashEvidence(app, cwd, lines)
-	if pargv := registry.SlashProbeArgv(app); pargv != nil && s.probeDue(app) {
+	cmds := slashEvidence(app, cwd, s.sessionHome(), lines)
+	if pargv := registry.SlashProbeArgv(app); pargv != nil {
 		op := broker.Op{
 			Actor: systemPrincipal, Action: "command.slash_probe", Target: "local",
 			Argv: append([]string{app}, pargv...), Risk: broker.RiskControlled,
 		}
-		// ADR-004 chokepoint: check → probe → audit in one call.
-		_ = s.br.Execute(context.Background(), op, func() error {
-			probed, perr := s.reg.ProbeSlash(context.Background(), app, cwd)
-			for name, desc := range probed {
-				if _, ok := cmds[name]; !ok {
-					cmds[name] = desc
+		// ADR-004 chokepoint: check → probe → audit in one call. Probe
+		// failure degrades to screen/dir evidence; audit failure is never
+		// silent even though there is no HTTP caller here to receive a 500.
+		if s.br.Check(op) == nil && s.probeDue(app) {
+			if err := s.br.Execute(context.Background(), op, func() error {
+				probed, perr := s.reg.ProbeSlash(context.Background(), app, cwd)
+				for name, desc := range probed {
+					if _, ok := cmds[name]; !ok {
+						cmds[name] = desc
+					}
 				}
+				return perr
+			}); broker.IsAuditError(err) {
+				slog.Error("slash probe audit write failed", "app", app, "err", err)
 			}
-			return perr
-		})
+		}
 	}
 	if changed, err := s.reg.DiscoverSlash(context.Background(), app, cmds); err == nil && changed {
 		// The set grew/shrank — push so an open commands view
@@ -223,20 +238,20 @@ func (s *Server) commandContext(w http.ResponseWriter, r *http.Request) {
 			Actor: principal(r), Action: "command.discover", Target: "local",
 			Argv: []string{exe, "--help"}, Risk: broker.RiskControlled,
 		}
-		if s.br.Check(op) == nil {
-			dms, ran, derr := s.reg.DiscoverOnce(r.Context(), exe)
-			if ran {
-				res := "ok"
-				if derr != nil {
-					res = "error"
-				}
-				// The exec already happened — the row can't gate it —
-				// but a lost audit write is never silent.
-				if aerr := s.br.Audit(r.Context(), op, res); aerr != nil {
-					slog.Error("audit write failed", "action", op.Action, "err", aerr)
-					writeErr(w, 500, "internal", "audit write failed")
-					return
-				}
+		// Auto-discovery is opportunistic: a forbidden role simply gets no
+		// discovery. Reserve only after the policy precheck so denial does not
+		// consume the dedup window, then run the scrape inside the broker's
+		// check→execute→audit chokepoint.
+		if s.br.Check(op) == nil && s.reg.ReserveDiscovery(exe) {
+			var dms []*registry.Manifest
+			derr := s.br.Execute(r.Context(), op, func() error {
+				var err error
+				dms, err = s.reg.Discover(r.Context(), exe)
+				return err
+			})
+			if broker.IsAuditError(derr) {
+				writeErr(w, 500, "internal", "audit write failed")
+				return
 			}
 			if derr == nil && len(dms) > 0 {
 				ms = s.reg.Context(procs, cwd)
@@ -259,7 +274,7 @@ func (s *Server) commandContext(w http.ResponseWriter, r *http.Request) {
 		if l, lerr := s.mgr.ScreenText(id); lerr == nil {
 			lines = l
 		}
-		cmds := slashEvidence(detectApp, cwd, lines)
+		cmds := slashEvidence(detectApp, cwd, s.sessionHome(), lines)
 		// Probe: agents that self-report their slash surface (devin
 		// `skills list`) — the only source that covers built-ins when
 		// no skill dirs exist and no menu has rendered. Broker-gated +
@@ -269,15 +284,19 @@ func (s *Server) commandContext(w http.ResponseWriter, r *http.Request) {
 				Actor: principal(r), Action: "command.slash_probe", Target: "local",
 				Argv: append([]string{detectApp}, pargv...), Risk: broker.RiskControlled,
 			}
-			_ = s.br.Execute(r.Context(), op, func() error {
-				probed, perr := s.reg.ProbeSlash(r.Context(), detectApp, cwd)
+			perr := s.br.Execute(r.Context(), op, func() error {
+				probed, err := s.reg.ProbeSlash(r.Context(), detectApp, cwd)
 				for name, desc := range probed {
 					if _, ok := cmds[name]; !ok {
 						cmds[name] = desc
 					}
 				}
-				return perr
+				return err
 			})
+			if broker.IsAuditError(perr) {
+				writeErr(w, 500, "internal", "audit write failed")
+				return
+			}
 		}
 		if changed, derr := s.reg.DiscoverSlash(r.Context(), detectApp, cmds); derr == nil && changed {
 			ms = s.reg.Context(procs, cwd)
@@ -338,6 +357,10 @@ func (s *Server) discovered(w http.ResponseWriter, r *http.Request) {
 		return derr
 	})
 	if err != nil {
+		if broker.IsAuditError(err) {
+			writeErr(w, 500, "internal", "audit write failed")
+			return
+		}
 		if errors.Is(err, registry.ErrInvalidManifest) {
 			writeErr(w, 400, "invalid_manifest", "invalid tool name")
 			return

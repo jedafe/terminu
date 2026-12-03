@@ -54,7 +54,7 @@ func TestSourceShadowing(t *testing.T) {
 		t.Fatalf("db: %v", err)
 	}
 	defer func() { _ = d.Close() }()
-	r := New(gen.New(d), t.TempDir())
+	r := New(gen.New(d), t.TempDir(), "")
 
 	mk := func(src string) *Manifest {
 		return &Manifest{
@@ -104,7 +104,7 @@ func TestSearchRanksContextFirst(t *testing.T) {
 		t.Fatalf("db: %v", err)
 	}
 	defer func() { _ = d.Close() }()
-	r := New(gen.New(d), t.TempDir())
+	r := New(gen.New(d), t.TempDir(), "")
 	put := func(id, app string, procs []string) {
 		m := &Manifest{
 			ID: id, Application: app, Name: id,
@@ -184,24 +184,23 @@ Examples stray line shouldn't parse:
 	}
 }
 
-func TestDiscoverOnceCooldown(t *testing.T) {
+func TestDiscoveryReservationCooldown(t *testing.T) {
 	ctx := context.Background()
 	d, err := db.Open(ctx, filepath.Join(t.TempDir(), "t.db"))
 	if err != nil {
 		t.Fatalf("db: %v", err)
 	}
 	defer func() { _ = d.Close() }()
-	r := New(gen.New(d), t.TempDir())
+	r := New(gen.New(d), t.TempDir(), "")
 
-	// A first attempt for an exe that doesn't resolve runs (ran=true),
-	// fails, and stamps the dedup map — an immediate re-try inside the
-	// cooldown window is skipped (ran=false), no audit row.
-	_, ran, _ := r.DiscoverOnce(ctx, "no-such-binary-xyz")
-	if !ran {
-		t.Fatal("first attempt should run")
+	// A first attempt for an exe that doesn't resolve reserves the dedup
+	// window before execution; an immediate retry inside the cooldown is
+	// skipped before any brokered execution is attempted.
+	if !r.ReserveDiscovery("no-such-binary-xyz") {
+		t.Fatal("first attempt should reserve")
 	}
-	_, ran, _ = r.DiscoverOnce(ctx, "no-such-binary-xyz")
-	if ran {
+	_, _ = r.Discover(ctx, "no-such-binary-xyz")
+	if r.ReserveDiscovery("no-such-binary-xyz") {
 		t.Fatal("retry inside cooldown should be skipped")
 	}
 }
@@ -227,7 +226,7 @@ func TestDiscoverReplacesStale(t *testing.T) {
 		t.Fatalf("db: %v", err)
 	}
 	defer func() { _ = d.Close() }()
-	r := New(gen.New(d), t.TempDir())
+	r := New(gen.New(d), t.TempDir(), "")
 
 	got, err := r.Discover(ctx, "fakecli")
 	if err != nil || len(got) != 2 {
@@ -267,7 +266,7 @@ func TestDiscoverReadsStderrHelp(t *testing.T) {
 		t.Fatalf("db: %v", err)
 	}
 	defer func() { _ = d.Close() }()
-	r := New(gen.New(d), t.TempDir())
+	r := New(gen.New(d), t.TempDir(), "")
 
 	got, err := r.Discover(ctx, "stderrcli")
 	if err != nil || len(got) != 1 || got[0].ID != "stderrcli.go" {
@@ -299,7 +298,7 @@ exit 2
 		t.Fatalf("db: %v", err)
 	}
 	defer func() { _ = d.Close() }()
-	r := New(gen.New(d), t.TempDir())
+	r := New(gen.New(d), t.TempDir(), "")
 
 	got, err := r.Discover(ctx, "subcli")
 	if err != nil || len(got) != 1 || got[0].ID != "subcli.run" {
@@ -488,7 +487,7 @@ func TestDiscoverSlashDiffs(t *testing.T) {
 		t.Fatalf("db: %v", err)
 	}
 	defer func() { _ = d.Close() }()
-	r := New(gen.New(d), t.TempDir())
+	r := New(gen.New(d), t.TempDir(), "")
 
 	// A --help-derived flag row for the same app must survive slash
 	// rewrites.
@@ -574,7 +573,7 @@ func TestDiscoverResolvesOffPathExe(t *testing.T) {
 		t.Fatalf("db: %v", err)
 	}
 	defer func() { _ = d.Close() }()
-	r := New(gen.New(d), t.TempDir())
+	r := New(gen.New(d), t.TempDir(), "")
 	r.exePath = map[string]string{"offpath": bin}
 
 	got, err := r.Discover(ctx, "offpath")

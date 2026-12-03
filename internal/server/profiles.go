@@ -405,10 +405,6 @@ func (s *Server) launchProfile(w http.ResponseWriter, r *http.Request) {
 		// Shell-only launch — the audit row names the program honestly.
 		op.Argv = []string{prof.Shell}
 	}
-	if err := s.br.Check(op); err != nil {
-		writeErr(w, 403, "action_restricted", "role may not launch agents")
-		return
-	}
 	req := domain.SpawnRequest{
 		Name: name, Cwd: cwd, Env: prof.Env,
 		Cols: body.Cols, Rows: body.Rows,
@@ -420,13 +416,18 @@ func (s *Server) launchProfile(w http.ResponseWriter, r *http.Request) {
 	} else {
 		req.Shell = prof.Shell
 	}
-	rec, err := s.mgr.Spawn(r.Context(), req)
-	res := "ok"
-	if err != nil {
-		res = "error"
+	var rec *domain.Session
+	err = s.br.Execute(r.Context(), op, func() error {
+		var serr error
+		rec, serr = s.mgr.Spawn(r.Context(), req)
+		return serr
+	})
+	if broker.IsAuditError(err) {
+		writeErr(w, 500, "internal", "audit write failed")
+		return
 	}
-	if aerr := s.br.Audit(r.Context(), op, res); aerr != nil {
-		s.internalErr(w, aerr)
+	if errors.Is(err, broker.ErrRestricted) {
+		writeErr(w, 403, "action_restricted", "role may not launch agents")
 		return
 	}
 	if err != nil {

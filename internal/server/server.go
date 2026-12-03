@@ -354,20 +354,20 @@ func (s *Server) spawnSession(w http.ResponseWriter, r *http.Request) {
 		Actor: p, Action: "terminal.spawn",
 		Target: req.Target, Argv: []string{req.Shell, req.Cwd}, Risk: broker.RiskControlled,
 	}
-	if err := s.br.Check(op); err != nil {
-		writeErr(w, 403, "action_restricted", "role may not spawn sessions")
-		return
-	}
-	rec, err := s.mgr.Spawn(r.Context(), req)
-	res := "ok"
-	if err != nil {
-		res = "error"
-	}
-	if aerr := s.br.Audit(r.Context(), op, res); aerr != nil {
-		slog.Error("audit write failed", "err", aerr)
+	var rec *domain.Session
+	err := s.br.Execute(r.Context(), op, func() error {
+		var serr error
+		rec, serr = s.mgr.Spawn(r.Context(), req)
+		return serr
+	})
+	if broker.IsAuditError(err) {
 		// ADR-004: no silent privileged actions — a failed audit row is a
 		// loud error, never a quiet success.
 		writeErr(w, 500, "internal", "audit write failed")
+		return
+	}
+	if errors.Is(err, broker.ErrRestricted) {
+		writeErr(w, 403, "action_restricted", "role may not spawn sessions")
 		return
 	}
 	if err != nil {
@@ -466,22 +466,18 @@ func (s *Server) killSession(w http.ResponseWriter, r *http.Request) {
 		action = "session.delete"
 	}
 	op := broker.Op{Actor: p, Action: action, Target: id, Risk: broker.RiskControlled}
-	if err := s.br.Check(op); err != nil {
-		writeErr(w, 403, "action_restricted", "role may not modify sessions")
+	err = s.br.Execute(r.Context(), op, func() error {
+		if finished {
+			return s.mgr.Delete(r.Context(), id)
+		}
+		return s.mgr.Kill(r.Context(), id)
+	})
+	if broker.IsAuditError(err) {
+		writeErr(w, 500, "internal", "audit write failed")
 		return
 	}
-	if finished {
-		err = s.mgr.Delete(r.Context(), id)
-	} else {
-		err = s.mgr.Kill(r.Context(), id)
-	}
-	res := "ok"
-	if err != nil {
-		res = "error"
-	}
-	if aerr := s.br.Audit(r.Context(), op, res); aerr != nil {
-		slog.Error("audit write failed", "err", aerr)
-		writeErr(w, 500, "internal", "audit write failed")
+	if errors.Is(err, broker.ErrRestricted) {
+		writeErr(w, 403, "action_restricted", "role may not modify sessions")
 		return
 	}
 	if err != nil {
@@ -499,18 +495,18 @@ func (s *Server) killSession(w http.ResponseWriter, r *http.Request) {
 func (s *Server) clearFinished(w http.ResponseWriter, r *http.Request) {
 	p := principal(r)
 	op := broker.Op{Actor: p, Action: "session.clear", Risk: broker.RiskControlled}
-	if err := s.br.Check(op); err != nil {
-		writeErr(w, 403, "action_restricted", "role may not clear sessions")
+	var ids []string
+	err := s.br.Execute(r.Context(), op, func() error {
+		var cerr error
+		ids, cerr = s.mgr.ClearFinished(r.Context())
+		return cerr
+	})
+	if broker.IsAuditError(err) {
+		writeErr(w, 500, "internal", "audit write failed")
 		return
 	}
-	ids, err := s.mgr.ClearFinished(r.Context())
-	res := "ok"
-	if err != nil {
-		res = "error"
-	}
-	if aerr := s.br.Audit(r.Context(), op, res); aerr != nil {
-		slog.Error("audit write failed", "err", aerr)
-		writeErr(w, 500, "internal", "audit write failed")
+	if errors.Is(err, broker.ErrRestricted) {
+		writeErr(w, 403, "action_restricted", "role may not clear sessions")
 		return
 	}
 	if err != nil {
@@ -568,22 +564,19 @@ func (s *Server) purgeLog(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	p := principal(r)
 	op := broker.Op{Actor: p, Action: "session.clearlog", Target: id, Risk: broker.RiskControlled}
-	if err := s.br.Check(op); err != nil {
-		writeErr(w, 403, "action_restricted", "role may not clear session logs")
-		return
-	}
 	if _, err := s.mgr.Get(r.Context(), id); err != nil {
 		writeErr(w, 404, "session_not_found", "no such session")
 		return
 	}
-	err := s.mgr.PurgeLog(r.Context(), id)
-	res := "ok"
-	if err != nil {
-		res = "error"
-	}
-	if aerr := s.br.Audit(r.Context(), op, res); aerr != nil {
-		slog.Error("audit write failed", "err", aerr)
+	err := s.br.Execute(r.Context(), op, func() error {
+		return s.mgr.PurgeLog(r.Context(), id)
+	})
+	if broker.IsAuditError(err) {
 		writeErr(w, 500, "internal", "audit write failed")
+		return
+	}
+	if errors.Is(err, broker.ErrRestricted) {
+		writeErr(w, 403, "action_restricted", "role may not clear session logs")
 		return
 	}
 	if err != nil {

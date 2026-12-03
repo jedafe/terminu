@@ -38,8 +38,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	// TU_LOG_LEVEL selects slog's floor — it was loaded but never
-	// applied; default stays info.
+	// TU_LOG_LEVEL selects slog's floor; unknown values keep the info default.
 	if lvl, ok := map[string]slog.Level{
 		"debug": slog.LevelDebug, "info": slog.LevelInfo,
 		"warn": slog.LevelWarn, "error": slog.LevelError,
@@ -68,7 +67,7 @@ func run() error {
 
 	// §04: command registry — builtin + custom sources sync to the
 	// table, shadow resolution rebuilds the search index.
-	reg := registry.New(q, cfg.DataDir)
+	reg := registry.New(q, cfg.DataDir, cfg.SessionHostUser())
 	if err := reg.Sync(ctx); err != nil {
 		return fmt.Errorf("registry sync: %w", err)
 	}

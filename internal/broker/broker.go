@@ -44,10 +44,9 @@ type Broker struct {
 
 func New(q *gen.Queries) *Broker { return &Broker{q: q} }
 
-// Check applies identity → policy. Execution happens in the caller so the
-// op carries its real result to Audit. Phase 1 policy: viewers get no
-// mutations; operators/admin spawn per TU_MAX_SESSIONS (enforced by the
-// session manager).
+// Check applies identity → policy. Execute pairs it with the op mechanics
+// and audit write. Phase 1 policy: viewers get no mutations; operators/admin
+// spawn per TU_MAX_SESSIONS (enforced by the session manager).
 func (b *Broker) Check(op Op) error {
 	if op.Actor == nil {
 		return ErrRestricted
@@ -71,6 +70,20 @@ func (b *Broker) Check(op Op) error {
 	return ErrRestricted
 }
 
+// AuditError marks the audit-write half of Execute. The op mechanics may
+// also have failed, so the error is joined rather than replacing runErr;
+// callers must check IsAuditError before mapping operational errors.
+type AuditError struct{ Err error }
+
+func (e *AuditError) Error() string { return "audit write failed: " + e.Err.Error() }
+func (e *AuditError) Unwrap() error { return e.Err }
+
+// IsAuditError reports whether err contains Execute's audit-write failure.
+func IsAuditError(err error) bool {
+	var ae *AuditError
+	return errors.As(err, &ae)
+}
+
 // Execute is the ADR-004 chokepoint: policy check → run → audit, one
 // call, impossible to skip a stage. fn is the op's mechanics; its error
 // becomes the audit result. Audit failure fails the op loudly — no
@@ -85,7 +98,7 @@ func (b *Broker) Execute(ctx context.Context, op Op, fn func() error) error {
 		res = "error"
 	}
 	if aerr := b.Audit(ctx, op, res); aerr != nil {
-		return errors.Join(runErr, aerr)
+		return errors.Join(runErr, &AuditError{Err: aerr})
 	}
 	return runErr
 }

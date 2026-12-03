@@ -51,6 +51,17 @@ type Config struct {
 	RateMutatePerMin int
 }
 
+// SessionHostUser is the effective account session-side filesystem and
+// probe resolution must use. HostUser only applies to host/nsenter
+// placement; in container mode sessions run as the daemon account even
+// if a stale host.user key exists.
+func (c *Config) SessionHostUser() string {
+	if c.LocalTargetMode == "host" || c.LocalTargetMode == "nsenter" {
+		return c.HostUser
+	}
+	return ""
+}
+
 func getenv(key, def string) string {
 	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
 		return v

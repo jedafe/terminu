@@ -76,7 +76,7 @@ func (r *Registry) ScanLoop(ctx context.Context) {
 func (r *Registry) RefreshApps() {
 	r.scanMu.Lock()
 	defer r.scanMu.Unlock()
-	home := hostctx.Home()
+	home := hostctx.HomeFor(r.hostUser)
 	seenDir := map[string]bool{}
 	var dirs []string
 	for _, d := range filepath.SplitList(os.Getenv("PATH")) {

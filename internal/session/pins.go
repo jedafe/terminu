@@ -1,7 +1,7 @@
 // Ref: .teos/sections/06 — adapter pin records. Declared pins sync at
 // boot from the compiled adapters; the version probe runs lazily on
-// first bind per tool (a bounded --version exec, detection infra like
-// the ps scrape) and persists seen_version + status.
+// first bind per tool as a bounded, brokered child process and persists
+// seen_version + status.
 package session
 
 import (
@@ -28,12 +28,12 @@ const pinProbeTimeout = 3 * time.Second
 type pinStore struct {
 	q *gen.Queries
 
-	mu     sync.Mutex
-	status map[string]string          // tool -> verified|unverified|unknown
-	probed map[string]bool            // tool -> probe already attempted this run
-	seen   map[string]string          // tool -> last seen_version
-	cstr   map[string]string          // tool -> declared constraint
-	audit  func(tool string, ok bool) // broker hook — every probe writes a row
+	mu      sync.Mutex
+	status  map[string]string // tool -> verified|unverified|unknown
+	probed  map[string]bool   // tool -> probe already attempted this run
+	seen    map[string]string // tool -> last seen_version
+	cstr    map[string]string // tool -> declared constraint
+	execute func(tool string) string
 }
 
 func newPinStore(q *gen.Queries) *pinStore {
@@ -104,9 +104,9 @@ func (p *pinStore) Probe(tool string, done func(string)) {
 	p.probed[tool] = true
 	p.mu.Unlock()
 	go func() {
-		ver := probeVersion(tool)
-		if p.audit != nil {
-			p.audit(tool, ver != "")
+		ver := ""
+		if p.execute != nil {
+			ver = p.execute(tool)
 		}
 		st := adapter.PinUnknown
 		if ver != "" {
@@ -127,16 +127,17 @@ func (p *pinStore) Probe(tool string, done func(string)) {
 // "claude 1.0.5", "aider 0.70.1" all land the same shape.
 var versionRe = regexp.MustCompile(`\d+\.\d+(?:\.\d+)?`)
 
-// probeVersion runs `tool --version` with a hard timeout and extracts a
-// semver-ish token. Env is scrubbed like the session spawn path —
-// TU_* never reaches a child.
-func probeVersion(tool string) string {
+// probeVersionArg runs one exact version-probe argv with a hard timeout
+// and extracts a semver-ish token. Env is scrubbed like the session spawn
+// path — TU_* never reaches a child. The brokered caller chooses the argv
+// so the audit row names the command that actually ran.
+func probeVersionArg(hostUser, tool, arg string) string {
 	ctx, cancel := context.WithTimeout(context.Background(), pinProbeTimeout)
 	defer cancel()
 	// Host placement: agents install per-user, not on the daemon's
 	// PATH — resolve through the session user's bin dirs or every
 	// probe quietly fails and pins rot at "unknown".
-	exe := hostctx.LookupExe(tool, cmdregistry.UserBinDirs())
+	exe := hostctx.LookupExeFor(hostUser, tool, cmdregistry.UserBinDirs())
 	if exe == "" {
 		return ""
 	}
@@ -147,15 +148,20 @@ func probeVersion(tool string) string {
 		}
 		env = append(env, e)
 	}
-	run := func(arg string) []byte {
-		cmd := exec.CommandContext(ctx, exe, arg)
-		cmd.Env = env                  // every probe argv gets the scrub, not just the first form
-		out, _ := cmd.CombinedOutput() // several CLIs print versions on stderr
-		return out
-	}
-	out := run("--version")
-	if versionRe.FindString(string(out)) == "" {
-		out = run("version")
-	}
+	cmd := exec.CommandContext(ctx, exe, arg)
+	cmd.Env = env
+	out, _ := cmd.CombinedOutput() // several CLIs print versions on stderr
 	return versionRe.FindString(string(out))
+}
+
+// probeVersion is the unbrokered mechanics helper used by probe unit
+// tests: --version, then the legacy `version` fallback. Production reaches
+// these mechanics only through pinStore.execute, wired to broker.Execute.
+func probeVersion(tool string) string {
+	for _, arg := range []string{"--version", "version"} {
+		if ver := probeVersionArg("", tool, arg); ver != "" {
+			return ver
+		}
+	}
+	return ""
 }

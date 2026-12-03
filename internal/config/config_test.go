@@ -52,3 +52,38 @@ func TestLoadTomlRateAndProxyKeys(t *testing.T) {
 		t.Fatalf("rate/proxy = %d/%d/%q", cfg.RateReadPerMin, cfg.RateMutatePerMin, cfg.TrustedProxy)
 	}
 }
+
+func TestLoadTomlHostPlacementFeedsSessionHostUser(t *testing.T) {
+	dir := t.TempDir()
+	body := []byte(`session.secret = "test-secret"
+local.target_mode = "host"
+host.user = "operator"
+`)
+	if err := os.WriteFile(filepath.Join(dir, "terminu.toml"), body, 0o600); err != nil {
+		t.Fatalf("write toml: %v", err)
+	}
+	t.Setenv("TU_DATA_DIR", dir)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.SessionHostUser() != "operator" {
+		t.Fatalf("SessionHostUser = %q, want TOML host.user", cfg.SessionHostUser())
+	}
+}
+
+func TestSessionHostUserOnlyAppliesToHostPlacement(t *testing.T) {
+	for _, tc := range []struct {
+		mode string
+		want string
+	}{
+		{"container", ""},
+		{"host", "operator"},
+		{"nsenter", "operator"},
+	} {
+		c := &Config{LocalTargetMode: tc.mode, HostUser: "operator"}
+		if got := c.SessionHostUser(); got != tc.want {
+			t.Errorf("mode %s: SessionHostUser = %q, want %q", tc.mode, got, tc.want)
+		}
+	}
+}

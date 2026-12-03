@@ -554,23 +554,38 @@ func (m *Manager) SessionContext(id string) (procs []string, cwd, tool, pinStatu
 	return procs, cwd, tool, m.pins.Status(tool), nil
 }
 
-// SetBroker wires the pin-probe audit hook — version probes are
-// daemon-initiated privileged execution and must not run unaudited
-// (ADR-004). The system principal owns the rows; result is honest
-// (error when no version came back).
+// errPinNoVersion is the operational failure recorded when one exact
+// probe argv produces no parseable version; it is not exposed to users.
+var errPinNoVersion = errors.New("pin probe returned no version")
+
+// SetBroker wires pin probes into the execution broker — version probes
+// are daemon-initiated privileged execution and must not run unaudited
+// (ADR-004). Each exact argv is check→executed→audited in one call; the
+// system principal owns the rows.
 func (m *Manager) SetBroker(br *broker.Broker) {
-	m.pins.audit = func(tool string, ok bool) {
-		res := "ok"
-		if !ok {
-			res = "error"
+	m.pins.execute = func(tool string) string {
+		for _, arg := range []string{"--version", "version"} {
+			op := broker.Op{
+				Actor: auth.SystemPrincipal, Action: "adapter.pin_probe", Target: "local",
+				Argv: []string{tool, arg}, Risk: broker.RiskInformational,
+			}
+			ver := ""
+			err := br.Execute(context.Background(), op, func() error {
+				ver = probeVersionArg(m.cfg.SessionHostUser(), tool, arg)
+				if ver == "" {
+					return errPinNoVersion
+				}
+				return nil
+			})
+			if broker.IsAuditError(err) {
+				slog.Warn("pin probe audit write failed", "tool", tool, "err", err)
+				return ""
+			}
+			if ver != "" {
+				return ver
+			}
 		}
-		op := broker.Op{
-			Actor: auth.SystemPrincipal, Action: "adapter.pin_probe", Target: "local",
-			Argv: []string{tool, "--version"}, Risk: broker.RiskInformational,
-		}
-		if err := br.Audit(context.Background(), op, res); err != nil {
-			slog.Warn("pin probe audit write failed", "tool", tool, "err", err)
-		}
+		return ""
 	}
 }
 

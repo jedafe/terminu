@@ -93,7 +93,10 @@ func (m *Manager) spawnArgv(t domain.Target, rec *domain.Session, cmdArgv, envPa
 	argv = withEnvPairs(argv, envPairs)
 	switch m.cfg.LocalTargetMode {
 	case "nsenter":
-		user := orDefault(m.cfg.HostUser, "japa")
+		user := m.cfg.HostUser
+		if user == "" {
+			return "", nil, errors.New("TU_HOST_USER is required for nsenter placement")
+		}
 		// Our PTY lives on the container's devpts; after nsenter -m the
 		// session's /dev/tty resolves against the HOST devpts and job
 		// control breaks ("cannot set terminal process group"). `script`
@@ -130,7 +133,7 @@ func (m *Manager) spawnArgv(t domain.Target, rec *domain.Session, cmdArgv, envPa
 			// target account.
 			cwd := rec.Cwd
 			if cwd == "" {
-				cwd = hostctx.Home()
+				cwd = hostctx.HomeFor(u)
 			}
 			if cwd == "" {
 				cwd = "/"
@@ -323,25 +326,10 @@ func indexOf(s, sub string) int {
 // necessarily the daemon account's; the explicit fallback keeps the row
 // truthful even in a minimal container without a passwd home entry.
 func (m *Manager) defaultCwd() string {
-	if m.cfg.LocalTargetMode == "host" || m.cfg.LocalTargetMode == "nsenter" {
-		if u := m.cfg.HostUser; u != "" && u != currentUser() {
-			if ent, err := user.Lookup(u); err == nil && ent.HomeDir != "" {
-				return ent.HomeDir
-			}
-			if h := "/home/" + u; isDir(h) {
-				return h
-			}
-		}
-	}
-	if h, err := os.UserHomeDir(); err == nil && h != "" {
+	if h := hostctx.HomeFor(m.cfg.SessionHostUser()); h != "" {
 		return h
 	}
 	return "/"
-}
-
-func isDir(path string) bool {
-	st, err := os.Stat(path)
-	return err == nil && st.IsDir()
 }
 
 // spawn starts the PTY and its read/exit loops. The child is deliberately

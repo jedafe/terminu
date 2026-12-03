@@ -37,7 +37,7 @@ func TestSendStateFrames(t *testing.T) {
 				Kind:  domain.WaitConfirm,
 				Title: "ok? [y/N]",
 				Options: []adapter.PromptOption{
-					{Label: "yes", Hint: "y", Default: true},
+					{Label: "yes", Hint: "y", Input: "y", Default: true},
 					{Label: "no", Hint: "n"},
 				},
 			},
@@ -96,10 +96,10 @@ func TestSendStateFrames(t *testing.T) {
 	if len(opts) != 2 {
 		t.Fatalf("options: %v", opts)
 	}
-	// The wire contract is {label, hint} — the inject key must be absent
-	// entirely, not just null (ADR-007).
-	if o0, _ := opts[0].(map[string]any); o0["hint"] != "y" {
-		t.Fatalf("option hint missing on wire: %v", opts[0])
+	// The ADR-009 wire contract carries exact input bytes when the
+	// adapter knows them; the removed inject key must still never return.
+	if o0, _ := opts[0].(map[string]any); o0["hint"] != "y" || o0["input"] != "y" {
+		t.Fatalf("option action fields missing on wire: %v", opts[0])
 	}
 	if _, present := opts[0].(map[string]any)["inject"]; present {
 		t.Fatalf("inject key leaked on wire: %v", opts[0])
@@ -115,6 +115,64 @@ func TestSendStateFrames(t *testing.T) {
 	reg, _ := pc["region"].(map[string]any)
 	if reg["y0"] != float64(20) || reg["y1"] != float64(24) {
 		t.Fatalf("clear region: %v", reg)
+	}
+}
+
+// ADR-009's live path: bytes supplied by a prompt action travel as an
+// ordinary binary input frame through the session socket and land on the
+// PTY. No parallel injection API exists to test — this is the only path.
+func TestWsBinaryInputReachesPTY(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	d, err := db.Open(ctx, filepath.Join(dir, "t.db"))
+	if err != nil {
+		t.Fatalf("db: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+	mgr := session.NewManager(&config.Config{
+		DataDir: dir, LocalTargetMode: "container",
+		SessionBufferKB: 64, QuiescenceMS: 80, ScanBottomRows: 12, MaxSessions: 5,
+	}, gen.New(d), session.NewEventBus())
+	defer mgr.CloseAll()
+
+	rec, err := mgr.Spawn(ctx, domain.SpawnRequest{Target: "local", Argv: []string{"/bin/bash"}})
+	if err != nil {
+		t.Fatalf("spawn: %v", err)
+	}
+	s := &Server{mgr: mgr, cfg: &config.Config{}}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ws/session/{id}", s.wsSession)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	c, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http")+"/ws/session/"+rec.ID, nil)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer c.CloseNow()
+	if err := c.Write(ctx, websocket.MessageText, []byte(`{"type":"attach","last_seq":0}`)); err != nil {
+		t.Fatalf("attach: %v", err)
+	}
+	const marker = "prompt-action-input-probe"
+	// The command echo alone does not contain the rendered marker: seeing
+	// prompt-action-input-probe proves the input frame reached bash and
+	// printf executed inside the PTY.
+	cmd := `printf 'prompt-action-%s\n' input-probe` + "\r"
+	if err := c.Write(ctx, websocket.MessageBinary, []byte(cmd)); err != nil {
+		t.Fatalf("input write: %v", err)
+	}
+
+	rctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	var out []byte
+	for !strings.Contains(string(out), marker) {
+		mt, data, err := c.Read(rctx)
+		if err != nil {
+			t.Fatalf("read before marker echo: %v (output %q)", err, out)
+		}
+		if mt == websocket.MessageBinary && len(data) > 8 {
+			out = append(out, data[8:]...)
+		}
 	}
 }
 
