@@ -19,8 +19,14 @@ import (
 	cmdregistry "github.com/jedafe/terminu/internal/registry"
 )
 
-// pinProbeTimeout bounds one --version scrape.
-const pinProbeTimeout = 3 * time.Second
+// pinProbeTimeout bounds one --version scrape. Failed probes may retry
+// after pinProbeRetryInterval so a tool installed or fixed after the first
+// bind does not stay unknown until daemon restart; successful probes stay
+// once-per-run because the versioned process identity rarely changes.
+const (
+	pinProbeTimeout       = 3 * time.Second
+	pinProbeRetryInterval = 5 * time.Minute
+)
 
 // pinStore tracks per-tool pin status: the declared constraint synced
 // from Pin(), plus the last probed binary version. status map is the
@@ -28,17 +34,20 @@ const pinProbeTimeout = 3 * time.Second
 type pinStore struct {
 	q *gen.Queries
 
-	mu      sync.Mutex
-	status  map[string]string // tool -> verified|unverified|unknown
-	probed  map[string]bool   // tool -> probe already attempted this run
-	seen    map[string]string // tool -> last seen_version
-	cstr    map[string]string // tool -> declared constraint
-	execute func(tool string) string
+	mu            sync.Mutex
+	status        map[string]string    // tool -> verified|unverified|unknown
+	probed        map[string]bool      // tool -> version successfully observed this run
+	probeBusy     map[string]bool      // tool -> probe goroutine in flight
+	probeFailedAt map[string]time.Time // tool -> last failed/empty attempt
+	seen          map[string]string    // tool -> last seen_version
+	cstr          map[string]string    // tool -> declared constraint
+	execute       func(tool string) string
 }
 
 func newPinStore(q *gen.Queries) *pinStore {
 	return &pinStore{q: q, status: map[string]string{},
-		probed: map[string]bool{}, seen: map[string]string{}, cstr: map[string]string{}}
+		probed: map[string]bool{}, probeBusy: map[string]bool{},
+		probeFailedAt: map[string]time.Time{}, seen: map[string]string{}, cstr: map[string]string{}}
 }
 
 // SyncDeclared upserts every compiled adapter's pin (tool, constraint,
@@ -91,32 +100,56 @@ func (p *pinStore) Seen(tool string) string {
 	return p.seen[tool]
 }
 
-// Probe kicks the one-time-per-run version check for a bound tool —
-// async by contract so the detection loop never stalls on exec.
+// setExecute wires the probe closure under the store lock. Production
+// installs it before serving, but the locked contract keeps tests and any
+// future runtime rewire race-free.
+func (p *pinStore) setExecute(fn func(string) string) {
+	p.mu.Lock()
+	p.execute = fn
+	p.mu.Unlock()
+}
+
+// Probe kicks the bounded version check for a bound tool — async by
+// contract so the detection loop never stalls on exec. A successful
+// version observation is once per run; a failed/missing probe becomes
+// eligible again after pinProbeRetryInterval instead of sticking forever.
 func (p *pinStore) Probe(tool string, done func(string)) {
 	p.mu.Lock()
-	if p.probed[tool] {
+	if p.probeBusy[tool] || p.probed[tool] || time.Since(p.probeFailedAt[tool]) < pinProbeRetryInterval {
 		st := p.status[tool]
 		p.mu.Unlock()
 		done(st)
 		return
 	}
-	p.probed[tool] = true
+	p.probeBusy[tool] = true
+	p.probeFailedAt[tool] = time.Now() // reserve the retry window before exec
+	execute := p.execute
+	cstr := p.cstr[tool]
 	p.mu.Unlock()
 	go func() {
 		ver := ""
-		if p.execute != nil {
-			ver = p.execute(tool)
+		if execute != nil {
+			ver = execute(tool)
 		}
 		st := adapter.PinUnknown
 		if ver != "" {
-			st = adapter.PinStatus(p.cstr[tool], ver)
+			st = adapter.PinStatus(cstr, ver)
 		}
+		p.mu.Lock()
+		seen := ver
+		if seen == "" {
+			seen = p.seen[tool] // a failed scrape must not erase the last real observation
+		}
+		p.mu.Unlock()
 		_ = p.q.UpdatePinSeen(context.Background(), gen.UpdatePinSeenParams{
-			SeenVersion: ver, Status: st, Tool: tool,
+			SeenVersion: seen, Status: st, Tool: tool,
 		})
 		p.mu.Lock()
-		p.seen[tool] = ver
+		delete(p.probeBusy, tool)
+		if ver != "" {
+			p.probed[tool] = true
+		}
+		p.seen[tool] = seen
 		p.status[tool] = st
 		p.mu.Unlock()
 		done(st)
@@ -129,8 +162,8 @@ var versionRe = regexp.MustCompile(`\d+\.\d+(?:\.\d+)?`)
 
 // resolvePinProbeExe applies host placement to pin-probe lookup: agents
 // install per-user, not necessarily on the daemon account's PATH.
-func resolvePinProbeExe(hostUser, tool string) string {
-	return hostctx.LookupExeFor(hostUser, tool, cmdregistry.UserBinDirs())
+func resolvePinProbeExe(pl hostctx.Placement, tool string) string {
+	return hostctx.LookupExeFor(pl, tool, cmdregistry.UserBinDirs())
 }
 
 // probeVersionExe runs one already-resolved version-probe argv with a
@@ -155,8 +188,8 @@ func probeVersionExe(exe, arg string) string {
 // probeVersionArg resolves and runs one exact version-probe argv. The
 // brokered production path resolves once up front so the audit row names
 // the executable that actually ran.
-func probeVersionArg(hostUser, tool, arg string) string {
-	exe := resolvePinProbeExe(hostUser, tool)
+func probeVersionArg(pl hostctx.Placement, tool, arg string) string {
+	exe := resolvePinProbeExe(pl, tool)
 	if exe == "" {
 		return ""
 	}
@@ -168,7 +201,7 @@ func probeVersionArg(hostUser, tool, arg string) string {
 // these mechanics only through pinStore.execute, wired to broker.Execute.
 func probeVersion(tool string) string {
 	for _, arg := range []string{"--version", "version"} {
-		if ver := probeVersionArg("", tool, arg); ver != "" {
+		if ver := probeVersionArg(hostctx.Placement{}, tool, arg); ver != "" {
 			return ver
 		}
 	}

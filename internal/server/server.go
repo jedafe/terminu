@@ -111,6 +111,13 @@ func writeErr(w http.ResponseWriter, status int, code, msg string) {
 	})
 }
 
+// writeAuditErr is deliberately distinct from a generic internal error:
+// the broker writes an intent row before execution, so callers must check
+// audit_log before retrying rather than assuming the mutation did not run.
+func writeAuditErr(w http.ResponseWriter) {
+	writeErr(w, 500, "audit_write_failed", "audit write failed — check audit log before retrying")
+}
+
 // internalErr logs the real error and returns the catalog `internal`
 // shape — error detail is logged server-side, never leaked to clients.
 func (s *Server) internalErr(w http.ResponseWriter, err error) {
@@ -327,6 +334,24 @@ const (
 	maxSpawnName  = 128
 )
 
+// writeSpawnError maps manager/broker spawn failures to the catalog's
+// stable error codes. It is shared by manual spawn and profile launch.
+func (s *Server) writeSpawnError(w http.ResponseWriter, err error) {
+	if errors.Is(err, broker.ErrRestricted) {
+		writeErr(w, 403, "action_restricted", "role may not spawn sessions")
+		return
+	}
+	if errors.Is(err, session.ErrLimit) {
+		writeErr(w, 409, "session_limit", "session limit reached")
+		return
+	}
+	if errors.Is(err, session.ErrExecutable) || errors.Is(err, session.ErrTargetUnsupported) {
+		writeErr(w, 400, "bad_request", err.Error())
+		return
+	}
+	s.internalErr(w, err)
+}
+
 func (s *Server) spawnSession(w http.ResponseWriter, r *http.Request) {
 	var req domain.SpawnRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -335,10 +360,9 @@ func (s *Server) spawnSession(w http.ResponseWriter, r *http.Request) {
 	}
 	// The catalog contract here is {target, cwd, shell} — Argv/Env on
 	// SpawnRequest are Go-level surfaces for profile launch, which
-	// reaches Spawn through its own brokered route (audited with the
-	// real argv). Honoring them here would spawn arbitrary commands
-	// whose audit row logs only shell+cwd — refuse loudly rather than
-	// silently dropping client intent.
+	// reaches Spawn through its own brokered route. Honoring them here
+	// would silently widen this route into arbitrary command execution;
+	// refuse loudly rather than dropping client intent.
 	if len(req.Argv) > 0 || len(req.Env) > 0 {
 		writeErr(w, 400, "bad_request", "argv/env are not accepted on this route — use launch profiles")
 		return
@@ -352,38 +376,36 @@ func (s *Server) spawnSession(w http.ResponseWriter, r *http.Request) {
 	p := principal(r)
 	op := broker.Op{
 		Actor: p, Action: "terminal.spawn",
-		Target: req.Target, Argv: []string{req.Shell, req.Cwd}, Risk: broker.RiskControlled,
+		Target: req.Target, Risk: broker.RiskControlled,
 	}
+	// Policy ordering comes before validation, as Execute has always
+	// provided; planning then computes the literal placement wrapper argv
+	// before the broker writes its intent row or starts any process.
+	if err := s.br.Check(op); err != nil {
+		s.writeSpawnError(w, err)
+		return
+	}
+	plan, err := s.mgr.PlanSpawn(req)
+	if err != nil {
+		s.writeSpawnError(w, err)
+		return
+	}
+	op.Target = plan.Target()
+	op.Argv = plan.AuditArgv()
 	var rec *domain.Session
-	err := s.br.Execute(r.Context(), op, func() error {
+	err = s.br.Execute(r.Context(), op, func() error {
 		var serr error
-		rec, serr = s.mgr.Spawn(r.Context(), req)
+		rec, serr = s.mgr.SpawnPlanned(r.Context(), plan)
 		return serr
 	})
 	if broker.IsAuditError(err) {
 		// ADR-004: no silent privileged actions — a failed audit row is a
 		// loud error, never a quiet success.
-		writeErr(w, 500, "internal", "audit write failed")
-		return
-	}
-	if errors.Is(err, broker.ErrRestricted) {
-		writeErr(w, 403, "action_restricted", "role may not spawn sessions")
+		writeAuditErr(w)
 		return
 	}
 	if err != nil {
-		if errors.Is(err, session.ErrLimit) {
-			writeErr(w, 409, "session_limit", "session limit reached")
-			return
-		}
-		if errors.Is(err, session.ErrExecutable) {
-			writeErr(w, 400, "bad_request", err.Error())
-			return
-		}
-		if errors.Is(err, session.ErrTargetUnsupported) {
-			writeErr(w, 400, "bad_request", err.Error())
-			return
-		}
-		s.internalErr(w, err)
+		s.writeSpawnError(w, err)
 		return
 	}
 	writeJSON(w, 201, rec)
@@ -473,7 +495,7 @@ func (s *Server) killSession(w http.ResponseWriter, r *http.Request) {
 		return s.mgr.Kill(r.Context(), id)
 	})
 	if broker.IsAuditError(err) {
-		writeErr(w, 500, "internal", "audit write failed")
+		writeAuditErr(w)
 		return
 	}
 	if errors.Is(err, broker.ErrRestricted) {
@@ -502,7 +524,7 @@ func (s *Server) clearFinished(w http.ResponseWriter, r *http.Request) {
 		return cerr
 	})
 	if broker.IsAuditError(err) {
-		writeErr(w, 500, "internal", "audit write failed")
+		writeAuditErr(w)
 		return
 	}
 	if errors.Is(err, broker.ErrRestricted) {
@@ -572,7 +594,7 @@ func (s *Server) purgeLog(w http.ResponseWriter, r *http.Request) {
 		return s.mgr.PurgeLog(r.Context(), id)
 	})
 	if broker.IsAuditError(err) {
-		writeErr(w, 500, "internal", "audit write failed")
+		writeAuditErr(w)
 		return
 	}
 	if errors.Is(err, broker.ErrRestricted) {

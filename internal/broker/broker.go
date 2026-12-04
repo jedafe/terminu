@@ -1,4 +1,4 @@
-// Ref: .teos/sections/09-authn-authz-broker.md, .teos/adr/ADR-004-broker-only-execution-path.md
+// Ref: .teos/sections/09-security-execution-broker.md, .teos/adr/ADR-004-execution-broker-only-path.md
 // The ONLY path for privileged work. Every op: identity → policy → audit.
 // The §09 confirmation stage is spec'd but unexercised: no current op
 // requires a token (ADR-007 removed the execute path that consumed it);
@@ -84,26 +84,48 @@ func IsAuditError(err error) bool {
 	return errors.As(err, &ae)
 }
 
-// Execute is the ADR-004 chokepoint: policy check → run → audit, one
-// call, impossible to skip a stage. fn is the op's mechanics; its error
-// becomes the audit result. Audit failure fails the op loudly — no
-// silent privileged actions.
+// Execute is the ADR-004 chokepoint: policy check → audit intent → run →
+// audit outcome, one call, impossible to skip a stage. The two-row shape is
+// deliberate: if the intent row cannot be written, mechanics never run, so
+// no privileged mutation can exist without audit evidence. If the outcome
+// write later fails, the started row still proves the op entered execution
+// and IsAuditError remains the loud caller-visible failure.
 func (b *Broker) Execute(ctx context.Context, op Op, fn func() error) error {
 	if err := b.Check(op); err != nil {
 		return err
 	}
-	runErr := fn()
-	res := "ok"
-	if runErr != nil {
-		res = "error"
-	}
-	// The audit write must survive client disconnect/request cancellation:
+	// The audit writes must survive client disconnect/request cancellation:
 	// otherwise a canceled --help scrape or spawn could execute with no row.
 	// SQLite itself carries a busy timeout, so detaching only cancellation —
 	// not values — preserves the integrity rule without inventing another
 	// deployment knob.
-	if aerr := b.Audit(context.WithoutCancel(ctx), op, res); aerr != nil {
-		return errors.Join(runErr, &AuditError{Err: aerr})
+	auditCtx := context.WithoutCancel(ctx)
+	if aerr := b.Audit(auditCtx, op, "started"); aerr != nil {
+		return &AuditError{Err: aerr}
+	}
+
+	// A panic in mechanics is still an executed privileged op: write its
+	// outcome before re-panicking rather than leaving only the intent row.
+	var runErr error
+	var panicValue any
+	panicked := true
+	func() {
+		defer func() {
+			if panicValue = recover(); panicValue == nil {
+				panicked = false
+			}
+		}()
+		runErr = fn()
+	}()
+	res := "ok"
+	if runErr != nil || panicked {
+		res = "error"
+	}
+	if aerr := b.Audit(auditCtx, op, res); aerr != nil {
+		runErr = errors.Join(runErr, &AuditError{Err: aerr})
+	}
+	if panicked {
+		panic(panicValue)
 	}
 	return runErr
 }

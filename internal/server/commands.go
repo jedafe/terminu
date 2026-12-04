@@ -77,7 +77,7 @@ func (s *Server) sessionHome() string {
 	if s.cfg == nil {
 		return hostctx.HomeFor("")
 	}
-	return hostctx.HomeFor(s.cfg.SessionHostUser())
+	return s.cfg.HostPlacement().Home()
 }
 
 // slashDetect is the Manager's SetSlashDetect hook — gate events drive
@@ -253,7 +253,7 @@ func (s *Server) commandContext(w http.ResponseWriter, r *http.Request) {
 				return err
 			})
 			if broker.IsAuditError(derr) {
-				writeErr(w, 500, "internal", "audit write failed")
+				writeAuditErr(w)
 				return
 			}
 			if derr == nil && len(dms) > 0 {
@@ -301,7 +301,7 @@ func (s *Server) commandContext(w http.ResponseWriter, r *http.Request) {
 					return err
 				})
 				if broker.IsAuditError(perr) {
-					writeErr(w, 500, "internal", "audit write failed")
+					writeAuditErr(w)
 					return
 				}
 			}
@@ -366,7 +366,7 @@ func (s *Server) discovered(w http.ResponseWriter, r *http.Request) {
 	})
 	if err != nil {
 		if broker.IsAuditError(err) {
-			writeErr(w, 500, "internal", "audit write failed")
+			writeAuditErr(w)
 			return
 		}
 		if errors.Is(err, registry.ErrInvalidManifest) {

@@ -12,8 +12,6 @@ import (
 	"sort"
 	"strings"
 	"time"
-
-	"github.com/jedafe/terminu/internal/hostctx"
 )
 
 // appsScanInterval is the periodic inventory refresh — same class of
@@ -76,7 +74,7 @@ func (r *Registry) ScanLoop(ctx context.Context) {
 func (r *Registry) RefreshApps() {
 	r.scanMu.Lock()
 	defer r.scanMu.Unlock()
-	home := hostctx.HomeFor(r.hostUser)
+	home := r.placement.Home()
 	seenDir := map[string]bool{}
 	var dirs []string
 	for _, d := range filepath.SplitList(os.Getenv("PATH")) {

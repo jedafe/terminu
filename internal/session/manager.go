@@ -112,19 +112,37 @@ func (m *Manager) resolvesLocally() bool {
 	return true // container
 }
 
-// Spawn creates the DB row then the PTY. Called only via broker.Execute.
-// spawnMu makes the cap check atomic with the row insert — without it two
-// racing spawns both pass CountLiveSessions and overshoot MaxSessions.
-func (m *Manager) Spawn(ctx context.Context, req domain.SpawnRequest) (*domain.Session, error) {
-	m.spawnMu.Lock()
-	defer m.spawnMu.Unlock()
-	n, err := m.q.CountLiveSessions(ctx)
-	if err != nil {
-		return nil, err
+// SpawnPlan is the validated, side-effect-free spawn plan. Planning and
+// execution are separate so the broker can audit the literal child argv
+// before any process starts; the session row still records the logical
+// in-session argv rather than the sudo/nsenter placement wrapper.
+type SpawnPlan struct {
+	rec      *domain.Session
+	execName string
+	execArgs []string
+}
+
+// Target returns the normalized execution target kind.
+func (p *SpawnPlan) Target() string {
+	if p == nil || p.rec == nil {
+		return ""
 	}
-	if int(n) >= m.cfg.MaxSessions {
-		return nil, ErrLimit
+	return p.rec.Target.Kind
+}
+
+// AuditArgv is the exact argv passed to exec.Command for this plan.
+func (p *SpawnPlan) AuditArgv() []string {
+	if p == nil || p.execName == "" {
+		return nil
 	}
+	out := append([]string{p.execName}, p.execArgs...)
+	return append([]string(nil), out...)
+}
+
+// PlanSpawn validates and normalizes a spawn without touching the DB or
+// a process. The cap check deliberately stays in SpawnPlanned: it must be
+// atomic with the row insert, not part of a plan that may sit unused.
+func (m *Manager) PlanSpawn(req domain.SpawnRequest) (*SpawnPlan, error) {
 	shell := req.Shell
 	if shell == "" {
 		shell = m.cfg.DefaultShell
@@ -205,9 +223,46 @@ func (m *Manager) Spawn(ctx context.Context, req domain.SpawnRequest) (*domain.S
 		Argv:      append([]string(nil), cmdArgv...),
 		CreatedAt: time.Now().UTC(),
 	}
+	execName, execArgs, err := m.spawnArgv(tgt, rec, cmdArgv, envPairs)
+	if err != nil {
+		return nil, err
+	}
+	return &SpawnPlan{
+		rec: rec, execName: execName, execArgs: append([]string(nil), execArgs...),
+	}, nil
+}
+
+// Spawn creates the DB row then the PTY. Called only via broker.Execute
+// in production; tests may use this convenience wrapper directly.
+func (m *Manager) Spawn(ctx context.Context, req domain.SpawnRequest) (*domain.Session, error) {
+	plan, err := m.PlanSpawn(req)
+	if err != nil {
+		return nil, err
+	}
+	return m.SpawnPlanned(ctx, plan)
+}
+
+// SpawnPlanned executes one validated plan. spawnMu makes the cap check
+// atomic with the row insert — without it two racing spawns both pass
+// CountLiveSessions and overshoot MaxSessions.
+func (m *Manager) SpawnPlanned(ctx context.Context, plan *SpawnPlan) (*domain.Session, error) {
+	if plan == nil || plan.rec == nil {
+		return nil, errors.New("nil spawn plan")
+	}
+	m.spawnMu.Lock()
+	defer m.spawnMu.Unlock()
+	n, err := m.q.CountLiveSessions(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if int(n) >= m.cfg.MaxSessions {
+		return nil, ErrLimit
+	}
+	rec := plan.rec
+	cols, rows := rec.Cols, rec.Rows
 	if err := m.q.CreateSession(ctx, gen.CreateSessionParams{
 		ID: rec.ID, Name: rec.Name,
-		TargetKind: tgt.Kind, TargetID: tgt.ID,
+		TargetKind: rec.Target.Kind, TargetID: rec.Target.ID,
 		Cwd: rec.Cwd, Shell: rec.Shell,
 		State: string(rec.State), Cols: int64(cols), Rows: int64(rows),
 		Tool: rec.Tool, Argv: argvJSON(rec.Argv),
@@ -218,7 +273,7 @@ func (m *Manager) Spawn(ctx context.Context, req domain.SpawnRequest) (*domain.S
 	// entered is in session_state_log, not just the detected ones.
 	_ = m.q.LogSessionState(ctx, gen.LogSessionStateParams{
 		SessionID: rec.ID, State: string(domain.StateStarting)})
-	ps, err := m.spawn(ctx, rec, cmdArgv, envPairs)
+	ps, err := m.spawn(ctx, plan)
 	if err != nil {
 		_ = m.q.UpdateSessionState(ctx, gen.UpdateSessionStateParams{
 			State: string(domain.StateError), ID: rec.ID})
@@ -563,8 +618,8 @@ var errPinNoVersion = errors.New("pin probe returned no version")
 // (ADR-004). Each exact argv is check→executed→audited in one call; the
 // system principal owns the rows.
 func (m *Manager) SetBroker(br *broker.Broker) {
-	m.pins.execute = func(tool string) string {
-		exe := resolvePinProbeExe(m.cfg.SessionHostUser(), tool)
+	m.pins.setExecute(func(tool string) string {
+		exe := resolvePinProbeExe(m.cfg.HostPlacement(), tool)
 		if exe == "" {
 			return "" // no child executed, so there is nothing to audit
 		}
@@ -592,7 +647,7 @@ func (m *Manager) SetBroker(br *broker.Broker) {
 			}
 		}
 		return ""
-	}
+	})
 }
 
 // SetSlashDetect installs the server's slash-command detector — the

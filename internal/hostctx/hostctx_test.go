@@ -18,3 +18,14 @@ func TestHomeForDoesNotReadTUHostUserEnv(t *testing.T) {
 		t.Fatalf("HomeFor(empty) = %q, want daemon home %q", got, want)
 	}
 }
+
+func TestNsenterHomeDoesNotUseContainerPasswdOrDaemonFallback(t *testing.T) {
+	p := Placement{User: "host-user-that-cannot-exist-here", Nsenter: true}
+	if got := p.Home(); got != "/home/host-user-that-cannot-exist-here" {
+		t.Fatalf("nsenter home = %q", got)
+	}
+	p.HomeDir = "/srv/custom"
+	if got := p.Home(); got != "/srv/custom" {
+		t.Fatalf("override home = %q", got)
+	}
+}

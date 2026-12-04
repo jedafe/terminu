@@ -67,7 +67,7 @@ func run() error {
 
 	// §04: command registry — builtin + custom sources sync to the
 	// table, shadow resolution rebuilds the search index.
-	reg := registry.New(q, cfg.DataDir, cfg.SessionHostUser())
+	reg := registry.New(q, cfg.DataDir, cfg.HostPlacement())
 	if err := reg.Sync(ctx); err != nil {
 		return fmt.Errorf("registry sync: %w", err)
 	}

@@ -23,7 +23,6 @@ import (
 	"github.com/jedafe/terminu/internal/adapter"
 	"github.com/jedafe/terminu/internal/domain"
 	"github.com/jedafe/terminu/internal/gate"
-	"github.com/jedafe/terminu/internal/hostctx"
 	"github.com/jedafe/terminu/internal/proc"
 	"github.com/jedafe/terminu/internal/screen"
 )
@@ -133,7 +132,7 @@ func (m *Manager) spawnArgv(t domain.Target, rec *domain.Session, cmdArgv, envPa
 			// target account.
 			cwd := rec.Cwd
 			if cwd == "" {
-				cwd = hostctx.HomeFor(u)
+				cwd = m.cfg.HostPlacement().Home()
 			}
 			if cwd == "" {
 				cwd = "/"
@@ -326,7 +325,7 @@ func indexOf(s, sub string) int {
 // necessarily the daemon account's; the explicit fallback keeps the row
 // truthful even in a minimal container without a passwd home entry.
 func (m *Manager) defaultCwd() string {
-	if h := hostctx.HomeFor(m.cfg.SessionHostUser()); h != "" {
+	if h := m.cfg.HostPlacement().Home(); h != "" {
 		return h
 	}
 	return "/"
@@ -335,12 +334,9 @@ func (m *Manager) defaultCwd() string {
 // spawn starts the PTY and its read/exit loops. The child is deliberately
 // NOT tied to the caller's context — server-owned sessions outlive the
 // request that created them.
-func (m *Manager) spawn(ctx context.Context, rec *domain.Session, cmdArgv, envPairs []string) (*ptySession, error) {
-	name, argv, err := m.spawnArgv(rec.Target, rec, cmdArgv, envPairs)
-	if err != nil {
-		return nil, err
-	}
-	cmd := exec.Command(name, argv...)
+func (m *Manager) spawn(ctx context.Context, plan *SpawnPlan) (*ptySession, error) {
+	rec := plan.rec
+	cmd := exec.Command(plan.execName, plan.execArgs...)
 	if m.cfg.LocalTargetMode != "nsenter" {
 		// Unset cwd defaults to the service user's home, not the daemon's
 		// WorkingDirectory — shells should open where the user lives.

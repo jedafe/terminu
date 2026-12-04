@@ -14,6 +14,7 @@ import (
 
 	"github.com/jedafe/terminu/internal/db"
 	"github.com/jedafe/terminu/internal/db/gen"
+	"github.com/jedafe/terminu/internal/hostctx"
 )
 
 // The curated set must always decode — a malformed builtin file is a
@@ -54,7 +55,7 @@ func TestSourceShadowing(t *testing.T) {
 		t.Fatalf("db: %v", err)
 	}
 	defer func() { _ = d.Close() }()
-	r := New(gen.New(d), t.TempDir(), "")
+	r := New(gen.New(d), t.TempDir(), hostctx.Placement{})
 
 	mk := func(src string) *Manifest {
 		return &Manifest{
@@ -104,7 +105,7 @@ func TestSearchRanksContextFirst(t *testing.T) {
 		t.Fatalf("db: %v", err)
 	}
 	defer func() { _ = d.Close() }()
-	r := New(gen.New(d), t.TempDir(), "")
+	r := New(gen.New(d), t.TempDir(), hostctx.Placement{})
 	put := func(id, app string, procs []string) {
 		m := &Manifest{
 			ID: id, Application: app, Name: id,
@@ -191,7 +192,7 @@ func TestDiscoveryReservationCooldown(t *testing.T) {
 		t.Fatalf("db: %v", err)
 	}
 	defer func() { _ = d.Close() }()
-	r := New(gen.New(d), t.TempDir(), "")
+	r := New(gen.New(d), t.TempDir(), hostctx.Placement{})
 
 	// A first attempt for an exe that doesn't resolve reserves the dedup
 	// window before execution; an immediate retry inside the cooldown is
@@ -226,7 +227,7 @@ func TestDiscoverReplacesStale(t *testing.T) {
 		t.Fatalf("db: %v", err)
 	}
 	defer func() { _ = d.Close() }()
-	r := New(gen.New(d), t.TempDir(), "")
+	r := New(gen.New(d), t.TempDir(), hostctx.Placement{})
 
 	got, err := r.Discover(ctx, "fakecli")
 	if err != nil || len(got) != 2 {
@@ -266,7 +267,7 @@ func TestDiscoverReadsStderrHelp(t *testing.T) {
 		t.Fatalf("db: %v", err)
 	}
 	defer func() { _ = d.Close() }()
-	r := New(gen.New(d), t.TempDir(), "")
+	r := New(gen.New(d), t.TempDir(), hostctx.Placement{})
 
 	got, err := r.Discover(ctx, "stderrcli")
 	if err != nil || len(got) != 1 || got[0].ID != "stderrcli.go" {
@@ -298,7 +299,7 @@ exit 2
 		t.Fatalf("db: %v", err)
 	}
 	defer func() { _ = d.Close() }()
-	r := New(gen.New(d), t.TempDir(), "")
+	r := New(gen.New(d), t.TempDir(), hostctx.Placement{})
 
 	got, err := r.Discover(ctx, "subcli")
 	if err != nil || len(got) != 1 || got[0].ID != "subcli.run" {
@@ -487,7 +488,7 @@ func TestDiscoverSlashDiffs(t *testing.T) {
 		t.Fatalf("db: %v", err)
 	}
 	defer func() { _ = d.Close() }()
-	r := New(gen.New(d), t.TempDir(), "")
+	r := New(gen.New(d), t.TempDir(), hostctx.Placement{})
 
 	// A --help-derived flag row for the same app must survive slash
 	// rewrites.
@@ -573,7 +574,7 @@ func TestDiscoverResolvesOffPathExe(t *testing.T) {
 		t.Fatalf("db: %v", err)
 	}
 	defer func() { _ = d.Close() }()
-	r := New(gen.New(d), t.TempDir(), "")
+	r := New(gen.New(d), t.TempDir(), hostctx.Placement{})
 	r.exePath = map[string]string{"offpath": bin}
 
 	got, err := r.Discover(ctx, "offpath")

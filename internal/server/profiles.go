@@ -16,7 +16,6 @@ import (
 	"github.com/jedafe/terminu/internal/broker"
 	"github.com/jedafe/terminu/internal/db/gen"
 	"github.com/jedafe/terminu/internal/domain"
-	"github.com/jedafe/terminu/internal/session"
 )
 
 // profileVariant is a named alternate argv — the +new menu's
@@ -399,11 +398,11 @@ func (s *Server) launchProfile(w http.ResponseWriter, r *http.Request) {
 	p := principal(r)
 	op := broker.Op{
 		Actor: p, Action: "agent.launch", Target: "local",
-		Argv: argv, Risk: broker.RiskControlled,
+		Risk: broker.RiskControlled,
 	}
-	if len(op.Argv) == 0 {
-		// Shell-only launch — the audit row names the program honestly.
-		op.Argv = []string{prof.Shell}
+	if err := s.br.Check(op); err != nil {
+		writeErr(w, 403, "action_restricted", "role may not launch agents")
+		return
 	}
 	req := domain.SpawnRequest{
 		Name: name, Cwd: cwd, Env: prof.Env,
@@ -416,14 +415,24 @@ func (s *Server) launchProfile(w http.ResponseWriter, r *http.Request) {
 	} else {
 		req.Shell = prof.Shell
 	}
+	plan, err := s.mgr.PlanSpawn(req)
+	if err != nil {
+		s.writeSpawnError(w, err)
+		return
+	}
+	// The audit row is the literal child argv after login-shell wrapping,
+	// env preservation, cwd trampolines, and sudo/nsenter placement — not
+	// just the profile's logical argv.
+	op.Target = plan.Target()
+	op.Argv = plan.AuditArgv()
 	var rec *domain.Session
 	err = s.br.Execute(r.Context(), op, func() error {
 		var serr error
-		rec, serr = s.mgr.Spawn(r.Context(), req)
+		rec, serr = s.mgr.SpawnPlanned(r.Context(), plan)
 		return serr
 	})
 	if broker.IsAuditError(err) {
-		writeErr(w, 500, "internal", "audit write failed")
+		writeAuditErr(w)
 		return
 	}
 	if errors.Is(err, broker.ErrRestricted) {
@@ -431,19 +440,7 @@ func (s *Server) launchProfile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		if errors.Is(err, session.ErrLimit) {
-			writeErr(w, 409, "session_limit", "session limit reached")
-			return
-		}
-		if errors.Is(err, session.ErrExecutable) {
-			writeErr(w, 400, "bad_request", err.Error())
-			return
-		}
-		if errors.Is(err, session.ErrTargetUnsupported) {
-			writeErr(w, 400, "bad_request", err.Error())
-			return
-		}
-		s.internalErr(w, err)
+		s.writeSpawnError(w, err)
 		return
 	}
 	writeJSON(w, 201, map[string]any{

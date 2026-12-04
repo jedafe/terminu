@@ -87,3 +87,43 @@ func TestSessionHostUserOnlyAppliesToHostPlacement(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadTomlHostHomeAndValidation(t *testing.T) {
+	dir := t.TempDir()
+	body := []byte(`session.secret = "test-secret"
+local.target_mode = "nsenter"
+host.user = "operator"
+host.home = "/srv/operator"
+`)
+	if err := os.WriteFile(filepath.Join(dir, "terminu.toml"), body, 0o600); err != nil {
+		t.Fatalf("write toml: %v", err)
+	}
+	t.Setenv("TU_DATA_DIR", dir)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.HostHome != "/srv/operator" || cfg.HostPlacement().Home() != "/srv/operator" {
+		t.Fatalf("host home = %q effective %q", cfg.HostHome, cfg.HostPlacement().Home())
+	}
+
+	bad := t.TempDir()
+	body = []byte(`session.secret = "test-secret"
+host.home = "relative/home"
+`)
+	if err := os.WriteFile(filepath.Join(bad, "terminu.toml"), body, 0o600); err != nil {
+		t.Fatalf("write bad toml: %v", err)
+	}
+	t.Setenv("TU_DATA_DIR", bad)
+	if _, err := Load(); err == nil {
+		t.Fatal("relative TU_HOST_HOME should fail validation")
+	}
+}
+
+func TestHostHomeIgnoredWithoutHostPlacementUser(t *testing.T) {
+	c := &Config{LocalTargetMode: "container", HostHome: "/srv/operator"}
+	pl := c.HostPlacement()
+	if pl.User != "" || pl.HomeDir != "" {
+		t.Fatalf("container placement = %+v, want no host user/home override", pl)
+	}
+}

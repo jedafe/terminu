@@ -44,12 +44,13 @@ const slashDetectInterval = 3 * time.Second
 type binding struct {
 	mu       sync.Mutex
 	ad       adapter.Adapter // nil → unadapted (generic tiers run)
-	prebound adapter.Adapter // launch-profile fallback — unmatched helpers don't unbind it
+	prebound adapter.Adapter // launch-profile fallback before the first curated process appears
 	fg       proc.Info
 	lastKey  string      // dedup key of last emitted match
 	lastFG   string      // last fg name emitted — fg moves emit without a state change
 	lastUp   StateUpdate // last emitted transition — session sockets resync from it
 	lastPin  string      // last pin_status emitted — probe results emit on edges only
+	seenProc bool        // a curated foreground process has been observed
 	// Alert re-arm state: a waiting alert is persisted once per wait
 	// episode. Flapping working↔waiting during a redraw can't respawn
 	// rows — re-arm only after the session holds a non-waiting state
@@ -125,6 +126,32 @@ func (r *registry) prebind(id, tool string) {
 	}
 }
 
+// promptInputsAllowed gates machine actuation on proof, not merely on a
+// screen-pattern match: the adapter must carry a fixture/input verification
+// date AND the live probed version must satisfy its pin. Positional or
+// version-drifted TUIs otherwise degrade to informational cards (ADR-009).
+func (r *registry) promptInputsAllowed(ad adapter.Adapter) bool {
+	if ad == nil {
+		return false
+	}
+	pin := ad.Pin()
+	return pin.VerifiedAt != "" && r.m.pins.Status(pin.Tool) == adapter.PinVerified
+}
+
+func stripPromptInputs(m *adapter.StateMatch) *adapter.StateMatch {
+	if m == nil || m.Prompt == nil {
+		return m
+	}
+	out := *m
+	prompt := *m.Prompt
+	prompt.Options = append([]adapter.PromptOption(nil), m.Prompt.Options...)
+	for i := range prompt.Options {
+		prompt.Options[i].Input = ""
+	}
+	out.Prompt = &prompt
+	return &out
+}
+
 // handle resolves fg → binds adapter → detects → writes transition.
 func (r *registry) handle(s *ptySession, e gate.Event, ctx *adapter.SessionCtx) {
 	fg := e.FG
@@ -145,12 +172,14 @@ func (r *registry) handle(s *ptySession, e gate.Event, ctx *adapter.SessionCtx) 
 		b.fg = fg
 		matched := r.match(fg) // process change → rebind adapter slot
 		if matched != nil {
+			b.seenProc = true
 			b.ad = matched
-		} else if b.prebound != nil {
-			// A profile-launched agent often surfaces through a wrapper
-			// shell or helper process before/around the agent itself. An
-			// unmatched foreground is not evidence the launch binding is
-			// gone; only a different curated process may replace it.
+		} else if b.prebound != nil && !b.seenProc {
+			// A profile-launched agent can surface through a wrapper shell
+			// before its first curated process sample. The fallback is only
+			// valid in that pre-match window: once a curated foreground has
+			// been observed, returning to an unmatched shell means the shell —
+			// not the exited/suspended agent — owns user input.
 			b.ad = b.prebound
 		} else {
 			b.ad = nil
@@ -211,6 +240,9 @@ func (r *registry) handle(s *ptySession, e gate.Event, ctx *adapter.SessionCtx) 
 		m = ad.Detect(s.scr, ctx)
 	} else {
 		m = adapter.DetectGeneric(s.scr, ctx)
+	}
+	if ad == nil || !r.promptInputsAllowed(ad) {
+		m = stripPromptInputs(m)
 	}
 
 	// nil match on an alive process = working (busy, no prompt seen).

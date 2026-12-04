@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"github.com/jedafe/terminu/internal/hostctx"
 )
 
 type Config struct {
@@ -39,6 +41,7 @@ type Config struct {
 	SFTPPort           int
 	LocalTargetMode    string // host | nsenter | container
 	HostUser           string // user spawned sessions switch to (host/nsenter modes)
+	HostHome           string // optional explicit home for that user (needed for nonstandard nsenter homes)
 	SSHKnownHosts      string
 	LogLevel           string
 	SecretsKey         string
@@ -60,6 +63,22 @@ func (c *Config) SessionHostUser() string {
 		return c.HostUser
 	}
 	return ""
+}
+
+// HostPlacement is the effective session-user filesystem placement. The
+// explicit home only applies when a host user applies; container mode stays
+// daemon-home even if a stale key exists.
+func (c *Config) HostPlacement() hostctx.Placement {
+	user := c.SessionHostUser()
+	home := c.HostHome
+	if user == "" {
+		home = "" // host.home modifies TU_HOST_USER placement, never container/daemon-home placement
+	}
+	return hostctx.Placement{
+		User:    user,
+		HomeDir: home,
+		Nsenter: c.LocalTargetMode == "nsenter",
+	}
 }
 
 func getenv(key, def string) string {
@@ -139,6 +158,7 @@ func Load() (*Config, error) {
 	c.SFTPPort = getint("TU_SFTP_PORT", c.SFTPPort)
 	c.LocalTargetMode = getenv("TU_LOCAL_TARGET_MODE", c.LocalTargetMode)
 	c.HostUser = getenv("TU_HOST_USER", c.HostUser)
+	c.HostHome = getenv("TU_HOST_HOME", c.HostHome)
 	c.SSHKnownHosts = getenv("TU_SSH_KNOWN_HOSTS", filepath.Join(c.DataDir, "known_hosts"))
 	c.LogLevel = getenv("TU_LOG_LEVEL", c.LogLevel)
 	c.SecretsKey = getenv("TU_SECRETS_KEY", c.SecretsKey)
@@ -163,6 +183,9 @@ func Load() (*Config, error) {
 	}
 	if c.LocalTargetMode == "nsenter" && strings.TrimSpace(c.HostUser) == "" {
 		return nil, fmt.Errorf("TU_HOST_USER is required when TU_LOCAL_TARGET_MODE=nsenter")
+	}
+	if c.HostHome != "" && !filepath.IsAbs(c.HostHome) {
+		return nil, fmt.Errorf("TU_HOST_HOME must be an absolute path, got %q", c.HostHome)
 	}
 	if err := os.MkdirAll(c.DataDir, 0o750); err != nil {
 		return nil, err
@@ -262,6 +285,8 @@ func (c *Config) setToml(key, val string) {
 		c.LocalTargetMode = val
 	case "host.user":
 		c.HostUser = val
+	case "host.home":
+		c.HostHome = val
 	case "ssh.known_hosts":
 		c.SSHKnownHosts = val
 	case "log.level":

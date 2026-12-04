@@ -20,13 +20,14 @@ import (
 	builtinreg "github.com/jedafe/terminu/registry"
 
 	"github.com/jedafe/terminu/internal/db/gen"
+	"github.com/jedafe/terminu/internal/hostctx"
 )
 
 // Registry is the command-manifest service.
 type Registry struct {
-	q        *gen.Queries
-	dataDir  string // custom manifests live in {dataDir}/registry/*.yaml
-	hostUser string // effective session placement user for per-user scans
+	q         *gen.Queries
+	dataDir   string            // custom manifests live in {dataDir}/registry/*.yaml
+	placement hostctx.Placement // effective session placement for per-user scans
 
 	mu   sync.RWMutex
 	byID map[string]*Manifest // resolved winners only
@@ -39,8 +40,8 @@ type Registry struct {
 	exePath map[string]string    // exe name → its scan dir (exec fallback)
 }
 
-func New(q *gen.Queries, dataDir, hostUser string) *Registry {
-	return &Registry{q: q, dataDir: dataDir, hostUser: hostUser, byID: map[string]*Manifest{}, tried: map[string]time.Time{}}
+func New(q *gen.Queries, dataDir string, placement hostctx.Placement) *Registry {
+	return &Registry{q: q, dataDir: dataDir, placement: placement, byID: map[string]*Manifest{}, tried: map[string]time.Time{}}
 }
 
 // Sync (re)builds the table from all three sources then re-resolves the

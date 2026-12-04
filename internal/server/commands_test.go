@@ -12,6 +12,7 @@ import (
 	"github.com/jedafe/terminu/internal/broker"
 	"github.com/jedafe/terminu/internal/db"
 	"github.com/jedafe/terminu/internal/db/gen"
+	"github.com/jedafe/terminu/internal/hostctx"
 	"github.com/jedafe/terminu/internal/registry"
 )
 
@@ -35,7 +36,7 @@ func TestDiscoveredRouteExecutesThroughBroker(t *testing.T) {
 	q := gen.New(d)
 	s := &Server{
 		br:  broker.New(q),
-		reg: registry.New(q, t.TempDir(), ""),
+		reg: registry.New(q, t.TempDir(), hostctx.Placement{}),
 	}
 	req := httptest.NewRequest(http.MethodGet, "/api/discovered?exe=fakecli", nil)
 	req = req.WithContext(context.WithValue(req.Context(), ctxPrincipal, &auth.Principal{Username: "operator", Role: "operator", UserID: 1}))
@@ -46,7 +47,7 @@ func TestDiscoveredRouteExecutesThroughBroker(t *testing.T) {
 	}
 	var argv, result string
 	err = d.QueryRowContext(ctx,
-		`SELECT argv, result FROM audit_log WHERE action = 'command.discover'`).Scan(&argv, &result)
+		`SELECT argv, result FROM audit_log WHERE action = 'command.discover' AND result = 'ok'`).Scan(&argv, &result)
 	if err != nil {
 		t.Fatalf("discovery audit row: %v", err)
 	}

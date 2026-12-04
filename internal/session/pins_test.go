@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -113,7 +114,9 @@ exit 1
 		t.Fatalf("iterate audit rows: %v", err)
 	}
 	want := [][3]string{
+		{tool + " --version", "started", "system"},
 		{tool + " --version", "error", "system"},
+		{tool + " version", "started", "system"},
 		{tool + " version", "ok", "system"},
 	}
 	if len(got) != len(want) {
@@ -123,5 +126,54 @@ exit 1
 		if got[i] != want[i] {
 			t.Fatalf("audit row %d = %#v, want %#v", i, got[i], want[i])
 		}
+	}
+}
+
+// Failed probes are retryable after their cooldown, while successful ones
+// remain once-per-run. The executor is swapped under the store lock to
+// prove SetBroker-style wiring is part of the synchronized contract.
+func TestPinProbeFailureRetriesAfterCooldown(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	d, err := db.Open(ctx, filepath.Join(dir, "t.db"))
+	if err != nil {
+		t.Fatalf("db: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+	m := NewManager(&config.Config{DataDir: dir, LocalTargetMode: "container"}, gen.New(d), NewEventBus())
+	var calls atomic.Int32
+	m.pins.setExecute(func(string) string {
+		calls.Add(1)
+		return ""
+	})
+	probe := func() string {
+		done := make(chan string, 1)
+		m.pins.Probe("probe-tool", func(st string) { done <- st })
+		select {
+		case st := <-done:
+			return st
+		case <-time.After(2 * time.Second):
+			t.Fatal("pin probe did not finish")
+			return ""
+		}
+	}
+	if st := probe(); st != "unknown" {
+		t.Fatalf("initial failed status = %q, want unknown", st)
+	}
+	m.pins.setExecute(func(string) string {
+		calls.Add(1)
+		return "1.2.3"
+	})
+	if st := probe(); st != "unknown" || calls.Load() != 1 {
+		t.Fatalf("cooldown probe status/calls = %q/%d, want unknown/1", st, calls.Load())
+	}
+	m.pins.mu.Lock()
+	m.pins.probeFailedAt["probe-tool"] = time.Now().Add(-pinProbeRetryInterval)
+	m.pins.mu.Unlock()
+	if st := probe(); st != "verified" || calls.Load() != 2 {
+		t.Fatalf("retry probe status/calls = %q/%d, want verified/2", st, calls.Load())
+	}
+	if st := probe(); st != "verified" || calls.Load() != 2 {
+		t.Fatalf("successful probe should not repeat: status/calls = %q/%d", st, calls.Load())
 	}
 }

@@ -41,13 +41,16 @@ func TestExecuteAuditErrorIsIdentifiable(t *testing.T) {
 		t.Fatalf("db: %v", err)
 	}
 	br := New(gen.New(d))
-	if err := d.Close(); err != nil {
-		t.Fatalf("close db: %v", err)
-	}
 	runErr := errors.New("mechanics failed")
 	err = br.Execute(ctx, Op{
 		Actor: auth.SystemPrincipal, Action: "test.exec", Target: "local", Risk: RiskInformational,
-	}, func() error { return runErr })
+	}, func() error {
+		// Let the intent row succeed, then make the outcome append fail:
+		// audit failure must remain distinguishable even when mechanics
+		// also failed.
+		_ = d.Close()
+		return runErr
+	})
 	if !IsAuditError(err) {
 		t.Fatalf("audit failure not identifiable: %v", err)
 	}
@@ -79,11 +82,51 @@ func TestExecuteAuditSurvivesRequestCancellation(t *testing.T) {
 	if IsAuditError(err) {
 		t.Fatalf("audit should survive cancellation: %v", err)
 	}
-	var action, result string
-	if err := d.QueryRowContext(ctx, `SELECT action, result FROM audit_log WHERE action = 'test.canceled'`).Scan(&action, &result); err != nil {
-		t.Fatalf("audit row missing after canceled op context: %v", err)
+	rows, err := d.QueryContext(ctx, `SELECT result FROM audit_log WHERE action = 'test.canceled' ORDER BY id`)
+	if err != nil {
+		t.Fatalf("audit rows missing after canceled op context: %v", err)
 	}
-	if result != "error" {
-		t.Fatalf("audit result = %q, want error", result)
+	defer func() { _ = rows.Close() }()
+	var results []string
+	for rows.Next() {
+		var result string
+		if err := rows.Scan(&result); err != nil {
+			t.Fatalf("scan audit result: %v", err)
+		}
+		results = append(results, result)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("iterate audit rows: %v", err)
+	}
+	if !reflect.DeepEqual(results, []string{"started", "error"}) {
+		t.Fatalf("audit results = %v, want [started error]", results)
+	}
+}
+
+// If even the intent row cannot be written, mechanics must never run.
+// That is the no-silent-mutation guarantee: audit failure happens before
+// the privileged side effect, not after it.
+func TestExecuteIntentAuditFailurePreventsExecution(t *testing.T) {
+	ctx := context.Background()
+	d, err := db.Open(ctx, filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatalf("db: %v", err)
+	}
+	br := New(gen.New(d))
+	if err := d.Close(); err != nil {
+		t.Fatalf("close db: %v", err)
+	}
+	called := false
+	err = br.Execute(ctx, Op{
+		Actor: auth.SystemPrincipal, Action: "test.noexec", Target: "local", Risk: RiskInformational,
+	}, func() error {
+		called = true
+		return nil
+	})
+	if !IsAuditError(err) {
+		t.Fatalf("intent audit failure not identifiable: %v", err)
+	}
+	if called {
+		t.Fatal("mechanics ran despite intent audit failure")
 	}
 }

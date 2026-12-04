@@ -179,3 +179,116 @@ func TestRegistryRebindsWhenProcessImageMaterializes(t *testing.T) {
 		t.Fatalf("materialized argv binding = %q/%v want claude/true", tool, adapted)
 	}
 }
+
+// Planning exposes the literal placement wrapper before execution: host-mode
+// sudo and the constant cwd trampoline are part of the audited child argv.
+func TestSpawnPlanAuditArgvIncludesHostPlacement(t *testing.T) {
+	ctx := context.Background()
+	d, err := db.Open(ctx, filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatalf("db: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+	m := NewManager(&config.Config{
+		DataDir: t.TempDir(), LocalTargetMode: "host", HostUser: "operator",
+		SessionBufferKB: 64, QuiescenceMS: 80, ScanBottomRows: 12, MaxSessions: 5,
+	}, gen.New(d), NewEventBus())
+	plan, err := m.PlanSpawn(domain.SpawnRequest{Target: "local", Shell: "/bin/sh", Cwd: "/work dir"})
+	if err != nil {
+		t.Fatalf("plan: %v", err)
+	}
+	want := append([]string{"sudo", "-n", "-Hu", "operator", "--"},
+		hostChdirArgv("/work dir", []string{"/bin/sh", "-l"})...)
+	if got := plan.AuditArgv(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("audit argv = %#v want %#v", got, want)
+	}
+}
+
+// The launch-profile fallback is only a startup bridge. Once the curated
+// agent process has actually been observed, a later plain-shell foreground
+// must unbind it — otherwise prompts from the shell can be misread through
+// the exited agent's adapter.
+func TestPreboundAdapterDoesNotStickAfterCuratedProcessExits(t *testing.T) {
+	ctx := context.Background()
+	d, err := db.Open(ctx, filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatalf("db: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+	m := NewManager(&config.Config{
+		DataDir:          t.TempDir(),
+		LocalTargetMode:  "container",
+		SessionBufferKB:  64,
+		QuiescenceMS:     80,
+		ScanBottomRows:   12,
+		ScreenScrollback: 0,
+		MaxSessions:      5,
+	}, gen.New(d), NewEventBus())
+	rec, err := m.Spawn(ctx, domain.SpawnRequest{
+		Target: "local", Argv: []string{"sleep", "30"}, Tool: "claude",
+	})
+	if err != nil {
+		t.Fatalf("spawn: %v", err)
+	}
+	defer func() { _ = m.Kill(ctx, rec.ID) }()
+	s, err := m.Attach(rec.ID)
+	if err != nil {
+		t.Fatalf("attach: %v", err)
+	}
+	actx := &adapter.SessionCtx{SessionID: rec.ID, ScanBottomRows: 12}
+
+	m.reg.handle(s, gate.Event{Reason: gate.ReasonOnDemand,
+		FG: proc.Info{PID: 454545, PGID: 454545, Comm: "sh", Argv: []string{"sh"}}}, actx)
+	if tool, adapted := m.reg.Bound(rec.ID); !adapted || tool != "claude" {
+		t.Fatalf("pre-match wrapper binding = %q/%v want claude/true", tool, adapted)
+	}
+	m.reg.handle(s, gate.Event{Reason: gate.ReasonOnDemand,
+		FG: proc.Info{PID: 454546, PGID: 454546, Comm: "claude", Argv: []string{"claude"}}}, actx)
+	m.reg.handle(s, gate.Event{Reason: gate.ReasonOnDemand,
+		FG: proc.Info{PID: 454547, PGID: 454547, Comm: "sh", Argv: []string{"sh"}}}, actx)
+	if tool, adapted := m.reg.Bound(rec.ID); adapted || tool != "" {
+		t.Fatalf("post-exit shell binding = %q/%v want unbound", tool, adapted)
+	}
+}
+
+func TestStripPromptInputsRemovesOnlyMachineBytes(t *testing.T) {
+	in := &adapter.StateMatch{
+		State: domain.StateWaitingForInput,
+		Prompt: &adapter.Prompt{Options: []adapter.PromptOption{
+			{Label: "Yes", Hint: "y", Input: "y"},
+			{Label: "No", Hint: "n", Input: "n"},
+		}},
+	}
+	out := stripPromptInputs(in)
+	if out == in || out.Prompt == in.Prompt {
+		t.Fatal("strip must copy, not mutate the adapter result")
+	}
+	if out.Prompt.Options[0].Input != "" || out.Prompt.Options[1].Input != "" {
+		t.Fatalf("inputs survived strip: %+v", out.Prompt.Options)
+	}
+	if out.Prompt.Options[0].Hint != "y" || in.Prompt.Options[0].Input != "y" {
+		t.Fatalf("strip mutated hints or source: %+v / %+v", out, in)
+	}
+}
+
+func TestPromptInputsRequireVerifiedPinAndLiveVersion(t *testing.T) {
+	d, err := db.Open(context.Background(), filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatalf("db: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+	m := NewManager(&config.Config{DataDir: t.TempDir(), LocalTargetMode: "container"}, gen.New(d), NewEventBus())
+	if m.reg.promptInputsAllowed(adapter.Devin()) {
+		t.Fatal("unknown live pin status must not be actionable")
+	}
+	m.pins.mu.Lock()
+	m.pins.status["devin"] = adapter.PinVerified
+	m.pins.status["claude"] = adapter.PinVerified
+	m.pins.mu.Unlock()
+	if !m.reg.promptInputsAllowed(adapter.Devin()) {
+		t.Fatal("verified pinned devin input should be actionable")
+	}
+	if m.reg.promptInputsAllowed(adapter.Claude()) {
+		t.Fatal("claude has no fixture/input verification date and must stay informational")
+	}
+}
