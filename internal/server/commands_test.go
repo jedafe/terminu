@@ -54,3 +54,16 @@ func TestDiscoveredRouteExecutesThroughBroker(t *testing.T) {
 		t.Fatalf("audit argv/result = %q/%q", argv, result)
 	}
 }
+
+func TestSlashProbeDueThrottlesAndInitializesLiteralServers(t *testing.T) {
+	s := &Server{} // deliberately no probeAt map — regression for struct-literal tests
+	if !s.probeDue("devin") {
+		t.Fatal("first probe should be due")
+	}
+	if s.probeDue("devin") {
+		t.Fatal("immediate second probe should be throttled")
+	}
+	if !s.probeDue("other") {
+		t.Fatal("throttle is per app")
+	}
+}

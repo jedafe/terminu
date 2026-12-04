@@ -50,7 +50,11 @@ func numberedOptions(s *screen.Screen, rows []int, keyHint bool) []PromptOption 
 	opts := make([]PromptOption, len(rows))
 	for i, y := range rows {
 		m := numberedOpt.FindStringSubmatch(s.RowText(y))
-		o := PromptOption{Label: strings.TrimSpace(m[0]), Hint: arrowHint(i), Input: arrowInput(i)}
+		// Arrow-only menus do not get synthetic input bytes here: the exact
+		// sequence depends on the currently selected row, which this row-text
+		// extraction does not know. ADR-009 prefers a disabled informational
+		// option over a guessed arrow count.
+		o := PromptOption{Label: strings.TrimSpace(m[0]), Hint: arrowHint(i)}
 		if keyHint {
 			// Full digits — "10" must show 10, not 1 (pressing 1 picks
 			// row 1, a different answer). Curated numbered TUIs bind the

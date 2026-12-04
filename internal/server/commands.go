@@ -122,6 +122,9 @@ func (s *Server) slashDetect(sessionID, app, cwd string, lines []string) {
 func (s *Server) probeDue(app string) bool {
 	s.probeMu.Lock()
 	defer s.probeMu.Unlock()
+	if s.probeAt == nil {
+		s.probeAt = map[string]time.Time{} // tests construct Server literals directly
+	}
 	if time.Since(s.probeAt[app]) >= slashProbeInterval {
 		s.probeAt[app] = time.Now()
 		return true
@@ -284,18 +287,23 @@ func (s *Server) commandContext(w http.ResponseWriter, r *http.Request) {
 				Actor: principal(r), Action: "command.slash_probe", Target: "local",
 				Argv: append([]string{detectApp}, pargv...), Risk: broker.RiskControlled,
 			}
-			perr := s.br.Execute(r.Context(), op, func() error {
-				probed, err := s.reg.ProbeSlash(r.Context(), detectApp, cwd)
-				for name, desc := range probed {
-					if _, ok := cmds[name]; !ok {
-						cmds[name] = desc
+			// The client-fetch path shares the gate path's throttle — otherwise
+			// polling the context route is an authenticated subprocess-execution
+			// amplifier even though every execution is brokered/audited.
+			if s.br.Check(op) == nil && s.probeDue(detectApp) {
+				perr := s.br.Execute(r.Context(), op, func() error {
+					probed, err := s.reg.ProbeSlash(r.Context(), detectApp, cwd)
+					for name, desc := range probed {
+						if _, ok := cmds[name]; !ok {
+							cmds[name] = desc
+						}
 					}
+					return err
+				})
+				if broker.IsAuditError(perr) {
+					writeErr(w, 500, "internal", "audit write failed")
+					return
 				}
-				return err
-			})
-			if broker.IsAuditError(perr) {
-				writeErr(w, 500, "internal", "audit write failed")
-				return
 			}
 		}
 		if changed, derr := s.reg.DiscoverSlash(r.Context(), detectApp, cmds); derr == nil && changed {

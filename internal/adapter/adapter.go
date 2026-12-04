@@ -11,7 +11,6 @@ package adapter
 
 import (
 	"strconv"
-	"strings"
 
 	"github.com/jedafe/terminu/internal/domain"
 	"github.com/jedafe/terminu/internal/proc"
@@ -96,10 +95,4 @@ func arrowHint(i int) string {
 		return "Enter"
 	}
 	return "↓ " + strconv.Itoa(i) + " + Enter"
-}
-
-// arrowInput is the exact key sequence for arrow-select option i: move
-// down i rows, then commit with Enter.
-func arrowInput(i int) string {
-	return strings.Repeat("\x1b[B", i) + "\r"
 }

@@ -129,7 +129,7 @@ func TestFixtureOpencodePermission(t *testing.T) {
 			t.Fatalf("option %d hint = %+v", i, o)
 		}
 	}
-	assertOptionInputs(t, m.Prompt.Options, []string{"\r", "\x1b[B\r", "\x1b[B\x1b[B\r"})
+	assertOptionInputs(t, m.Prompt.Options, []string{"", "", ""})
 	// The modal sits mid-screen — outside DefaultScope(12)'s bottom
 	// band: this is what scan_scope: full buys.
 	if _, rows := s.Size(); m.Region.Y0 > rows-12 {
@@ -146,7 +146,7 @@ func TestFixtureOpencodeQuestion(t *testing.T) {
 	if m.Kind != domain.WaitOption || len(m.Prompt.Options) != 3 {
 		t.Fatalf("match = %+v", m)
 	}
-	assertOptionInputs(t, m.Prompt.Options, []string{"\r", "\x1b[B\r", "\x1b[B\x1b[B\r"})
+	assertOptionInputs(t, m.Prompt.Options, []string{"", "", ""})
 }
 
 func TestFixtureDevinOptions(t *testing.T) {

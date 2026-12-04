@@ -9,3 +9,10 @@ export function promptOptionBytes(o: PromptOption, mode: 'send' | 'insert'): str
 	if (mode === 'insert') input = input.replace(/\r$/, '');
 	return input;
 }
+
+// promptOptionDefersCommit reports whether insert mode can actually withhold
+// a final commit. Immediate shortcut keys have no trailing carriage return;
+// they remain committal in both modes and the UI must not pretend otherwise.
+export function promptOptionDefersCommit(o: PromptOption): boolean {
+	return (o.input ?? '').endsWith('\r');
+}

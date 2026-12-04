@@ -130,21 +130,17 @@ func collectOpencodeOpts(s *screen.Screen, y0, y1 int) ([]PromptOption, int) {
 		if len(have) >= 2 {
 			for _, tok := range []string{"Allow", "Always", "Deny", "Reject"} {
 				if have[tok] {
-					opts = append(opts, PromptOption{
-						Label: tok,
-						Hint:  arrowHint(len(opts)),
-						Input: arrowInput(len(opts)),
-					})
+					opts = append(opts, PromptOption{Label: tok, Hint: arrowHint(len(opts))})
 				}
 			}
 			return opts, y + 1
 		}
 		if m := opencodeBtn.FindStringSubmatch(row); m != nil {
-			opts = append(opts, PromptOption{
-				Label: m[1],
-				Hint:  arrowHint(len(opts)),
-				Input: arrowInput(len(opts)),
-			})
+			// The modal is positional, but the currently focused button is
+			// stateful (and some layouts are horizontal rather than vertical).
+			// Without parsing that focus reliably there is no exact input
+			// sequence; keep the card informational per ADR-009.
+			opts = append(opts, PromptOption{Label: m[1], Hint: arrowHint(len(opts))})
 			continue
 		}
 		if len(opts) > 0 {

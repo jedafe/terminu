@@ -127,20 +127,18 @@ func (p *pinStore) Probe(tool string, done func(string)) {
 // "claude 1.0.5", "aider 0.70.1" all land the same shape.
 var versionRe = regexp.MustCompile(`\d+\.\d+(?:\.\d+)?`)
 
-// probeVersionArg runs one exact version-probe argv with a hard timeout
-// and extracts a semver-ish token. Env is scrubbed like the session spawn
-// path — TU_* never reaches a child. The brokered caller chooses the argv
-// so the audit row names the command that actually ran.
-func probeVersionArg(hostUser, tool, arg string) string {
+// resolvePinProbeExe applies host placement to pin-probe lookup: agents
+// install per-user, not necessarily on the daemon account's PATH.
+func resolvePinProbeExe(hostUser, tool string) string {
+	return hostctx.LookupExeFor(hostUser, tool, cmdregistry.UserBinDirs())
+}
+
+// probeVersionExe runs one already-resolved version-probe argv with a
+// hard timeout and extracts a semver-ish token. Env is scrubbed like the
+// session spawn path — TU_* never reaches a child.
+func probeVersionExe(exe, arg string) string {
 	ctx, cancel := context.WithTimeout(context.Background(), pinProbeTimeout)
 	defer cancel()
-	// Host placement: agents install per-user, not on the daemon's
-	// PATH — resolve through the session user's bin dirs or every
-	// probe quietly fails and pins rot at "unknown".
-	exe := hostctx.LookupExeFor(hostUser, tool, cmdregistry.UserBinDirs())
-	if exe == "" {
-		return ""
-	}
 	env := make([]string, 0, len(os.Environ()))
 	for _, e := range os.Environ() {
 		if strings.HasPrefix(e, "TU_") {
@@ -152,6 +150,17 @@ func probeVersionArg(hostUser, tool, arg string) string {
 	cmd.Env = env
 	out, _ := cmd.CombinedOutput() // several CLIs print versions on stderr
 	return versionRe.FindString(string(out))
+}
+
+// probeVersionArg resolves and runs one exact version-probe argv. The
+// brokered production path resolves once up front so the audit row names
+// the executable that actually ran.
+func probeVersionArg(hostUser, tool, arg string) string {
+	exe := resolvePinProbeExe(hostUser, tool)
+	if exe == "" {
+		return ""
+	}
+	return probeVersionExe(exe, arg)
 }
 
 // probeVersion is the unbrokered mechanics helper used by probe unit

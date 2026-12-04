@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { promptOptionBytes } from './prompt-action';
+import { promptOptionBytes, promptOptionDefersCommit } from './prompt-action';
 
 describe('promptOptionBytes', () => {
 	test('uses exact adapter input in send mode', () => {
@@ -13,5 +13,10 @@ describe('promptOptionBytes', () => {
 	});
 	test('missing adapter input is not actionable', () => {
 		expect(promptOptionBytes({ label: 'Yes' }, 'send')).toBe('');
+	});
+	test('only carriage-return-terminated input can defer commit', () => {
+		expect(promptOptionDefersCommit({ label: 'Yes', input: 'y\r' })).toBe(true);
+		expect(promptOptionDefersCommit({ label: 'Yes', input: 'y' })).toBe(false);
+		expect(promptOptionDefersCommit({ label: 'Yes' })).toBe(false);
 	});
 });

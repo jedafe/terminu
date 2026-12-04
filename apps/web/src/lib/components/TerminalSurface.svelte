@@ -12,7 +12,7 @@
 	import { findNextInBuffer, type SearchHit } from '$lib/terminal-search';
 	import { estimateRowsAdded, restoredViewportY } from '$lib/viewport-restore';
 	import { OwnedCanvasRenderer } from '$lib/terminal/owned-canvas-renderer';
-	import { promptOptionBytes } from '$lib/prompt-action';
+	import { promptOptionBytes, promptOptionDefersCommit } from '$lib/prompt-action';
 
 	let {
 		sessionId,
@@ -1157,7 +1157,11 @@
 			return;
 		}
 		send(bytes);
-		toast(mode === 'send' ? 'answer sent' : 'answer inserted — press Enter to confirm');
+		if (mode === 'insert' && !promptOptionDefersCommit(o)) {
+			toast('immediate answer sent');
+		} else {
+			toast(mode === 'send' ? 'answer sent' : 'answer inserted — press Enter to confirm');
+		}
 	}
 	function setPromptTapMode(mode: 'send' | 'insert') {
 		promptTapMode.set(mode);

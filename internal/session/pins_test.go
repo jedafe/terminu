@@ -62,8 +62,14 @@ func TestBrokeredPinProbeAuditsExactArgv(t *testing.T) {
 	dir := t.TempDir()
 	tool := filepath.Join(dir, "probe-tool")
 	script := `#!/bin/sh
-[ "$1" = "--version" ] || exit 1
-echo 1.2.3
+if [ "$1" = "--version" ]; then
+  exit 1
+fi
+if [ "$1" = "version" ]; then
+  echo 1.2.3
+  exit 0
+fi
+exit 1
 `
 	if err := os.WriteFile(tool, []byte(script), 0o755); err != nil {
 		t.Fatalf("write probe tool: %v", err)
@@ -89,14 +95,33 @@ echo 1.2.3
 	case <-time.After(3 * time.Second):
 		t.Fatal("pin probe did not finish")
 	}
-	var action, argv, result, actor string
-	err = d.QueryRowContext(ctx,
-		`SELECT action, argv, result, actor FROM audit_log WHERE action = 'adapter.pin_probe'`).
-		Scan(&action, &argv, &result, &actor)
+	rows, err := d.QueryContext(ctx,
+		`SELECT argv, result, actor FROM audit_log WHERE action = 'adapter.pin_probe' ORDER BY id`)
 	if err != nil {
-		t.Fatalf("pin probe audit row: %v", err)
+		t.Fatalf("pin probe audit rows: %v", err)
 	}
-	if argv != "probe-tool --version" || result != "ok" || actor != "system" {
-		t.Fatalf("audit row action=%q argv=%q result=%q actor=%q", action, argv, result, actor)
+	defer func() { _ = rows.Close() }()
+	var got [][3]string
+	for rows.Next() {
+		var argv, result, actor string
+		if err := rows.Scan(&argv, &result, &actor); err != nil {
+			t.Fatalf("scan audit row: %v", err)
+		}
+		got = append(got, [3]string{argv, result, actor})
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("iterate audit rows: %v", err)
+	}
+	want := [][3]string{
+		{tool + " --version", "error", "system"},
+		{tool + " version", "ok", "system"},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("audit rows = %#v, want %#v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("audit row %d = %#v, want %#v", i, got[i], want[i])
+		}
 	}
 }

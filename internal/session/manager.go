@@ -564,14 +564,20 @@ var errPinNoVersion = errors.New("pin probe returned no version")
 // system principal owns the rows.
 func (m *Manager) SetBroker(br *broker.Broker) {
 	m.pins.execute = func(tool string) string {
+		exe := resolvePinProbeExe(m.cfg.SessionHostUser(), tool)
+		if exe == "" {
+			return "" // no child executed, so there is nothing to audit
+		}
 		for _, arg := range []string{"--version", "version"} {
 			op := broker.Op{
 				Actor: auth.SystemPrincipal, Action: "adapter.pin_probe", Target: "local",
-				Argv: []string{tool, arg}, Risk: broker.RiskInformational,
+				// The row names the resolved executable — per-user bin
+				// resolution is part of the execution identity.
+				Argv: []string{exe, arg}, Risk: broker.RiskInformational,
 			}
 			ver := ""
 			err := br.Execute(context.Background(), op, func() error {
-				ver = probeVersionArg(m.cfg.SessionHostUser(), tool, arg)
+				ver = probeVersionExe(exe, arg)
 				if ver == "" {
 					return errPinNoVersion
 				}

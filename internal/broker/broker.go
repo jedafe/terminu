@@ -97,7 +97,12 @@ func (b *Broker) Execute(ctx context.Context, op Op, fn func() error) error {
 	if runErr != nil {
 		res = "error"
 	}
-	if aerr := b.Audit(ctx, op, res); aerr != nil {
+	// The audit write must survive client disconnect/request cancellation:
+	// otherwise a canceled --help scrape or spawn could execute with no row.
+	// SQLite itself carries a busy timeout, so detaching only cancellation —
+	// not values — preserves the integrity rule without inventing another
+	// deployment knob.
+	if aerr := b.Audit(context.WithoutCancel(ctx), op, res); aerr != nil {
 		return errors.Join(runErr, &AuditError{Err: aerr})
 	}
 	return runErr
