@@ -51,7 +51,7 @@ func TestDiscoveredRouteExecutesThroughBroker(t *testing.T) {
 	if err != nil {
 		t.Fatalf("discovery audit row: %v", err)
 	}
-	if argv != "fakecli --help" || result != "ok" {
+	if argv != "["+"\""+exe+"\",\"--help\"]" || result != "ok" {
 		t.Fatalf("audit argv/result = %q/%q", argv, result)
 	}
 }

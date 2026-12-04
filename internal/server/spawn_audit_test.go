@@ -62,7 +62,7 @@ func TestSpawnAuditRecordsLiteralArgvPair(t *testing.T) {
 	if err := rows.Err(); err != nil {
 		t.Fatalf("iterate audit: %v", err)
 	}
-	want := [][2]string{{"/bin/ls -l", "started"}, {"/bin/ls -l", "ok"}}
+	want := [][2]string{{"[\"/bin/ls\",\"-l\"]", "started"}, {"[\"/bin/ls\",\"-l\"]", "ok"}}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("audit rows = %#v, want %#v", got, want)
 	}

@@ -49,6 +49,13 @@ func (r *Registry) Discover(ctx context.Context, exe string) ([]*Manifest, error
 	if path == "" {
 		return nil, errors.New("no such binary: " + exe)
 	}
+	return r.DiscoverResolved(ctx, exe, path)
+}
+
+// DiscoverResolved is Discover with the already-resolved executable path.
+// Broker callers resolve before writing their intent row so audit and exec
+// name the same literal argv.
+func (r *Registry) DiscoverResolved(ctx context.Context, exe, path string) ([]*Manifest, error) {
 	subs, flags, err := scrapeHelp(ctx, path)
 	if err != nil {
 		return nil, err
@@ -197,10 +204,6 @@ func parseFlagLine(line string) (disp, canon, desc string, ok bool) {
 	return strings.Join(dispToks, ", "), canon, desc, true
 }
 
-// helpArgs is the argv chain tried in order — many CLIs expose help
-// under a different flag or subcommand (ssh: -h, docker-style: help).
-var helpArgs = []string{"--help", "-h", "help"}
-
 // scrapeHelp runs exe's help form and extracts its subcommand table +
 // flag rows. CombinedOutput because most CLIs print usage to *stderr*
 // (ssh, ffmpeg, java, openssl...) — stdout-only capture was the top
@@ -216,28 +219,22 @@ func scrapeHelp(ctx context.Context, exe string) (subs, flags []subcmd, err erro
 		}
 		env = append(env, e)
 	}
-	var lastErr error
-	for _, arg := range helpArgs {
-		c, cancel := context.WithTimeout(ctx, discoveryTimeout)
-		cmd := exec.CommandContext(c, exe, arg)
-		cmd.Env = env
-		out, runErr := cmd.CombinedOutput()
-		cancel()
+	c, cancel := context.WithTimeout(ctx, discoveryTimeout)
+	cmd := exec.CommandContext(c, exe, "--help")
+	cmd.Env = env
+	out, runErr := cmd.CombinedOutput()
+	cancel()
+	if runErr != nil && len(out) == 0 {
+		return nil, nil, runErr
+	}
+	subs, flags = parseHelp(string(out))
+	if len(subs)+len(flags) == 0 {
 		if runErr != nil {
-			lastErr = runErr
+			return nil, nil, runErr
 		}
-		if len(out) == 0 {
-			continue
-		}
-		subs, flags = parseHelp(string(out))
-		if len(subs)+len(flags) > 0 {
-			return subs, flags, nil
-		}
+		return nil, nil, errors.New("no parseable help output")
 	}
-	if lastErr == nil {
-		lastErr = errors.New("no parseable help output")
-	}
-	return nil, nil, lastErr
+	return subs, flags, nil
 }
 
 // parseHelp finds the commands section and reads its rows, and picks
@@ -675,6 +672,16 @@ func (r *Registry) ProbeSlash(ctx context.Context, app, cwd string) (map[string]
 	exe := r.ResolveExe(app)
 	if exe == "" {
 		return nil, fmt.Errorf("%s not resolvable", app)
+	}
+	return r.ProbeSlashResolved(ctx, app, exe, cwd)
+}
+
+// ProbeSlashResolved is ProbeSlash with the same resolved executable path
+// the broker audited before execution.
+func (r *Registry) ProbeSlashResolved(ctx context.Context, app, exe, cwd string) (map[string]string, error) {
+	argv := slashProbes[app]
+	if argv == nil {
+		return nil, fmt.Errorf("no probe for %s", app)
 	}
 	cctx, cancel := context.WithTimeout(ctx, discoveryTimeout)
 	defer cancel()

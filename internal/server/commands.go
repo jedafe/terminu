@@ -89,16 +89,17 @@ func (s *Server) sessionHome() string {
 func (s *Server) slashDetect(sessionID, app, cwd string, lines []string) {
 	cmds := slashEvidence(app, cwd, s.sessionHome(), lines)
 	if pargv := registry.SlashProbeArgv(app); pargv != nil {
+		path := s.reg.ResolveExe(app)
 		op := broker.Op{
 			Actor: systemPrincipal, Action: "command.slash_probe", Target: "local",
-			Argv: append([]string{app}, pargv...), Risk: broker.RiskControlled,
+			Argv: append([]string{path}, pargv...), Risk: broker.RiskControlled,
 		}
 		// ADR-004 chokepoint: check → probe → audit in one call. Probe
 		// failure degrades to screen/dir evidence; audit failure is never
 		// silent even though there is no HTTP caller here to receive a 500.
 		if s.br.Check(op) == nil && s.probeDue(app) {
 			if err := s.br.Execute(context.Background(), op, func() error {
-				probed, perr := s.reg.ProbeSlash(context.Background(), app, cwd)
+				probed, perr := s.reg.ProbeSlashResolved(context.Background(), app, path, cwd)
 				for name, desc := range probed {
 					if _, ok := cmds[name]; !ok {
 						cmds[name] = desc
@@ -237,9 +238,10 @@ func (s *Server) commandContext(w http.ResponseWriter, r *http.Request) {
 	}
 	if cover == 0 && len(procs) > 0 && procs[0] != tool {
 		exe := procs[0]
+		path := s.reg.ResolveExe(exe)
 		op := broker.Op{
 			Actor: principal(r), Action: "command.discover", Target: "local",
-			Argv: []string{exe, "--help"}, Risk: broker.RiskControlled,
+			Argv: []string{path, "--help"}, Risk: broker.RiskControlled,
 		}
 		// Auto-discovery is opportunistic: a forbidden role simply gets no
 		// discovery. Reserve only after the policy precheck so denial does not
@@ -249,7 +251,7 @@ func (s *Server) commandContext(w http.ResponseWriter, r *http.Request) {
 			var dms []*registry.Manifest
 			derr := s.br.Execute(r.Context(), op, func() error {
 				var err error
-				dms, err = s.reg.Discover(r.Context(), exe)
+				dms, err = s.reg.DiscoverResolved(r.Context(), exe, path)
 				return err
 			})
 			if broker.IsAuditError(derr) {
@@ -283,16 +285,17 @@ func (s *Server) commandContext(w http.ResponseWriter, r *http.Request) {
 		// no skill dirs exist and no menu has rendered. Broker-gated +
 		// audited like the --help discover path.
 		if pargv := registry.SlashProbeArgv(detectApp); pargv != nil {
+			path := s.reg.ResolveExe(detectApp)
 			op := broker.Op{
 				Actor: principal(r), Action: "command.slash_probe", Target: "local",
-				Argv: append([]string{detectApp}, pargv...), Risk: broker.RiskControlled,
+				Argv: append([]string{path}, pargv...), Risk: broker.RiskControlled,
 			}
 			// The client-fetch path shares the gate path's throttle — otherwise
 			// polling the context route is an authenticated subprocess-execution
 			// amplifier even though every execution is brokered/audited.
 			if s.br.Check(op) == nil && s.probeDue(detectApp) {
 				perr := s.br.Execute(r.Context(), op, func() error {
-					probed, err := s.reg.ProbeSlash(r.Context(), detectApp, cwd)
+					probed, err := s.reg.ProbeSlashResolved(r.Context(), detectApp, path, cwd)
 					for name, desc := range probed {
 						if _, ok := cmds[name]; !ok {
 							cmds[name] = desc
@@ -350,9 +353,10 @@ func (s *Server) discovered(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p := principal(r)
+	path := s.reg.ResolveExe(exe)
 	op := broker.Op{
 		Actor: p, Action: "command.discover", Target: "local",
-		Argv: []string{exe, "--help"}, Risk: broker.RiskControlled,
+		Argv: []string{path, "--help"}, Risk: broker.RiskControlled,
 	}
 	if err := s.br.Check(op); err != nil {
 		writeErr(w, 403, "action_restricted", "role may not run discovery")
@@ -361,7 +365,7 @@ func (s *Server) discovered(w http.ResponseWriter, r *http.Request) {
 	var ms []*registry.Manifest
 	err := s.br.Execute(r.Context(), op, func() error {
 		var derr error
-		ms, derr = s.reg.Discover(r.Context(), exe)
+		ms, derr = s.reg.DiscoverResolved(r.Context(), exe, path)
 		return derr
 	})
 	if err != nil {

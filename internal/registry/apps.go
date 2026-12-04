@@ -178,6 +178,9 @@ func (r *Registry) RefreshApps() {
 // binaries living in extraBinDirs (outside the daemon's PATH) still
 // scrape. Returns "" when unresolvable.
 func (r *Registry) ResolveExe(exe string) string {
+	if r.placement.Nsenter {
+		return "" // container PATH is not host truth; unknown is safer than a false probe
+	}
 	if p, err := exec.LookPath(exe); err == nil {
 		return p
 	}

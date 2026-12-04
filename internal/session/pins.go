@@ -6,6 +6,7 @@ package session
 
 import (
 	"context"
+	"log/slog"
 	"os"
 	"os/exec"
 	"regexp"
@@ -21,8 +22,9 @@ import (
 
 // pinProbeTimeout bounds one --version scrape. Failed probes may retry
 // after pinProbeRetryInterval so a tool installed or fixed after the first
-// bind does not stay unknown until daemon restart; successful probes stay
-// once-per-run because the versioned process identity rarely changes.
+// bind does not stay unknown until daemon restart; successful probes are
+// refreshed on the same interval so upgrades do not go stale for a
+// long-lived daemon.
 const (
 	pinProbeTimeout       = 3 * time.Second
 	pinProbeRetryInterval = 5 * time.Minute
@@ -72,10 +74,14 @@ func (p *pinStore) SyncDeclared(ctx context.Context, adapters []adapter.Adapter)
 	p.mu.Lock()
 	for _, row := range rows {
 		p.seen[row.Tool] = row.SeenVersion
-		if c := p.cstr[row.Tool]; c != "" {
+		if c := p.cstr[row.Tool]; c != "" && row.PinConstraint != c {
 			p.status[row.Tool] = adapter.PinStatus(c, row.SeenVersion)
-		} else {
+		} else if row.Status != "" {
+			// A failed current probe must not become verified again merely
+			// because an older seen_version still satisfies the constraint.
 			p.status[row.Tool] = row.Status
+		} else if c := p.cstr[row.Tool]; c != "" {
+			p.status[row.Tool] = adapter.PinStatus(c, row.SeenVersion)
 		}
 	}
 	p.mu.Unlock()
@@ -111,11 +117,11 @@ func (p *pinStore) setExecute(fn func(string) string) {
 
 // Probe kicks the bounded version check for a bound tool — async by
 // contract so the detection loop never stalls on exec. A successful
-// version observation is once per run; a failed/missing probe becomes
+// version observation is refreshed after the probe interval; a failed/missing probe becomes
 // eligible again after pinProbeRetryInterval instead of sticking forever.
 func (p *pinStore) Probe(tool string, done func(string)) {
 	p.mu.Lock()
-	if p.probeBusy[tool] || p.probed[tool] || time.Since(p.probeFailedAt[tool]) < pinProbeRetryInterval {
+	if p.probeBusy[tool] || time.Since(p.probeFailedAt[tool]) < pinProbeRetryInterval {
 		st := p.status[tool]
 		p.mu.Unlock()
 		done(st)
@@ -141,9 +147,11 @@ func (p *pinStore) Probe(tool string, done func(string)) {
 			seen = p.seen[tool] // a failed scrape must not erase the last real observation
 		}
 		p.mu.Unlock()
-		_ = p.q.UpdatePinSeen(context.Background(), gen.UpdatePinSeenParams{
+		if err := p.q.UpdatePinSeen(context.Background(), gen.UpdatePinSeenParams{
 			SeenVersion: seen, Status: st, Tool: tool,
-		})
+		}); err != nil {
+			slog.Warn("adapter pin persistence failed", "tool", tool, "err", err)
+		}
 		p.mu.Lock()
 		delete(p.probeBusy, tool)
 		if ver != "" {
@@ -163,6 +171,9 @@ var versionRe = regexp.MustCompile(`\d+\.\d+(?:\.\d+)?`)
 // resolvePinProbeExe applies host placement to pin-probe lookup: agents
 // install per-user, not necessarily on the daemon account's PATH.
 func resolvePinProbeExe(pl hostctx.Placement, tool string) string {
+	if pl.Nsenter {
+		return "" // direct container execution cannot prove the host tool version
+	}
 	return hostctx.LookupExeFor(pl, tool, cmdregistry.UserBinDirs())
 }
 

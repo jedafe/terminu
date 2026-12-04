@@ -8,6 +8,7 @@ package broker
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"regexp"
 	"strings"
@@ -133,7 +134,11 @@ func (b *Broker) Execute(ctx context.Context, op Op, fn func() error) error {
 // Audit appends the op + result — write failure fails the op (no silent
 // privileged actions, ADR-004).
 func (b *Broker) Audit(ctx context.Context, op Op, result string) error {
-	argv := strings.Join(redactArgv(op.Argv), " ")
+	// The TEXT column carries a canonical JSON array. Space-joining would
+	// destroy the very argument boundaries literal audit is meant to prove;
+	// clients/tests can parse the JSON while older rows remain plain text.
+	argvBytes, _ := json.Marshal(redactArgv(op.Argv))
+	argv := string(argvBytes)
 	var uid sql.NullInt64
 	actor := "anonymous"
 	if op.Actor != nil {
@@ -153,6 +158,7 @@ func (b *Broker) Audit(ctx context.Context, op Op, result string) error {
 // secretKeyRe matches argv tokens that conventionally carry credentials —
 // audit is forever; the secret itself never belongs in it.
 var secretKeyRe = regexp.MustCompile(`(?i)(token|secret|passwd|password|api[-_]?key|credential|auth)`)
+var envKeyRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 // redactArgv scrubs credential values before the audit row: --token X
 // keeps the flag but drops X; KEY=value assignments whose key matches
@@ -162,7 +168,11 @@ func redactArgv(argv []string) []string {
 	out := make([]string, len(argv))
 	copy(out, argv)
 	for i, a := range out {
-		if k, _, ok := strings.Cut(a, "="); ok && secretKeyRe.MatchString(k) {
+		if k, v, ok := strings.Cut(a, "="); ok && v != "" && (secretKeyRe.MatchString(k) || envKeyRe.MatchString(k)) {
+			// Environment assignments become literal argv because the spawn
+			// path uses env(1) to survive sudo. Any value may be sensitive;
+			// audit keeps structure/key identity but never trusts a heuristic
+			// to decide which values are secrets.
 			out[i] = k + "=[redacted]"
 			continue
 		}

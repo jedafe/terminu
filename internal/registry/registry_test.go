@@ -275,9 +275,11 @@ func TestDiscoverReadsStderrHelp(t *testing.T) {
 	}
 }
 
-// The help-argv chain falls through: a binary whose --help errors but
-// whose `help` subcommand emits a table still discovers.
-func TestDiscoverFallsBackToHelpSubcommand(t *testing.T) {
+// Fallback help argv forms are deliberately not executed: each brokered
+// probe must name one exact argv, so an unaudited -h/help fallback chain
+// would violate the execution contract. Tools without --help simply do
+// not auto-discover.
+func TestDiscoverDoesNotExecuteUnauditedHelpFallbacks(t *testing.T) {
 	ctx := context.Background()
 	bin := t.TempDir()
 	exe := filepath.Join(bin, "subcli")
@@ -302,8 +304,8 @@ exit 2
 	r := New(gen.New(d), t.TempDir(), hostctx.Placement{})
 
 	got, err := r.Discover(ctx, "subcli")
-	if err != nil || len(got) != 1 || got[0].ID != "subcli.run" {
-		t.Fatalf("help fallback: %v got=%v", err, got)
+	if err == nil || len(got) != 0 {
+		t.Fatalf("unaudited help fallback executed: err=%v got=%v", err, got)
 	}
 }
 

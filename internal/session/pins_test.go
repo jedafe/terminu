@@ -114,10 +114,10 @@ exit 1
 		t.Fatalf("iterate audit rows: %v", err)
 	}
 	want := [][3]string{
-		{tool + " --version", "started", "system"},
-		{tool + " --version", "error", "system"},
-		{tool + " version", "started", "system"},
-		{tool + " version", "ok", "system"},
+		{"[\"" + tool + "\",\"--version\"]", "started", "system"},
+		{"[\"" + tool + "\",\"--version\"]", "error", "system"},
+		{"[\"" + tool + "\",\"version\"]", "started", "system"},
+		{"[\"" + tool + "\",\"version\"]", "ok", "system"},
 	}
 	if len(got) != len(want) {
 		t.Fatalf("audit rows = %#v, want %#v", got, want)
