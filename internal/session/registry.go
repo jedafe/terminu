@@ -135,7 +135,7 @@ func (r *registry) promptInputsAllowed(ad adapter.Adapter) bool {
 		return false
 	}
 	pin := ad.Pin()
-	return pin.VerifiedAt != "" && r.m.pins.Status(pin.Tool) == adapter.PinVerified
+	return pin.InputVerifiedAt != "" && r.m.pins.Status(pin.Tool) == adapter.PinVerified
 }
 
 func stripPromptInputs(m *adapter.StateMatch) *adapter.StateMatch {

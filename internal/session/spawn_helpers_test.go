@@ -271,6 +271,13 @@ func TestStripPromptInputsRemovesOnlyMachineBytes(t *testing.T) {
 	}
 }
 
+type inputPinOverrideAdapter struct {
+	adapter.Adapter
+	pin adapter.AdapterPin
+}
+
+func (a inputPinOverrideAdapter) Pin() adapter.AdapterPin { return a.pin }
+
 func TestPromptInputsRequireVerifiedPinAndLiveVersion(t *testing.T) {
 	d, err := db.Open(context.Background(), filepath.Join(t.TempDir(), "t.db"))
 	if err != nil {
@@ -285,8 +292,14 @@ func TestPromptInputsRequireVerifiedPinAndLiveVersion(t *testing.T) {
 	m.pins.status["devin"] = adapter.PinVerified
 	m.pins.status["claude"] = adapter.PinVerified
 	m.pins.mu.Unlock()
-	if !m.reg.promptInputsAllowed(adapter.Devin()) {
-		t.Fatal("verified pinned devin input should be actionable")
+	verifiedInput := inputPinOverrideAdapter{Adapter: adapter.Devin(), pin: adapter.AdapterPin{
+		Tool: "devin", Constraint: ">=3000.15 <3000.16", InputVerifiedAt: "2026-12-04",
+	}}
+	if !m.reg.promptInputsAllowed(verifiedInput) {
+		t.Fatal("input-verified pinned devin should be actionable")
+	}
+	if m.reg.promptInputsAllowed(adapter.Devin()) {
+		t.Fatal("output-fixture verification alone must not enable machine input")
 	}
 	if m.reg.promptInputsAllowed(adapter.Claude()) {
 		t.Fatal("claude has no fixture/input verification date and must stay informational")

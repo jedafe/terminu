@@ -45,12 +45,16 @@ type SessionCtx struct {
 
 // AdapterPin is a version fingerprint (UI: "patterns: devin-cli ≥1.x,
 // verified <date>"). Constraint is the declared coverage range.
+// VerifiedAt covers output/state fixture replay only. InputVerifiedAt is
+// deliberately separate: machine prompt bytes may be emitted only when an
+// input-event capture or live PTY proof has verified actuation semantics.
 type AdapterPin struct {
-	Tool        string `json:"tool"`                   // e.g. "devin"
-	Constraint  string `json:"constraint"`             // e.g. ">=1.0 <2.0"
-	VerifiedAt  string `json:"verified_at"`            // ISO date of last fixture verification
-	Status      string `json:"status"`                 // verified | unverified | unknown (live badge)
-	SeenVersion string `json:"seen_version,omitempty"` // last probed binary version
+	Tool            string `json:"tool"`                        // e.g. "devin"
+	Constraint      string `json:"constraint"`                  // e.g. ">=1.0 <2.0"
+	VerifiedAt      string `json:"verified_at"`                 // ISO date of last output fixture verification
+	InputVerifiedAt string `json:"input_verified_at,omitempty"` // ISO date of exact input proof
+	Status          string `json:"status"`                      // verified | unverified | unknown (live badge)
+	SeenVersion     string `json:"seen_version,omitempty"`      // last probed binary version
 }
 
 // StateMatch is a Detect() result: classified state + extraction.
