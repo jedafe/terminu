@@ -6,6 +6,7 @@ package server
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/jedafe/terminu/internal/auth"
 	"github.com/jedafe/terminu/internal/broker"
+	"github.com/jedafe/terminu/internal/db/gen"
 	"github.com/jedafe/terminu/internal/hostctx"
 	"github.com/jedafe/terminu/internal/registry"
 	"github.com/jedafe/terminu/internal/session"
@@ -80,6 +82,23 @@ func (s *Server) sessionHome() string {
 	return s.cfg.HostPlacement().Home()
 }
 
+// persistAuditFailureAlert makes asynchronous audit loss visible beyond the
+// process log: a real alert row survives reconnects, then the alert event
+// tells connected clients to refresh.
+func (s *Server) persistAuditFailureAlert(sessionID, process string) {
+	if s.q == nil || s.bus == nil {
+		return
+	}
+	if err := s.q.CreateAlert(context.Background(), gen.CreateAlertParams{
+		SessionID: sessionID, Level: "warn", Transition: "audit_write_failed",
+		Process: process, Kind: sql.NullString{}, Confidence: sql.NullString{},
+	}); err != nil {
+		slog.Warn("audit failure alert insert", "session", sessionID, "err", err)
+		return
+	}
+	s.bus.Pub(session.Event{Type: "alert", SessionID: sessionID, Level: "warn", Transition: "audit_write_failed"})
+}
+
 // slashDetect is the Manager's SetSlashDetect hook — gate events drive
 // it (a rendered /-menu lands here within seconds, not on the next
 // palette open). Same pipeline as the context route: screen
@@ -97,7 +116,7 @@ func (s *Server) slashDetect(sessionID, app, cwd string, lines []string) {
 		// ADR-004 chokepoint: check → probe → audit in one call. Probe
 		// failure degrades to screen/dir evidence; audit failure is never
 		// silent even though there is no HTTP caller here to receive a 500.
-		if s.br.Check(op) == nil && s.probeDue(app) {
+		if path != "" && s.br.Check(op) == nil && s.probeDue(app) {
 			if err := s.br.Execute(context.Background(), op, func() error {
 				probed, perr := s.reg.ProbeSlashResolved(context.Background(), app, path, cwd)
 				for name, desc := range probed {
@@ -108,6 +127,7 @@ func (s *Server) slashDetect(sessionID, app, cwd string, lines []string) {
 				return perr
 			}); broker.IsAuditError(err) {
 				slog.Error("slash probe audit write failed", "app", app, "err", err)
+				s.persistAuditFailureAlert(sessionID, app)
 			}
 		}
 	}
@@ -247,7 +267,7 @@ func (s *Server) commandContext(w http.ResponseWriter, r *http.Request) {
 		// discovery. Reserve only after the policy precheck so denial does not
 		// consume the dedup window, then run the scrape inside the broker's
 		// check→execute→audit chokepoint.
-		if s.br.Check(op) == nil && s.reg.ReserveDiscovery(exe) {
+		if path != "" && s.br.Check(op) == nil && s.reg.ReserveDiscovery(exe) {
 			var dms []*registry.Manifest
 			derr := s.br.Execute(r.Context(), op, func() error {
 				var err error
@@ -293,7 +313,7 @@ func (s *Server) commandContext(w http.ResponseWriter, r *http.Request) {
 			// The client-fetch path shares the gate path's throttle — otherwise
 			// polling the context route is an authenticated subprocess-execution
 			// amplifier even though every execution is brokered/audited.
-			if s.br.Check(op) == nil && s.probeDue(detectApp) {
+			if path != "" && s.br.Check(op) == nil && s.probeDue(detectApp) {
 				perr := s.br.Execute(r.Context(), op, func() error {
 					probed, err := s.reg.ProbeSlashResolved(r.Context(), detectApp, path, cwd)
 					for name, desc := range probed {
@@ -354,6 +374,10 @@ func (s *Server) discovered(w http.ResponseWriter, r *http.Request) {
 	}
 	p := principal(r)
 	path := s.reg.ResolveExe(exe)
+	if path == "" {
+		writeErr(w, 502, "provider_unavailable", "could not resolve "+exe)
+		return
+	}
 	op := broker.Op{
 		Actor: p, Action: "command.discover", Target: "local",
 		Argv: []string{path, "--help"}, Risk: broker.RiskControlled,
