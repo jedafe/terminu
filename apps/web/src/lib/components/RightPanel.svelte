@@ -26,6 +26,10 @@
 		const bytes = promptOptionBytes(o, get(promptTapMode));
 		if (!bytes) return;
 		onsendinput?.(sessionId, bytes);
+		// Answered is answered — the card's job is done. Clearing the
+		// shared store also drops the terminal overlay's copy through its
+		// clear subscription; a genuinely new detection re-raises both.
+		prompts.update((m) => ({ ...m, [sessionId]: null }));
 	}
 
 	let sess = $derived(sessionOf(sessionId));

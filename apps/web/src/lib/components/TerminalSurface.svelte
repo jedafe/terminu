@@ -5,7 +5,7 @@
 	import { get } from 'svelte/store';
 	import type { Terminal, FitAddon } from 'ghostty-web';
 	import { SessionClient, type PromptFrame, type PromptOption } from '$lib/ws';
-	import { touchMode, kbdMods, promptTapMode } from '$lib/stores';
+	import { touchMode, kbdMods, promptTapMode, prompts } from '$lib/stores';
 	import { loadGhostty } from '$lib/ghostty';
 	import { GHOSTTY_DISPOSE_CLEANUP } from '$lib/ghostty-cleanup';
 	import { OscOutputProcessor } from '$lib/osc-output';
@@ -1149,6 +1149,17 @@
 	// answer to send. Insert mode strips one trailing carriage return,
 	// leaving navigation/text keystrokes in the target line editor while
 	// the operator retains the final commit.
+	// The card dismisses once the operator acts on it — a tap answers the
+	// prompt, so the overlay's job is done. If the answer never lands the
+	// terminal itself still shows the prompt; a genuinely new detection
+	// re-raises the card through the normal frame path. The store is the
+	// shared clear channel so the right panel's card clears in step.
+	function dismissPrompt() {
+		if (prompt === null) return;
+		prompt = null;
+		onpromptclear?.();
+	}
+
 	function answerPrompt(o: PromptOption) {
 		const mode = get(promptTapMode);
 		const bytes = promptOptionBytes(o, mode);
@@ -1157,12 +1168,22 @@
 			return;
 		}
 		send(bytes);
+		dismissPrompt();
 		if (mode === 'insert' && !promptOptionDefersCommit(o)) {
 			toast('immediate answer sent');
 		} else {
 			toast(mode === 'send' ? 'answer sent' : 'answer inserted — press Enter to confirm');
 		}
 	}
+
+	// A clear that originates outside this pane — the right panel's card
+	// answering the same prompt — arrives through the shared store. Only
+	// external clears propagate this way; undefined means no prompt was
+	// ever published for the session, null means dismissed/cleared.
+	$effect(() => {
+		if (($prompts[sessionId] ?? undefined) === null && prompt !== null) prompt = null;
+	});
+
 	function setPromptTapMode(mode: 'send' | 'insert') {
 		promptTapMode.set(mode);
 	}
@@ -1222,7 +1243,7 @@
 		<div class="poverlay">
 			<div class="ptitle">
 				{prompt.title}
-				<button class="px" aria-label="dismiss" onclick={() => (prompt = null)}>✕</button>
+				<button class="px" aria-label="dismiss" onclick={dismissPrompt}>✕</button>
 			</div>
 			{#if (prompt.options?.length ?? 0) > 0}
 				<div class="prow">
