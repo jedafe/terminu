@@ -8,8 +8,8 @@ import (
 
 // Ref: .teos/specs/adapter-design.md §7/§8 — curated tool adapters.
 // The 1.0/0.x fixture set is hypothesis transcripts (the §7 tables);
-// devin/3000.15.14 is a real capture set and carries the adapter's
-// VerifiedAt pin.
+// devin/3000.15.14 and devin/3000.16.16 are real capture sets and carry
+// the adapter's VerifiedAt pin; live PTY proofs carry InputVerifiedAt.
 
 func assertOptionInputs(t *testing.T, opts []PromptOption, want []string) {
 	t.Helper()
