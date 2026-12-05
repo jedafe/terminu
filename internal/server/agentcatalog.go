@@ -68,14 +68,14 @@ type catalogEntryOut struct {
 }
 
 func (s *Server) loadAgentCatalog() ([]*agentcatalog.Entry, error) {
-	s.agentsOnce.Do(func() {
-		path := ""
-		if s.cfg != nil {
-			path = s.cfg.AgentsCatalog
-		}
-		s.agents, s.agentsErr = agentcatalog.Load(path)
-	})
-	return s.agents, s.agentsErr
+	// The catalog is small local YAML. Loading per request keeps operator
+	// overlay fixes/additions live and prevents a transient invalid file from
+	// wedging the gallery until daemon restart.
+	path := ""
+	if s.cfg != nil {
+		path = s.cfg.AgentsCatalog
+	}
+	return agentcatalog.Load(path)
 }
 
 func (s *Server) galleryEnabled() bool {
@@ -286,8 +286,49 @@ func ollamaModelInstalled(home, model string) bool {
 	if i := strings.LastIndex(name, "/"); i >= 0 {
 		owner, name = name[:i], name[i+1:]
 	}
-	_, err := os.Stat(filepath.Join(home, ".ollama", "models", "manifests", "registry.ollama.ai", owner, name, tag))
-	return err == nil
+	rel := filepath.Join("models", "manifests", "registry.ollama.ai", owner, name, tag)
+	roots := []string{}
+	if home != "" {
+		roots = append(roots, filepath.Join(home, ".ollama"))
+	}
+	// The common Linux service install stores models under the service
+	// account, not the terminal user's home.
+	roots = append(roots, "/usr/share/ollama/.ollama", "/var/lib/ollama/.ollama")
+	for _, root := range roots {
+		if _, err := os.Stat(filepath.Join(root, rel)); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func ollamaModelRoot(home string) string {
+	for _, root := range []string{filepath.Join(home, ".ollama"), "/usr/share/ollama/.ollama", "/var/lib/ollama/.ollama"} {
+		if home == "" && root == filepath.Join(home, ".ollama") {
+			continue
+		}
+		if st, err := os.Stat(filepath.Join(root, "models")); err == nil && st.IsDir() {
+			return root
+		}
+	}
+	if home != "" {
+		return filepath.Join(home, ".ollama")
+	}
+	return ""
+}
+
+func modelStoragePath(s *Server, e *agentcatalog.Entry) string {
+	if s.cfg == nil {
+		return ""
+	}
+	home := s.cfg.HostPlacement().Home()
+	if e.Runtime == "ollama" {
+		return ollamaModelRoot(home)
+	}
+	if e.Runtime == "lmstudio" {
+		return filepath.Join(home, ".lmstudio", "models")
+	}
+	return home
 }
 
 func lmStudioModelInstalled(home, model string) bool {
@@ -393,11 +434,6 @@ func (s *Server) catalogView(r *http.Request) ([]catalogEntryOut, error) {
 	}
 	byID := catalogEntryIndex(entries)
 	freeGB := -1.0
-	if s.cfg != nil && !s.cfg.HostPlacement().Nsenter {
-		if free, ok := diskFreeGB(s.cfg.HostPlacement().Home()); ok {
-			freeGB = free
-		}
-	}
 	out := make([]catalogEntryOut, 0, len(entries))
 	for _, e := range entries {
 		installed := false
@@ -419,16 +455,22 @@ func (s *Server) catalogView(r *http.Request) ([]catalogEntryOut, error) {
 				}
 			}
 		}
+		entryFreeGB := freeGB
+		if e.Kind == "model" && s.cfg != nil && !s.cfg.HostPlacement().Nsenter {
+			if free, ok := diskFreeGB(modelStoragePath(s, e)); ok {
+				entryFreeGB = free
+			}
+		}
 		row := catalogEntryOut{
 			ID: e.ID, Kind: e.Kind, Name: e.Name, Tool: e.Tool,
 			Publisher: e.Publisher, Description: e.Description,
 			Executables: e.Executables, Runtime: e.Runtime, Model: e.Model,
 			Size: e.Size, License: e.License, Requirements: e.Requirements, MinFreeGB: e.MinFreeGB, ReviewedAt: e.ReviewedAt, Logo: e.Logo, Links: e.Links, Launch: e.Launch,
 			Source: e.Source, Installed: installed, Running: entryRunning(e, sessions, agentTools),
-			RuntimeInstalled: runtimeInstalled, ModelInstalled: modelInstalledOnDisk(s, e), DiskFreeGB: max(freeGB, 0), Unverified: s.cfg != nil && s.cfg.HostPlacement().Nsenter, ProfileID: profileForEntry(profiles, e), Executable: exeFound,
+			RuntimeInstalled: runtimeInstalled, ModelInstalled: modelInstalledOnDisk(s, e), DiskFreeGB: max(entryFreeGB, 0), Unverified: s.cfg != nil && s.cfg.HostPlacement().Nsenter, ProfileID: profileForEntry(profiles, e), Executable: exeFound,
 		}
 		for _, m := range e.Install {
-			avail, reason := methodAvailability(s, e, m, inventory, runtimeInstalled, freeGB)
+			avail, reason := methodAvailability(s, e, m, inventory, runtimeInstalled, entryFreeGB)
 			row.Install = append(row.Install, catalogMethodOut{
 				ID: m.ID, Label: m.Label, Argv: m.Argv, Copy: m.Copy,
 				Notes: m.Notes, Platforms: m.Platforms, Mutable: m.Mutable,
@@ -724,7 +766,7 @@ func (s *Server) installCatalogEntry(w http.ResponseWriter, r *http.Request) {
 	if e.Kind == "model" && e.MinFreeGB > 0 && (s.cfg == nil || !s.cfg.HostPlacement().Nsenter) {
 		home := ""
 		if s.cfg != nil {
-			home = s.cfg.HostPlacement().Home()
+			home = modelStoragePath(s, e)
 		}
 		if free, ok := diskFreeGB(home); ok && free < float64(e.MinFreeGB) {
 			writeErr(w, 409, "install_method_unavailable", "insufficient disk space for model download")

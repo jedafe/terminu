@@ -184,7 +184,7 @@
 										{#if e.min_free_gb}
 											<div class="gmeta">needs ≥{e.min_free_gb} GB free{#if e.disk_free_gb} · {e.disk_free_gb.toFixed(1)} GB available{/if}</div>
 										{/if}
-										{#if e.reviewed_at}<div class="gmeta">catalog reviewed {e.reviewed_at}</div>{/if}
+										{#if e.reviewed_at}<div class="gmeta">recipe reviewed {e.reviewed_at}</div>{/if}
 								</div>
 							</div>
 

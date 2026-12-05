@@ -70,7 +70,9 @@ func New(cfg *config.Config, q *gen.Queries, a *auth.Service, b *broker.Broker, 
 	m.SetSlashDetect(s.slashDetect)
 	m.SetBroker(b)
 	s.routes()
-	go s.watchCatalogInstallExits()
+	if s.galleryEnabled() {
+		go s.watchCatalogInstallExits()
+	}
 	return s
 }
 
@@ -81,7 +83,7 @@ func New(cfg *config.Config, q *gen.Queries, a *auth.Service, b *broker.Broker, 
 func (s *Server) watchCatalogInstallExits() {
 	ch := s.bus.Sub()
 	for ev := range ch {
-		if ev.Type == "session.exited" && ev.Session != nil && strings.HasPrefix(ev.Session.Name, catalogInstallPrefix) {
+		if ev.Type == "session.exited" && ev.Session != nil && strings.HasPrefix(ev.Session.Name, catalogInstallPrefix) && (ev.Session.ExitCode == nil || *ev.Session.ExitCode == 0) {
 			s.reg.RefreshApps()
 			s.invalidateModelScan()
 		}
