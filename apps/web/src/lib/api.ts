@@ -58,6 +58,19 @@ export const api = {
 	// §04 apps modal — the installed-CLI inventory (PATH ∪ registry
 	// applications); refreshed at boot + periodically server-side.
 	apps: () => req<AppsResult>('/api/apps'),
+	// §13 agent bootstrap gallery — backend-owned catalog merged with
+	// installed/running/profile status. Mutations return visible sessions.
+	agentCatalog: () => req<AgentCatalogResult>('/api/agent-catalog'),
+	launchCatalogEntry: (id: string, o: { variant?: string; resume?: boolean; cols?: number; rows?: number } = {}) =>
+		req<CatalogLaunchResult>(`/api/agent-catalog/${encodeURIComponent(id)}/launch`, {
+			method: 'POST',
+			body: JSON.stringify(o)
+		}),
+	installCatalogEntry: (id: string, method: string, o: { cols?: number; rows?: number } = {}) =>
+		req<CatalogInstallResult>(`/api/agent-catalog/${encodeURIComponent(id)}/install`, {
+			method: 'POST',
+			body: JSON.stringify({ method, ...o })
+		}),
 	command: (id: string) => req<CommandManifest>(`/api/commands/${encodeURIComponent(id)}`),
 	commandContext: (id: string) =>
 		req<ContextResult>(`/api/commands/context/${id}`),
@@ -240,6 +253,79 @@ export interface CommandParam {
 	options?: string[];
 	default?: unknown;
 	description?: string;
+}
+
+
+// ---------- §13 agent bootstrap gallery ----------
+
+export interface AgentLogo {
+	src?: string;
+	alt?: string;
+	fallback?: string;
+	color?: string;
+}
+export interface AgentLinks {
+	homepage?: string;
+	docs?: string;
+	signup?: string;
+	affiliate?: string;
+}
+export interface AgentLaunchSpec {
+	argv: string[];
+	env?: Record<string, string>;
+	cwd?: string;
+	resume_cmd?: string[];
+	shell?: string;
+	variants?: ProfileVariant[];
+}
+export interface AgentInstallMethod {
+	id: string;
+	label: string;
+	argv?: string[];
+	copy?: string;
+	notes?: string;
+	platforms?: string[];
+	available: boolean;
+	reason?: string;
+}
+export interface AgentCatalogEntry {
+	id: string;
+	kind: 'agent' | 'runtime' | 'model' | string;
+	name: string;
+	tool?: string;
+	publisher?: string;
+	description?: string;
+	executables?: string[];
+	runtime?: string;
+	model?: string;
+	size?: string;
+	logo: AgentLogo;
+	links: AgentLinks;
+	launch: AgentLaunchSpec;
+	install: AgentInstallMethod[];
+	source: string;
+	installed: boolean;
+	running: boolean;
+	runtime_installed?: boolean;
+	profile_id?: number;
+	executable?: string;
+}
+export interface AgentCatalogResult {
+	enabled: boolean;
+	entries: AgentCatalogEntry[];
+	count?: number;
+}
+export interface CatalogLaunchResult {
+	session: Session;
+	profile_id: number;
+	created_profile: boolean;
+	argv: string[];
+}
+export interface CatalogInstallResult {
+	session: Session;
+	entry_id: string;
+	method: string;
+	argv: string[];
 }
 
 // ---------- §05 launch profiles ----------

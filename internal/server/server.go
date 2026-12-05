@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/jedafe/terminu/internal/agentcatalog"
 	"github.com/jedafe/terminu/internal/auth"
 	"github.com/jedafe/terminu/internal/broker"
 	"github.com/jedafe/terminu/internal/config"
@@ -33,6 +34,10 @@ type Server struct {
 	bus  *session.EventBus
 	reg  *registry.Registry
 	mux  *http.ServeMux
+
+	agentsOnce sync.Once
+	agents     []*agentcatalog.Entry
+	agentsErr  error
 
 	throttle loginThrottle
 
@@ -62,7 +67,21 @@ func New(cfg *config.Config, q *gen.Queries, a *auth.Service, b *broker.Broker, 
 	m.SetSlashDetect(s.slashDetect)
 	m.SetBroker(b)
 	s.routes()
+	go s.watchCatalogInstallExits()
 	return s
+}
+
+// watchCatalogInstallExits refreshes the executable inventory when a
+// gallery-install terminal exits. The scan is passive local truth — the
+// install itself already ran visibly through the broker; this merely keeps
+// the next catalog view from waiting for the periodic scanner.
+func (s *Server) watchCatalogInstallExits() {
+	ch := s.bus.Sub()
+	for ev := range ch {
+		if ev.Type == "session.exited" && ev.Session != nil && strings.HasPrefix(ev.Session.Name, catalogInstallPrefix) {
+			s.reg.RefreshApps()
+		}
+	}
 }
 
 func (s *Server) Handler() http.Handler { return s.rateLimitMiddleware(s.originMiddleware(s.mux)) }
@@ -167,6 +186,9 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("DELETE /api/sessions/{id}/log", s.requireAuth(s.purgeLog))
 	s.mux.HandleFunc("GET /api/sessions/{id}/scrollback", s.requireAuth(s.scrollback))
 	s.mux.HandleFunc("GET /api/agents", s.requireAuth(s.listAgents))
+	s.mux.HandleFunc("GET /api/agent-catalog", s.requireAuth(s.agentCatalog))
+	s.mux.HandleFunc("POST /api/agent-catalog/{id}/launch", s.requireAuth(s.launchCatalogEntry))
+	s.mux.HandleFunc("POST /api/agent-catalog/{id}/install", s.requireAuth(s.installCatalogEntry))
 	s.mux.HandleFunc("GET /api/agents/{id}/prompt", s.requireAuth(s.agentPrompt))
 	s.mux.HandleFunc("GET /api/agents/profiles", s.requireAuth(s.listProfiles))
 	s.mux.HandleFunc("POST /api/agents/profiles", s.requireAuth(s.createProfile))

@@ -1,0 +1,472 @@
+<!-- Ref: .teos/sections/13-agent-bootstrap-gallery.md — curated agent/runtime/model gallery. -->
+<script lang="ts">
+	import { api, ApiError, type AgentCatalogEntry, type AgentInstallMethod, type Session } from '$lib/api';
+
+	let {
+		onopen,
+		onclose
+	}: {
+		onopen: (s: Session) => void;
+		onclose: () => void;
+	} = $props();
+
+	let entries = $state<AgentCatalogEntry[]>([]);
+	let enabled = $state(true);
+	let loading = $state(true);
+	let err = $state('');
+	let notice = $state('');
+	let q = $state('');
+	let busy = $state('');
+
+	async function load() {
+		loading = true;
+		err = '';
+		try {
+			const res = await api.agentCatalog();
+			enabled = res.enabled;
+			entries = res.entries ?? [];
+		} catch (e) {
+			err = e instanceof ApiError ? e.message : 'failed to load agent gallery';
+		} finally {
+			loading = false;
+		}
+	}
+	void load();
+
+	const kindOrder = ['agent', 'runtime', 'model'];
+	const kindLabels: Record<string, string> = {
+		agent: 'agents',
+		runtime: 'local runtimes',
+		model: 'model recipes'
+	};
+	function matches(e: AgentCatalogEntry) {
+		const needle = q.trim().toLowerCase();
+		if (!needle) return true;
+		return [e.name, e.publisher, e.description, e.tool, e.runtime, e.model]
+			.filter(Boolean)
+			.some((v) => String(v).toLowerCase().includes(needle));
+	}
+	let groups = $derived(
+		kindOrder
+			.map((kind) => ({ kind, label: kindLabels[kind], rows: entries.filter((e) => e.kind === kind && matches(e)) }))
+			.filter((g) => g.rows.length > 0)
+	);
+
+	function status(e: AgentCatalogEntry) {
+		if (e.running) return 'running';
+		if (e.kind === 'model') return e.runtime_installed ? 'runtime ready' : 'runtime missing';
+		return e.installed ? 'installed' : 'not installed';
+	}
+	function canLaunch(e: AgentCatalogEntry) {
+		if (!e.launch?.argv?.length && !e.launch?.shell) return false;
+		return e.kind === 'model' ? !!e.runtime_installed : e.installed;
+	}
+	function shellQuote(x: string) {
+		return /^[a-zA-Z0-9_@%+=:,./-]+$/.test(x) ? x : `'${x.replaceAll("'", `'\\''`)}'`;
+	}
+	function argvText(argv?: string[]) {
+		return (argv ?? []).map(shellQuote).join(' ');
+	}
+	function methodKey(e: AgentCatalogEntry, m: AgentInstallMethod) {
+		return `install:${e.id}:${m.id}`;
+	}
+	function errText(e: unknown, fallback: string) {
+		return e instanceof ApiError ? e.message : fallback;
+	}
+
+	async function launch(e: AgentCatalogEntry) {
+		if (busy) return;
+		busy = `launch:${e.id}`;
+		err = notice = '';
+		try {
+			const res = await api.launchCatalogEntry(e.id, { cols: 120, rows: 30 });
+			onopen(res.session);
+			onclose();
+		} catch (ex) {
+			err = errText(ex, `failed to launch ${e.name}`);
+		} finally {
+			busy = '';
+		}
+	}
+
+	async function install(e: AgentCatalogEntry, m: AgentInstallMethod) {
+		if (busy || !m.argv?.length) return;
+		busy = methodKey(e, m);
+		err = notice = '';
+		try {
+			const res = await api.installCatalogEntry(e.id, m.id, { cols: 120, rows: 30 });
+			onopen(res.session);
+			onclose();
+		} catch (ex) {
+			err = errText(ex, `failed to start ${m.label} for ${e.name}`);
+		} finally {
+			busy = '';
+		}
+	}
+
+	async function copyInstall(m: AgentInstallMethod) {
+		try {
+			await navigator.clipboard.writeText(m.copy ?? '');
+			notice = 'install command copied — inspect it, then paste it into a terminal';
+			err = '';
+		} catch {
+			err = 'clipboard copy failed';
+		}
+	}
+</script>
+
+<!-- svelte-ignore a11y_no_static_element_interactions — backdrop only -->
+<div class="gback" onclick={onclose} onkeydown={(e) => e.key === 'Escape' && onclose()}></div>
+<div class="gmodal" role="dialog" aria-modal="true" aria-label="agent gallery">
+	<div class="ghead">
+		<span class="gglyph">✦</span>
+		<input class="gq" placeholder="agents, runtimes, models…" bind:value={q} autocomplete="off" spellcheck="false" />
+		<button class="gicon" aria-label="refresh" title="refresh" onclick={load}>⟳</button>
+		<button class="gicon" aria-label="close" onclick={onclose}>✕</button>
+	</div>
+
+	<div class="gbody">
+		{#if loading}
+			<div class="gempty">loading gallery…</div>
+		{:else if !enabled}
+			<div class="gempty">agent gallery is disabled — set TU_AGENTS_ENABLED=true</div>
+		{:else if entries.length === 0 && !err}
+			<div class="gempty">catalog is empty</div>
+		{:else}
+			{#each groups as g (g.kind)}
+				<div class="ggroup">{g.label}</div>
+				<div class="ggrid">
+					{#each g.rows as e (e.id)}
+						<article class="gcard" class:missing={!canLaunch(e) && e.kind !== 'runtime'}>
+							<div class="gmain">
+								<div class="glogo" style:--brand={e.logo.color || '#6b7280'}>
+									<span>{e.logo.fallback || e.name.slice(0, 1)}</span>
+									{#if e.logo.src}
+										<img
+											src={e.logo.src}
+											alt={e.logo.alt || `${e.name} logo`}
+											loading="lazy"
+											onerror={(ev) => ((ev.currentTarget as HTMLImageElement).style.display = 'none')}
+										/>
+									{/if}
+								</div>
+								<div class="gtext">
+									<div class="gtitle">
+										<h3>{e.name}</h3>
+										<span class="gstatus" class:live={e.running} class:ready={e.installed || e.runtime_installed}>{status(e)}</span>
+										{#if e.profile_id}<span class="gtag">profile</span>{/if}
+									</div>
+									{#if e.publisher}<div class="gpub">{e.publisher}{#if e.size} · {e.size}{/if}</div>{/if}
+									{#if e.description}<p>{e.description}</p>{/if}
+								</div>
+							</div>
+
+							<div class="gactions">
+								{#if e.launch?.argv?.length || e.launch?.shell}
+									<button class="gbtn primary" disabled={!canLaunch(e) || busy !== ''} title={canLaunch(e) ? argvText(e.launch.argv) : 'not installed on this host'} onclick={() => launch(e)}>
+										{busy === `launch:${e.id}` ? 'opening…' : e.installed || e.kind === 'model' ? 'open' : 'not installed'}
+									</button>
+								{/if}
+								{#each e.install as m (m.id)}
+									{#if m.argv?.length}
+										<button
+											class="gbtn"
+											disabled={!m.available || busy !== ''}
+											title={m.available ? `${argvText(m.argv)}${m.notes ? ` — ${m.notes}` : ''}` : m.reason || 'unavailable'}
+											onclick={() => install(e, m)}
+										>
+											{busy === methodKey(e, m) ? 'starting…' : m.label}
+										</button>
+									{:else if m.copy}
+										<button class="gbtn copy" title={m.notes || m.copy} onclick={() => copyInstall(m)}>copy installer</button>
+									{/if}
+								{/each}
+							</div>
+
+							<div class="gcmds">
+								{#each e.install as m (m.id)}
+									{#if m.argv?.length}
+										<code>{m.label}: {argvText(m.argv)}</code>
+									{:else if m.copy}
+										<code>{m.label}: {m.copy}</code>
+									{/if}
+								{/each}
+							</div>
+
+							{#if e.links.homepage || e.links.docs || e.links.signup || e.links.affiliate}
+								<div class="glinks">
+									{#if e.links.homepage}<a href={e.links.homepage} target="_blank" rel="noreferrer noopener">home</a>{/if}
+									{#if e.links.docs}<a href={e.links.docs} target="_blank" rel="noreferrer noopener">docs</a>{/if}
+									{#if e.links.signup}<a href={e.links.signup} target="_blank" rel="noreferrer noopener">sign up</a>{/if}
+									{#if e.links.affiliate}
+										<a class="aff" href={e.links.affiliate} target="_blank" rel="noreferrer noopener sponsored">sign up · affiliate</a>
+									{/if}
+								</div>
+							{/if}
+							{#if e.links.affiliate}<div class="gdisc">affiliate link disclosed — ordering is not paid placement</div>{/if}
+						</article>
+					{/each}
+				</div>
+			{/each}
+		{/if}
+		{#if notice}<div class="gnotice">{notice}</div>{/if}
+		{#if err}<div class="gerr">{err}</div>{/if}
+	</div>
+	<div class="gfoot">visible-terminal installs only · shell pipelines are copy-only · esc close</div>
+</div>
+
+<style>
+	.gback {
+		position: fixed;
+		inset: 0;
+		z-index: 44;
+		background: #060a10cc;
+	}
+	.gmodal {
+		position: fixed;
+		top: calc(58px + env(safe-area-inset-top, 0px));
+		left: 50%;
+		transform: translateX(-50%);
+		z-index: 45;
+		width: min(980px, 94vw);
+		max-height: min(82vh, 780px);
+		display: flex;
+		flex-direction: column;
+		background: #0d1117;
+		border: 1px solid #22304a;
+		border-radius: 12px;
+		box-shadow: 0 16px 48px #000d;
+		overflow: hidden;
+	}
+	.ghead {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+		padding: 10px 12px;
+		border-bottom: 1px solid #141b26;
+	}
+	.gglyph {
+		color: #7c3aed;
+		font: 16px ui-monospace, monospace;
+	}
+	.gq {
+		flex: 1;
+		min-width: 0;
+		border: 0;
+		background: none;
+		color: #e6f2ff;
+		font: 14px ui-monospace, monospace;
+		outline: none;
+	}
+	.gicon {
+		border: 0;
+		background: none;
+		color: #4a5568;
+		font: 14px ui-monospace, monospace;
+		cursor: pointer;
+		padding: 4px;
+	}
+	.gicon:hover {
+		color: #e6f2ff;
+	}
+	.gbody {
+		flex: 1;
+		min-height: 0;
+		overflow-y: auto;
+		overscroll-behavior: contain;
+		padding: 6px 12px 12px;
+	}
+	.ggroup {
+		padding: 12px 2px 7px;
+		font: 10px ui-monospace, monospace;
+		letter-spacing: 0.12em;
+		text-transform: uppercase;
+		color: #4a5568;
+	}
+	.ggrid {
+		display: grid;
+		grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+		gap: 10px;
+	}
+	.gcard {
+		display: flex;
+		flex-direction: column;
+		gap: 10px;
+		min-width: 0;
+		padding: 12px;
+		border: 1px solid #1b2638;
+		border-radius: 10px;
+		background: #101724;
+	}
+	.gcard.missing {
+		border-style: dashed;
+	}
+	.gmain {
+		display: flex;
+		gap: 11px;
+		min-width: 0;
+	}
+	.glogo {
+		position: relative;
+		flex: 0 0 auto;
+		width: 46px;
+		height: 46px;
+		display: grid;
+		place-items: center;
+		border: 1px solid var(--brand);
+		border-radius: 11px;
+		background: color-mix(in srgb, var(--brand) 15%, #0d1117);
+		color: var(--brand);
+		font: 700 18px ui-monospace, monospace;
+		overflow: hidden;
+	}
+	.glogo img {
+		position: absolute;
+		inset: 0;
+		width: 100%;
+		height: 100%;
+		object-fit: cover;
+		background: #0d1117;
+	}
+	.gtext {
+		min-width: 0;
+		flex: 1;
+	}
+	.gtitle {
+		display: flex;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: 6px;
+	}
+	h3 {
+		margin: 0;
+		color: #e6f2ff;
+		font: 600 14px ui-monospace, monospace;
+	}
+	.gstatus,
+	.gtag {
+		padding: 2px 5px;
+		border-radius: 5px;
+		background: #1b2638;
+		color: #789;
+		font: 9px ui-monospace, monospace;
+		text-transform: uppercase;
+		letter-spacing: 0.06em;
+	}
+	.gstatus.ready {
+		color: #37c8ab;
+	}
+	.gstatus.live {
+		color: #f4bf4f;
+	}
+	.gpub {
+		margin-top: 2px;
+		color: #607083;
+		font: 10px ui-monospace, monospace;
+	}
+	p {
+		margin: 7px 0 0;
+		color: #9ab;
+		font: 12px/1.4 ui-monospace, monospace;
+	}
+	.gactions {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 6px;
+	}
+	.gbtn {
+		border: 1px solid #22304a;
+		border-radius: 6px;
+		background: #16203a;
+		color: #bfdbfe;
+		font: 11px ui-monospace, monospace;
+		padding: 6px 8px;
+		cursor: pointer;
+	}
+	.gbtn.primary {
+		background: #123d38;
+		border-color: #1c6b5d;
+		color: #8ff5dc;
+	}
+	.gbtn.copy {
+		color: #d8b4fe;
+	}
+	.gbtn:hover:not(:disabled) {
+		filter: brightness(1.18);
+	}
+	.gbtn:disabled {
+		opacity: 0.42;
+		cursor: not-allowed;
+	}
+
+	.gcmds {
+		display: flex;
+		flex-direction: column;
+		gap: 4px;
+		min-width: 0;
+	}
+	.gcmds code {
+		display: block;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+		color: #607083;
+		font: 9px ui-monospace, monospace;
+	}
+	.glinks {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 9px;
+		font: 10px ui-monospace, monospace;
+	}
+	.glinks a {
+		color: #60a5fa;
+		text-decoration: none;
+	}
+	.glinks a:hover {
+		text-decoration: underline;
+	}
+	.glinks a.aff {
+		color: #f4bf4f;
+	}
+	.gdisc {
+		margin-top: -5px;
+		color: #6f5b2d;
+		font: 9px ui-monospace, monospace;
+	}
+	.gempty,
+	.gnotice,
+	.gerr {
+		margin: 14px 4px;
+		padding: 12px;
+		border-radius: 8px;
+		font: 12px ui-monospace, monospace;
+	}
+	.gempty {
+		color: #789;
+		border: 1px dashed #22304a;
+	}
+	.gnotice {
+		color: #37c8ab;
+		background: #0d2925;
+	}
+	.gerr {
+		color: #ff9f9f;
+		background: #341417;
+	}
+	.gfoot {
+		padding: 7px 12px;
+		border-top: 1px solid #141b26;
+		color: #4a5568;
+		font: 10px ui-monospace, monospace;
+	}
+	@media (max-width: 640px) {
+		.gmodal {
+			width: 96vw;
+			max-height: 86vh;
+		}
+		.ggrid {
+			grid-template-columns: 1fr;
+		}
+	}
+</style>

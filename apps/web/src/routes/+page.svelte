@@ -45,6 +45,7 @@
 	import RightPanel from '$lib/components/RightPanel.svelte';
 	import NewMenu from '$lib/components/NewMenu.svelte';
 	import AppsModal from '$lib/components/AppsModal.svelte';
+	import AgentGalleryModal from '$lib/components/AgentGalleryModal.svelte';
 
 	let surfaces: Record<string, TerminalSurface | undefined> = {};
 	let saveTimer: ReturnType<typeof setTimeout> | null = null;
@@ -376,6 +377,7 @@
 			} else if (e.key === 'Escape') {
 				if (newOpen) newOpen = false;
 				if (appsOpen) appsOpen = false;
+				if (galleryOpen) galleryOpen = false;
 			}
 		};
 		window.addEventListener('keydown', pal);
@@ -398,6 +400,10 @@
 			if (panelsReady) scheduleSave();
 		});
 		const clock = setInterval(() => (now = Date.now()), 15000);
+		void api
+			.agentCatalog()
+			.then((r) => (galleryEnabled = r.enabled))
+			.catch(() => (galleryEnabled = true));
 		void (async () => {
 			await refreshSessions();
 			await refreshAgents();
@@ -451,6 +457,13 @@
 	// The ⌘ surface is the apps modal — the detected-CLI inventory;
 	// picking an app binds the right panel's commands view to it.
 	let appsOpen = $state(false);
+	// §13 gallery is default-off server-side; the topbar affordance appears
+	// only when the authenticated catalog says the feature is enabled.
+	let galleryOpen = $state(false);
+	let galleryEnabled = $state(false);
+	function toggleGallery() {
+		galleryOpen = !galleryOpen;
+	}
 	function toggleApps() {
 		appsOpen = !appsOpen;
 	}
@@ -727,11 +740,17 @@
 		</div>
 		<!-- the strip scrolls; commands/panel toggles stay pinned -->
 		<button class="tb" aria-label="applications" title="applications (⌘K)" onclick={toggleApps}>⌘</button>
+		{#if galleryEnabled}
+			<button class="tb" aria-label="agent gallery" title="agent gallery" onclick={toggleGallery}>✦</button>
+		{/if}
 		<button class="tb" aria-label="info panel" onclick={() => togglePanel('right')}>◧</button>
 	</header>
 
 	{#if appsOpen}
 		<AppsModal onpick={appsPick} onclose={() => (appsOpen = false)} />
+	{/if}
+	{#if galleryOpen}
+		<AgentGalleryModal onopen={(s) => void spawned(s)} onclose={() => (galleryOpen = false)} />
 	{/if}
 
 	<!-- topbar + spawn menu — shells then launch profiles; manage

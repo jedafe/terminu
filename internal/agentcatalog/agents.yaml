@@ -1,0 +1,315 @@
+# §13 — curated bootstrap catalog. Declarative metadata only: argv entries
+# are structured executable+args; copy entries are never executed by Terminu.
+# Affiliate links intentionally ship empty — operators add their real links
+# through TU_AGENTS_CATALOG rather than source-controlled personal tokens.
+
+id: devin
+kind: agent
+name: Devin CLI
+tool: devin
+publisher: Cognition
+description: Local command-line coding agent with Devin Cloud handoff.
+executables: [devin]
+logo: { src: /agent-logos/devin.svg, alt: Devin CLI logo, fallback: D, color: "#37c8ab" }
+links:
+  homepage: https://devin.ai/
+  docs: https://docs.devin.ai/cli
+  signup: https://app.devin.ai/
+launch:
+  argv: [devin]
+  variants:
+    - { name: cloud, argv: [devin, --cloud] }
+install:
+  - id: npm
+    label: npm
+    argv: [npm, install, -g, devin]
+    notes: User-owned npm prefix recommended; do not use sudo.
+  - id: installer
+    label: official installer
+    copy: curl -fsSL https://cli.devin.ai/install.sh | bash
+    notes: Shell pipeline — copy, inspect, and run manually.
+---
+id: claude-code
+kind: agent
+name: Claude Code
+tool: claude
+publisher: Anthropic
+description: Terminal coding agent for Claude models.
+executables: [claude]
+logo: { src: /agent-logos/claude-code.svg, alt: Claude Code logo, fallback: C, color: "#d97757" }
+links:
+  homepage: https://www.anthropic.com/claude-code
+  docs: https://code.claude.com/docs/en/setup
+  signup: https://claude.ai/
+launch:
+  argv: [claude]
+  resume_cmd: [claude, --resume]
+  variants:
+    - { name: continue, argv: [claude, --continue] }
+    - { name: resume, argv: [claude, --resume] }
+install:
+  - id: npm
+    label: npm
+    argv: [npm, install, -g, "@anthropic-ai/claude-code@latest"]
+    notes: User-owned npm prefix recommended; upstream now presents npm as a legacy path.
+  - id: installer
+    label: official installer
+    copy: curl -fsSL https://claude.ai/install.sh | bash
+    notes: Shell pipeline — copy, inspect, and run manually.
+---
+id: codex
+kind: agent
+name: Codex CLI
+tool: codex
+publisher: OpenAI
+description: OpenAI's local terminal coding agent.
+executables: [codex]
+logo: { src: /agent-logos/codex.svg, alt: Codex CLI logo, fallback: CX, color: "#10a37f" }
+links:
+  homepage: https://github.com/openai/codex
+  docs: https://learn.chatgpt.com/docs/codex/cli.md
+  signup: https://chatgpt.com/
+launch:
+  argv: [codex]
+  resume_cmd: [codex, resume]
+  variants:
+    - { name: resume, argv: [codex, resume] }
+install:
+  - id: npm
+    label: npm
+    argv: [npm, install, -g, "@openai/codex"]
+    notes: User-owned npm prefix recommended; do not use sudo.
+  - id: brew
+    label: Homebrew
+    argv: [brew, install, --cask, codex]
+    platforms: [darwin]
+---
+id: gemini-cli
+kind: agent
+name: Gemini CLI
+tool: gemini
+publisher: Google
+description: Google's terminal agent for Gemini models.
+executables: [gemini]
+logo: { src: /agent-logos/gemini-cli.svg, alt: Gemini CLI logo, fallback: G, color: "#4e8df5" }
+links:
+  homepage: https://github.com/google-gemini/gemini-cli
+  docs: https://google-gemini.github.io/gemini-cli/docs/get-started/
+  signup: https://gemini.google.com/
+launch:
+  argv: [gemini]
+install:
+  - id: npm
+    label: npm
+    argv: [npm, install, -g, "@google/gemini-cli"]
+    notes: User-owned npm prefix recommended; do not use sudo.
+  - id: brew
+    label: Homebrew
+    argv: [brew, install, gemini-cli]
+---
+id: opencode
+kind: agent
+name: OpenCode
+tool: opencode
+publisher: Anomaly
+description: Open-source terminal coding agent.
+executables: [opencode]
+logo: { src: /agent-logos/opencode.svg, alt: OpenCode logo, fallback: "</>", color: "#7c3aed" }
+links:
+  homepage: https://opencode.ai/
+  docs: https://opencode.ai/terminal
+launch:
+  argv: [opencode]
+install:
+  - id: npm
+    label: npm
+    argv: [npm, install, -g, opencode-ai]
+    notes: V1 package matching the currently pinned adapter surface; upstream also publishes a v2 line.
+  - id: installer
+    label: official installer
+    copy: curl -fsSL https://opencode.ai/install | bash
+    notes: Shell pipeline — copy, inspect, and run manually.
+---
+id: aider
+kind: agent
+name: Aider
+tool: aider
+publisher: Aider
+description: Pair-programming agent in the terminal.
+executables: [aider]
+logo: { src: /agent-logos/aider.svg, alt: Aider logo, fallback: a, color: "#f4bf4f" }
+links:
+  homepage: https://aider.chat/
+  docs: https://aider.chat/docs/install.html
+launch:
+  argv: [aider]
+install:
+  - id: pipx
+    label: pipx
+    argv: [pipx, install, aider-chat]
+    notes: Requires pipx; keeps aider's Python dependencies isolated.
+  - id: uv
+    label: uv
+    argv: [uv, tool, install, --force, --python, python3.12, --with, pip, aider-chat@latest]
+    notes: Requires uv and Python 3.12 availability.
+---
+id: crush
+kind: agent
+name: Crush
+tool: crush
+publisher: Charm
+description: Charm's terminal coding agent.
+executables: [crush]
+logo: { src: /agent-logos/crush.svg, alt: Crush logo, fallback: CR, color: "#ff5f9e" }
+links:
+  homepage: https://crush.charm.land/
+  docs: https://crush.charm.land/installation
+launch:
+  argv: [crush]
+install:
+  - id: npm
+    label: npm
+    argv: [npm, install, -g, "@charmland/crush"]
+  - id: brew
+    label: Homebrew
+    argv: [brew, install, charmbracelet/tap/crush]
+---
+id: goose
+kind: agent
+name: goose
+tool: goose
+publisher: Block
+description: Open-source general-purpose agent for coding and automation.
+executables: [goose]
+logo: { src: /agent-logos/goose.svg, alt: goose logo, fallback: G, color: "#38bdf8" }
+links:
+  homepage: https://goose-docs.ai/
+  docs: https://goose-docs.ai/docs/getting-started/installation/
+launch:
+  argv: [goose]
+  variants:
+    - { name: session, argv: [goose, session] }
+install:
+  - id: brew
+    label: Homebrew
+    argv: [brew, install, block-goose-cli]
+  - id: installer
+    label: official installer
+    copy: curl -fsSL https://github.com/aaif-goose/goose/releases/download/stable/download_cli.sh | bash
+    notes: Shell pipeline — copy, inspect, and run manually.
+---
+id: ollama
+kind: runtime
+name: Ollama
+publisher: Ollama
+description: Local model runtime and model library.
+executables: [ollama]
+logo: { src: /agent-logos/ollama.svg, alt: Ollama logo, fallback: O, color: "#e5e7eb" }
+links:
+  homepage: https://ollama.com/
+  docs: https://docs.ollama.com/cli
+launch:
+  argv: [ollama, serve]
+install:
+  - id: brew
+    label: Homebrew
+    argv: [brew, install, ollama]
+    notes: Homebrew builds may be CPU-focused; the official installer carries GPU backends.
+  - id: installer
+    label: official installer
+    copy: curl -fsSL https://ollama.com/install.sh | sh
+    notes: Shell pipeline — copy, inspect, and run manually.
+---
+id: lmstudio
+kind: runtime
+name: LM Studio / lms
+publisher: LM Studio
+description: Local model runtime, model hub, and lms terminal client.
+executables: [lms]
+logo: { src: /agent-logos/lmstudio.svg, alt: LM Studio logo, fallback: LM, color: "#8b5cf6" }
+links:
+  homepage: https://lmstudio.ai/
+  docs: https://lmstudio.ai/docs/cli
+launch:
+  argv: [lms, chat]
+install:
+  - id: brew
+    label: Homebrew
+    argv: [brew, install, --cask, lm-studio]
+    notes: Installs the desktop app; lms ships with LM Studio.
+  - id: llmster
+    label: llmster installer
+    copy: curl -fsSL https://lmstudio.ai/install.sh | bash
+    notes: Headless LM Studio daemon installer — copy, inspect, and run manually.
+---
+id: ollama-qwen25-coder-7b
+kind: model
+name: Qwen2.5 Coder 7B
+publisher: Qwen
+runtime: ollama
+model: qwen2.5-coder:7b
+size: ~4.7 GB
+description: Compact coding-focused local model recipe for Ollama.
+logo: { src: /agent-logos/model-qwen.svg, alt: Qwen model logo, fallback: Q, color: "#6366f1" }
+links:
+  homepage: https://ollama.com/library/qwen2.5-coder
+launch:
+  argv: [ollama, run, qwen2.5-coder:7b]
+install:
+  - id: pull
+    label: ollama pull
+    argv: [ollama, pull, qwen2.5-coder:7b]
+---
+id: ollama-llama31-8b
+kind: model
+name: Llama 3.1 8B
+publisher: Meta
+runtime: ollama
+model: llama3.1:8b
+size: ~4.9 GB
+description: General-purpose local model recipe for Ollama.
+logo: { src: /agent-logos/model-llama.svg, alt: Llama model logo, fallback: L, color: "#0ea5e9" }
+links:
+  homepage: https://ollama.com/library/llama3.1
+launch:
+  argv: [ollama, run, llama3.1:8b]
+install:
+  - id: pull
+    label: ollama pull
+    argv: [ollama, pull, llama3.1:8b]
+---
+id: lms-llama31-8b
+kind: model
+name: Llama 3.1 8B
+publisher: Meta
+runtime: lmstudio
+model: llama-3.1-8b
+description: General-purpose local model recipe for LM Studio's lms client.
+logo: { src: /agent-logos/model-llama.svg, alt: Llama model logo, fallback: L, color: "#0ea5e9" }
+links:
+  homepage: https://lmstudio.ai/models
+launch:
+  argv: [lms, chat, llama-3.1-8b]
+install:
+  - id: get
+    label: lms get
+    argv: [lms, get, llama-3.1-8b]
+    notes: lms may ask which quantization to download; answer in the visible terminal.
+---
+id: lms-qwen25-coder-7b
+kind: model
+name: Qwen2.5 Coder 7B
+publisher: Qwen
+runtime: lmstudio
+model: qwen2.5-coder-7b-instruct
+description: Coding-focused local model recipe for LM Studio's lms client.
+logo: { src: /agent-logos/model-qwen.svg, alt: Qwen model logo, fallback: Q, color: "#6366f1" }
+links:
+  homepage: https://lmstudio.ai/models
+launch:
+  argv: [lms, chat, qwen2.5-coder-7b-instruct]
+install:
+  - id: get
+    label: lms get
+    argv: [lms, get, qwen2.5-coder-7b-instruct]
+    notes: lms may ask which quantization to download; answer in the visible terminal.

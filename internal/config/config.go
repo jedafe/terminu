@@ -36,6 +36,8 @@ type Config struct {
 	LLMEndpoint        string
 	LLMAPIKey          string
 	LLMModel           string
+	AgentsEnabled      bool
+	AgentsCatalog      string
 	DockerSocket       string
 	SFTPEnabled        bool
 	SFTPPort           int
@@ -153,6 +155,8 @@ func Load() (*Config, error) {
 	c.LLMEndpoint = getenv("TU_LLM_ENDPOINT", c.LLMEndpoint)
 	c.LLMAPIKey = getenv("TU_LLM_API_KEY", c.LLMAPIKey)
 	c.LLMModel = getenv("TU_LLM_MODEL", c.LLMModel)
+	c.AgentsEnabled = getbool("TU_AGENTS_ENABLED", c.AgentsEnabled)
+	c.AgentsCatalog = getenv("TU_AGENTS_CATALOG", c.AgentsCatalog)
 	c.DockerSocket = getenv("TU_DOCKER_SOCKET", c.DockerSocket)
 	c.SFTPEnabled = getbool("TU_SFTP_ENABLED", c.SFTPEnabled)
 	c.SFTPPort = getint("TU_SFTP_PORT", c.SFTPPort)
@@ -275,6 +279,10 @@ func (c *Config) setToml(key, val string) {
 		c.LLMAPIKey = val
 	case "llm.model":
 		c.LLMModel = val
+	case "agents.enabled":
+		c.AgentsEnabled = val == "true"
+	case "agents.catalog":
+		c.AgentsCatalog = val
 	case "docker.socket":
 		c.DockerSocket = val
 	case "sftp.enabled":
