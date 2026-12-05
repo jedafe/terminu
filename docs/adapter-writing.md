@@ -31,8 +31,10 @@ Mandatory rules:
    terminal; a false positive displays a wrong card over a live session.
 3. **Evidence is required.** Every match records the literal rows or
    tokens that caused it.
-4. **No actuation.** `PromptOption.Hint` is advisory text such as `y`,
-   `1`, `↓ 2 + Enter`, or `Esc`. It is rendered for a human, never sent.
+4. **No unverified actuation.** `PromptOption.Hint` is advisory display
+   text. `PromptOption.Input` may contain exact actuation bytes only after
+   the PTY input-proof harness passes for the pinned binary; unproven bytes
+   are not enabled at runtime.
 5. **No adapter merges without fixtures.** Positive and negative replay
    coverage is part of the implementation, not a follow-up.
 
@@ -57,6 +59,44 @@ session. Capture separate fixtures for:
 Name negative-fixture version directories with a `neg` suffix (for example
 `g2neg`) so boot-time smoke replay knows they pass only when detection
 returns `nil`. Positive fixtures use ordinary version names.
+
+## Proving exact input bytes
+
+Output fixtures prove recognition; they do not prove key semantics. Before
+setting `AdapterPin.InputVerifiedAt`, run the PTY proof harness against the
+real pinned binary:
+
+```sh
+go run ./cmd/tu-input-proof \
+  -scenario devin-trust-no-exit \
+  -binary "$HOME/.local/share/devin/cli/_versions/3000.15.14/bin/devin" \
+  -out /tmp/devin-trust-input-proof.json
+
+go run ./cmd/tu-input-proof \
+  -scenario devin-login-token-option \
+  -binary "$HOME/.local/share/devin/cli/_versions/3000.15.14/bin/devin" \
+  -out /tmp/devin-login-input-proof.json
+```
+
+The harness spawns the binary behind a real PTY with isolated HOME/XDG
+directories, answers basic terminal queries, parses output through the same
+screen model production uses, waits for the curated adapter's own match,
+writes exactly that adapter's `PromptOption.Input` bytes, and requires the
+scenario postcondition (screen transition, prompt disappearance, or clean
+exit). It also probes the binary version and refuses versions outside the
+adapter pin constraint.
+
+A passing artifact records the binary path and SHA-256, probed version,
+selected option, exact input bytes as JSON text and hex, and bounded
+before/after visible-screen excerpts. Treat those artifacts as sensitive:
+use credential-free startup/trust/login scenarios, and do not commit output
+that contains account data or secrets. If a new binary release is outside
+the current pin constraint, first verify and widen output coverage; then
+run input proof and only then update `InputVerifiedAt`.
+
+Custom scenarios can be supplied as JSON with `-file`. The schema is the
+exported `inputproof.Scenario` struct: setup waits/send bytes, target prompt
+selector, zero-based option index plus label cross-check, and postcondition.
 
 The `.cast` file is asciinema-v2 output. The replay harness feeds it
 through the same vendored VT model used in production, so your test is
@@ -131,7 +171,7 @@ Extract the key the human would type, not a command for Terminu to send:
 | cancel/escape | `Esc` |
 | free text | usually no option rows; the card displays the question |
 
-Hints should be short enough to render inside `<kbd>` caps in the card.
+Hints should be short enough to render inside `<kbd>` caps in the card. Exact `Input` bytes are a separate machine contract and are never inferred from the display hint.
 
 ## Version pins
 
@@ -147,9 +187,12 @@ func (myAdapter) Pin() AdapterPin {
 }
 ```
 
-Do not invent a verification date. If the fixture set is hypothesis-grade
-rather than captured from the real release, leave `VerifiedAt` empty and
-let the deployment badge the adapter honestly as unverified. A version
+Do not invent either verification date. `VerifiedAt` covers output fixture
+replay; `InputVerifiedAt` covers exact input proof and must stay empty until
+the harness passes against the real binary. If the fixture set is
+hypothesis-grade rather than captured from the real release, leave
+`VerifiedAt` empty and let the deployment badge the adapter honestly as
+unverified. A version
 outside the constraint still runs, but the UI marks it `unverified`.
 
 ## Tests
@@ -188,7 +231,8 @@ Before an adapter is considered complete:
 - [ ] positive fixtures cover every prompt kind the adapter claims
 - [ ] negative fixtures cover busy output and menu-shaped non-prompts
 - [ ] `Evidence` quotes the meaningful line/token
-- [ ] hints are advisory and no code writes to a PTY
+- [ ] hints are advisory, adapters contain no I/O or actuation, and exact
+      input bytes are backed by a passing PTY input proof
 - [ ] `Pin()` declares a conservative constraint
 - [ ] `go test ./internal/adapter/...` passes
 - [ ] boot-time `adapter.SmokeAll()` recognizes the new fixture layout as
