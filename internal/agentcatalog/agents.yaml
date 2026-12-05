@@ -236,7 +236,11 @@ install:
   - id: brew
     label: Homebrew
     argv: [brew, install, --cask, lm-studio]
-    notes: Installs the desktop app; lms ships with LM Studio.
+    notes: Installs the desktop app; run lms bootstrap once after installation.
+  - id: bootstrap
+    label: lms bootstrap
+    argv: [lms, bootstrap]
+    notes: Run once after installing LM Studio/llmster so lms is linked onto PATH.
   - id: llmster
     label: llmster installer
     copy: curl -fsSL https://lmstudio.ai/install.sh | bash

@@ -307,6 +307,8 @@ export interface AgentCatalogEntry {
 	installed: boolean;
 	running: boolean;
 	runtime_installed?: boolean;
+	model_installed?: boolean;
+	unverified?: boolean;
 	profile_id?: number;
 	executable?: string;
 }
@@ -314,6 +316,7 @@ export interface AgentCatalogResult {
 	enabled: boolean;
 	entries: AgentCatalogEntry[];
 	count?: number;
+	catalog_error?: boolean;
 }
 export interface CatalogLaunchResult {
 	session: Session;

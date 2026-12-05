@@ -206,3 +206,49 @@ func TestCatalogInstallAuditsAndCopyOnlyIsNotExecutable(t *testing.T) {
 		t.Fatalf("copy-only status/body = %d %s", rr.Code, rr.Body.String())
 	}
 }
+
+func TestCatalogLaunchRejectsMalformedJSON(t *testing.T) {
+	f := newGalleryFixture(t)
+	defer f.db()
+	defer f.mgr.CloseAll()
+	req := authedCatalogReq(http.MethodPost, "/api/agent-catalog/test-agent/launch", `{"cols":`)
+	req.SetPathValue("id", "test-agent")
+	rr := httptest.NewRecorder()
+	f.s.launchCatalogEntry(rr, req)
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d body=%s", rr.Code, rr.Body.String())
+	}
+}
+
+func TestModelDiskDetectionAndRuntimeValidation(t *testing.T) {
+	home := t.TempDir()
+	manifest := filepath.Join(home, ".ollama", "models", "manifests", "registry.ollama.ai", "library", "qwen2.5-coder", "7b")
+	if err := os.MkdirAll(filepath.Dir(manifest), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(manifest, []byte("{}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !ollamaModelInstalled(home, "qwen2.5-coder:7b") || ollamaModelInstalled(home, "llama3.1:8b") {
+		t.Fatal("ollama disk detection mismatch")
+	}
+	modelRoot := filepath.Join(home, ".lmstudio", "models", "lmstudio-community", "Qwen2.5-Coder-7B-Instruct-GGUF")
+	if err := os.MkdirAll(modelRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if !lmStudioModelInstalled(home, "qwen2.5-coder-7b-instruct") {
+		t.Fatal("lmstudio disk detection mismatch")
+	}
+}
+
+func TestAgentCatalogInvalidCustomFileIsVisibleWithoutDetails(t *testing.T) {
+	f := newGalleryFixture(t)
+	defer f.db()
+	defer f.mgr.CloseAll()
+	f.s.cfg.AgentsCatalog = filepath.Join(t.TempDir(), "missing.yaml")
+	rr := httptest.NewRecorder()
+	f.s.agentCatalog(rr, authedCatalogReq(http.MethodGet, "/api/agent-catalog", ""))
+	if rr.Code != 200 || !strings.Contains(rr.Body.String(), `"catalog_error":true`) || strings.Contains(rr.Body.String(), "missing.yaml") {
+		t.Fatalf("status/body = %d %s", rr.Code, rr.Body.String())
+	}
+}

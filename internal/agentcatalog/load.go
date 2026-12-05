@@ -13,6 +13,9 @@ func Load(path string) ([]*Entry, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := ValidateSet(base); err != nil {
+		return nil, err
+	}
 	if path == "" {
 		return base, nil
 	}
@@ -25,5 +28,16 @@ func Load(path string) ([]*Entry, error) {
 	if err != nil {
 		return nil, err
 	}
-	return Merge(base, extra), nil
+	seen := map[string]bool{}
+	for _, e := range extra {
+		if seen[e.ID] {
+			return nil, fmt.Errorf("%w: duplicate custom entry id %s", ErrInvalidCatalog, e.ID)
+		}
+		seen[e.ID] = true
+	}
+	merged := Merge(base, extra)
+	if err := ValidateSet(merged); err != nil {
+		return nil, err
+	}
+	return merged, nil
 }

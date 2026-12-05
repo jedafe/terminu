@@ -403,7 +403,7 @@
 		void api
 			.agentCatalog()
 			.then((r) => (galleryEnabled = r.enabled))
-			.catch(() => (galleryEnabled = true));
+			.catch(() => (galleryEnabled = false));
 		void (async () => {
 			await refreshSessions();
 			await refreshAgents();

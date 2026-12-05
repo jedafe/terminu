@@ -8,7 +8,9 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
+	"os"
 	"path/filepath"
 	goruntime "runtime"
 	"strings"
@@ -51,6 +53,8 @@ type catalogEntryOut struct {
 	Installed        bool                `json:"installed"`
 	Running          bool                `json:"running"`
 	RuntimeInstalled bool                `json:"runtime_installed,omitempty"`
+	ModelInstalled   bool                `json:"model_installed,omitempty"`
+	Unverified       bool                `json:"unverified,omitempty"`
 	ProfileID        int64               `json:"profile_id,omitempty"`
 	Executable       string              `json:"executable,omitempty"`
 }
@@ -99,13 +103,20 @@ func sameArgv(a, b []string) bool {
 }
 
 func profileForEntry(profiles []gen.LaunchProfile, e *agentcatalog.Entry) int64 {
-	for _, row := range profiles {
-		p := rowToProfile(row)
-		if e.Tool != "" && p.Tool == e.Tool {
-			return p.ID
+	// Exact launch identity wins. Tool-only fallback is a convenience for
+	// user-customized agent profiles, but must not shadow an exact match.
+	if len(e.Launch.Argv) > 0 {
+		for _, row := range profiles {
+			if p := rowToProfile(row); sameArgv(p.Argv, e.Launch.Argv) {
+				return p.ID
+			}
 		}
-		if len(e.Launch.Argv) > 0 && sameArgv(p.Argv, e.Launch.Argv) {
-			return p.ID
+	}
+	if e.Tool != "" {
+		for _, row := range profiles {
+			if p := rowToProfile(row); p.Tool == e.Tool {
+				return p.ID
+			}
 		}
 	}
 	return 0
@@ -193,6 +204,73 @@ func methodAvailability(s *Server, e *agentcatalog.Entry, m agentcatalog.Install
 	return false, exe + " missing"
 }
 
+func compactModelToken(s string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(s) {
+		if r >= 'a' && r <= 'z' || r >= '0' && r <= '9' {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+func ollamaModelInstalled(home, model string) bool {
+	if home == "" {
+		return false
+	}
+	name, tag, _ := strings.Cut(model, ":")
+	if tag == "" {
+		tag = "latest"
+	}
+	owner := "library"
+	if i := strings.LastIndex(name, "/"); i >= 0 {
+		owner, name = name[:i], name[i+1:]
+	}
+	_, err := os.Stat(filepath.Join(home, ".ollama", "models", "manifests", "registry.ollama.ai", owner, name, tag))
+	return err == nil
+}
+
+func lmStudioModelInstalled(home, model string) bool {
+	root := filepath.Join(home, ".lmstudio", "models")
+	if home == "" {
+		return false
+	}
+	want := compactModelToken(model)
+	if want == "" {
+		return false
+	}
+	found, walked := false, 0
+	_ = filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+		if err != nil || found {
+			return filepath.SkipDir
+		}
+		walked++
+		if walked > 20000 {
+			return filepath.SkipAll
+		}
+		if strings.Contains(compactModelToken(filepath.Base(path)), want) {
+			found = true
+			return filepath.SkipAll
+		}
+		return nil
+	})
+	return found
+}
+
+func modelInstalledOnDisk(s *Server, e *agentcatalog.Entry) bool {
+	if e.Kind != "model" || s.cfg == nil {
+		return false
+	}
+	home := s.cfg.HostPlacement().Home()
+	switch e.Runtime {
+	case "ollama":
+		return ollamaModelInstalled(home, e.Model)
+	case "lmstudio":
+		return lmStudioModelInstalled(home, e.Model)
+	}
+	return false
+}
+
 func (s *Server) catalogView(r *http.Request) ([]catalogEntryOut, error) {
 	entries, err := s.loadAgentCatalog()
 	if err != nil {
@@ -248,7 +326,7 @@ func (s *Server) catalogView(r *http.Request) ([]catalogEntryOut, error) {
 			Executables: e.Executables, Runtime: e.Runtime, Model: e.Model,
 			Size: e.Size, Logo: e.Logo, Links: e.Links, Launch: e.Launch,
 			Source: e.Source, Installed: installed, Running: entryRunning(e, sessions, agentTools),
-			RuntimeInstalled: runtimeInstalled, ProfileID: profileForEntry(profiles, e), Executable: exeFound,
+			RuntimeInstalled: runtimeInstalled, ModelInstalled: modelInstalledOnDisk(s, e), Unverified: s.cfg != nil && s.cfg.HostPlacement().Nsenter, ProfileID: profileForEntry(profiles, e), Executable: exeFound,
 		}
 		for _, m := range e.Install {
 			avail, reason := methodAvailability(s, e, m, inventory, runtimeInstalled)
@@ -267,6 +345,13 @@ func (s *Server) catalogView(r *http.Request) ([]catalogEntryOut, error) {
 func (s *Server) agentCatalog(w http.ResponseWriter, r *http.Request) {
 	if !s.galleryEnabled() {
 		writeJSON(w, 200, map[string]any{"enabled": false, "entries": []any{}})
+		return
+	}
+	if _, err := s.loadAgentCatalog(); err != nil {
+		// Operator catalog mistakes must be visible without leaking paths or
+		// YAML detail to every authenticated user. Mutations still fail closed.
+		slog.Error("agent catalog invalid", "err", err)
+		writeJSON(w, 200, map[string]any{"enabled": true, "entries": []any{}, "catalog_error": true})
 		return
 	}
 	entries, err := s.catalogView(r)
@@ -316,7 +401,7 @@ func createCatalogProfile(ctx context.Context, s *Server, e *agentcatalog.Entry)
 	}
 	ab, _ := json.Marshal(argv)
 	tool := e.Tool
-	if tool == "" {
+	if tool == "" && e.Kind == "agent" {
 		tool = toolOf(profileOut{Argv: argv, Variants: vars})
 	}
 	return s.q.CreateProfile(ctx, gen.CreateProfileParams{
@@ -394,13 +479,12 @@ func (s *Server) launchCatalogEntry(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Variant string `json:"variant"`
 		Resume  bool   `json:"resume"`
-		Name    string `json:"name"`
-		Cwd     string `json:"cwd"`
 		Cols    int    `json:"cols"`
 		Rows    int    `json:"rows"`
 	}
-	if r.Body != nil {
-		_ = json.NewDecoder(r.Body).Decode(&body)
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeErr(w, 400, "bad_request", "invalid JSON")
+		return
 	}
 	entries, err := s.loadAgentCatalog()
 	if err != nil {
@@ -439,7 +523,7 @@ func (s *Server) launchCatalogEntry(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	prof := rowToProfile(row)
-	s.spawnCatalogProfile(w, r, prof, body.Variant, body.Resume, body.Cols, body.Rows, body.Cwd, body.Name, created)
+	s.spawnCatalogProfile(w, r, prof, body.Variant, body.Resume, body.Cols, body.Rows, "", "", created)
 }
 
 // installCatalogEntry is POST /api/agent-catalog/{id}/install — visible,

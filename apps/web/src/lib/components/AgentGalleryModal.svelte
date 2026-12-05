@@ -12,11 +12,13 @@
 
 	let entries = $state<AgentCatalogEntry[]>([]);
 	let enabled = $state(true);
+	let catalogError = $state(false);
 	let loading = $state(true);
 	let err = $state('');
 	let notice = $state('');
 	let q = $state('');
 	let busy = $state('');
+	let pendingInstall = $state('');
 
 	async function load() {
 		loading = true;
@@ -25,6 +27,7 @@
 			const res = await api.agentCatalog();
 			enabled = res.enabled;
 			entries = res.entries ?? [];
+			catalogError = !!res.catalog_error;
 		} catch (e) {
 			err = e instanceof ApiError ? e.message : 'failed to load agent gallery';
 		} finally {
@@ -54,11 +57,16 @@
 
 	function status(e: AgentCatalogEntry) {
 		if (e.running) return 'running';
-		if (e.kind === 'model') return e.runtime_installed ? 'runtime ready' : 'runtime missing';
+		if (e.unverified) return 'unverified host';
+		if (e.kind === 'model') {
+			if (e.model_installed) return 'model installed';
+			return e.runtime_installed ? 'runtime ready' : 'runtime missing';
+		}
 		return e.installed ? 'installed' : 'not installed';
 	}
 	function canLaunch(e: AgentCatalogEntry) {
 		if (!e.launch?.argv?.length && !e.launch?.shell) return false;
+		if (e.unverified) return true;
 		return e.kind === 'model' ? !!e.runtime_installed : e.installed;
 	}
 	function shellQuote(x: string) {
@@ -74,12 +82,12 @@
 		return e instanceof ApiError ? e.message : fallback;
 	}
 
-	async function launch(e: AgentCatalogEntry) {
+	async function launch(e: AgentCatalogEntry, variant?: string, resume = false) {
 		if (busy) return;
 		busy = `launch:${e.id}`;
 		err = notice = '';
 		try {
-			const res = await api.launchCatalogEntry(e.id, { cols: 120, rows: 30 });
+			const res = await api.launchCatalogEntry(e.id, { variant, resume, cols: 120, rows: 30 });
 			onopen(res.session);
 			onclose();
 		} catch (ex) {
@@ -89,9 +97,17 @@
 		}
 	}
 
-	async function install(e: AgentCatalogEntry, m: AgentInstallMethod) {
+	function requestInstall(e: AgentCatalogEntry, m: AgentInstallMethod) {
+		if (busy || !m.argv?.length || !m.available) return;
+		pendingInstall = methodKey(e, m);
+		notice = '';
+		err = '';
+	}
+
+	async function confirmInstall(e: AgentCatalogEntry, m: AgentInstallMethod) {
 		if (busy || !m.argv?.length) return;
 		busy = methodKey(e, m);
+		pendingInstall = '';
 		err = notice = '';
 		try {
 			const res = await api.installCatalogEntry(e.id, m.id, { cols: 120, rows: 30 });
@@ -130,6 +146,8 @@
 			<div class="gempty">loading gallery…</div>
 		{:else if !enabled}
 			<div class="gempty">agent gallery is disabled — set TU_AGENTS_ENABLED=true</div>
+		{:else if catalogError}
+			<div class="gempty">catalog configuration is invalid — check the daemon log</div>
 		{:else if entries.length === 0 && !err}
 			<div class="gempty">catalog is empty</div>
 		{:else}
@@ -153,7 +171,7 @@
 								<div class="gtext">
 									<div class="gtitle">
 										<h3>{e.name}</h3>
-										<span class="gstatus" class:live={e.running} class:ready={e.installed || e.runtime_installed}>{status(e)}</span>
+										<span class="gstatus" class:live={e.running} class:ready={e.installed || e.runtime_installed || e.model_installed}>{status(e)}</span>
 										{#if e.profile_id}<span class="gtag">profile</span>{/if}
 									</div>
 									{#if e.publisher}<div class="gpub">{e.publisher}{#if e.size} · {e.size}{/if}</div>{/if}
@@ -164,8 +182,14 @@
 							<div class="gactions">
 								{#if e.launch?.argv?.length || e.launch?.shell}
 									<button class="gbtn primary" disabled={!canLaunch(e) || busy !== ''} title={canLaunch(e) ? argvText(e.launch.argv) : 'not installed on this host'} onclick={() => launch(e)}>
-										{busy === `launch:${e.id}` ? 'opening…' : e.installed || e.kind === 'model' ? 'open' : 'not installed'}
+										{busy === `launch:${e.id}` ? 'opening…' : canLaunch(e) ? 'open' : 'not installed'}
 									</button>
+								{/if}
+								{#each e.launch?.variants ?? [] as v (v.name)}
+									<button class="gbtn" disabled={!canLaunch(e) || busy !== ''} title={argvText(v.argv)} onclick={() => launch(e, v.name)}>{v.name}</button>
+								{/each}
+								{#if e.launch?.resume_cmd?.length}
+									<button class="gbtn" disabled={!canLaunch(e) || busy !== ''} title={argvText(e.launch.resume_cmd)} onclick={() => launch(e, undefined, true)}>resume</button>
 								{/if}
 								{#each e.install as m (m.id)}
 									{#if m.argv?.length}
@@ -173,15 +197,29 @@
 											class="gbtn"
 											disabled={!m.available || busy !== ''}
 											title={m.available ? `${argvText(m.argv)}${m.notes ? ` — ${m.notes}` : ''}` : m.reason || 'unavailable'}
-											onclick={() => install(e, m)}
+											onclick={() => requestInstall(e, m)}
 										>
-											{busy === methodKey(e, m) ? 'starting…' : m.label}
+											{busy === methodKey(e, m) ? 'starting…' : pendingInstall === methodKey(e, m) ? 'confirm?' : m.label}
 										</button>
 									{:else if m.copy}
 										<button class="gbtn copy" title={m.notes || m.copy} onclick={() => copyInstall(m)}>copy installer</button>
 									{/if}
 								{/each}
 							</div>
+
+							{#each e.install as m (m.id)}
+								{#if pendingInstall === methodKey(e, m) && m.argv?.length}
+									<div class="gconfirm">
+										<div>Start visible terminal install?</div>
+										<code>{argvText(m.argv)}</code>
+										{#if m.notes}<p>{m.notes}</p>{/if}
+										<div class="gconfirm-actions">
+											<button class="gbtn primary" onclick={() => confirmInstall(e, m)}>confirm install</button>
+											<button class="gbtn" onclick={() => (pendingInstall = '')}>cancel</button>
+										</div>
+									</div>
+								{/if}
+							{/each}
 
 							<div class="gcmds">
 								{#each e.install as m (m.id)}
@@ -399,6 +437,31 @@
 		cursor: not-allowed;
 	}
 
+
+	.gconfirm {
+		display: flex;
+		flex-direction: column;
+		gap: 6px;
+		padding: 8px;
+		border: 1px solid #6b4f18;
+		border-radius: 7px;
+		background: #211809;
+		color: #f4bf4f;
+		font: 10px ui-monospace, monospace;
+	}
+	.gconfirm code {
+		white-space: normal;
+		word-break: break-word;
+		color: #ffe0a3;
+	}
+	.gconfirm p {
+		margin: 0;
+		font-size: 10px;
+	}
+	.gconfirm-actions {
+		display: flex;
+		gap: 6px;
+	}
 	.gcmds {
 		display: flex;
 		flex-direction: column;

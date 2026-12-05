@@ -1,6 +1,7 @@
 package agentcatalog
 
 import (
+	"encoding/xml"
 	"errors"
 	"os"
 	"path/filepath"
@@ -72,8 +73,56 @@ func TestBuiltinLogoAssetsExist(t *testing.T) {
 	}
 	for _, e := range entries {
 		path := filepath.Join("..", "..", "apps", "web", "static", filepath.FromSlash(e.Logo.Src))
-		if _, err := os.Stat(path); err != nil {
+		b, err := os.ReadFile(path)
+		if err != nil {
 			t.Fatalf("%s logo %s: %v", e.ID, e.Logo.Src, err)
 		}
+		var doc any
+		if err := xml.Unmarshal(b, &doc); err != nil {
+			t.Fatalf("%s logo %s invalid xml: %v", e.ID, e.Logo.Src, err)
+		}
+	}
+}
+
+func TestMergeInheritsNestedFields(t *testing.T) {
+	base := []*Entry{{ID: "one", Kind: "agent", Name: "one", Executables: []string{"one"}, Logo: Logo{Src: "/agent-logos/one.svg"}, Launch: Launch{Argv: []string{"one"}}, Install: []InstallMethod{{ID: "x", Label: "x", Argv: []string{"one"}}}}}
+	extra := []*Entry{{ID: "one", Kind: "agent", Name: "one", Links: Links{Affiliate: "https://example.com/ref"}}}
+	got := Merge(base, extra)[0]
+	if got.Links.Affiliate == "" || len(got.Install) != 1 || len(got.Launch.Argv) != 1 || got.Logo.Src == "" {
+		t.Fatalf("inherited merge = %#v", got)
+	}
+}
+
+func TestLoadPartialAffiliateOverlay(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "overlay.yaml")
+	body := `id: devin
+kind: agent
+name: Devin CLI
+links:
+  affiliate: https://example.com/ref
+`
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if e.ID == "devin" {
+			if e.Links.Affiliate != "https://example.com/ref" || len(e.Install) == 0 || len(e.Launch.Argv) == 0 {
+				t.Fatalf("overlay merge = %#v", e)
+			}
+			return
+		}
+	}
+	t.Fatal("devin missing")
+}
+
+func TestValidateSetRejectsUnknownModelRuntime(t *testing.T) {
+	entries := []*Entry{{ID: "m", Kind: "model", Name: "m", Runtime: "missing", Model: "x"}}
+	if err := ValidateSet(entries); !errors.Is(err, ErrInvalidCatalog) {
+		t.Fatalf("err = %v", err)
 	}
 }

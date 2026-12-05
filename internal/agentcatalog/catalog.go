@@ -117,8 +117,65 @@ func Builtin() ([]*Entry, error) {
 // DecodeCustom parses one operator catalog stream.
 func DecodeCustom(r io.Reader) ([]*Entry, error) { return decode(r, "custom") }
 
-// Merge overlays custom entries by id: replacements keep the builtin's
-// position, additions append in custom file order.
+func mergeEntry(base, custom *Entry) *Entry {
+	out := *custom
+	if len(out.Executables) == 0 {
+		out.Executables = base.Executables
+	}
+	if out.Tool == "" {
+		out.Tool = base.Tool
+	}
+	if out.Publisher == "" {
+		out.Publisher = base.Publisher
+	}
+	if out.Description == "" {
+		out.Description = base.Description
+	}
+	if out.Runtime == "" {
+		out.Runtime = base.Runtime
+	}
+	if out.Model == "" {
+		out.Model = base.Model
+	}
+	if out.Size == "" {
+		out.Size = base.Size
+	}
+	if out.Logo.Src == "" {
+		out.Logo.Src = base.Logo.Src
+	}
+	if out.Logo.Alt == "" {
+		out.Logo.Alt = base.Logo.Alt
+	}
+	if out.Logo.Fallback == "" {
+		out.Logo.Fallback = base.Logo.Fallback
+	}
+	if out.Logo.Color == "" {
+		out.Logo.Color = base.Logo.Color
+	}
+	if out.Links.Homepage == "" {
+		out.Links.Homepage = base.Links.Homepage
+	}
+	if out.Links.Docs == "" {
+		out.Links.Docs = base.Links.Docs
+	}
+	if out.Links.Signup == "" {
+		out.Links.Signup = base.Links.Signup
+	}
+	if out.Links.Affiliate == "" {
+		out.Links.Affiliate = base.Links.Affiliate
+	}
+	if len(out.Launch.Argv) == 0 && out.Launch.Shell == "" {
+		out.Launch = base.Launch
+	}
+	if len(out.Install) == 0 {
+		out.Install = base.Install
+	}
+	out.Source = custom.Source
+	return &out
+}
+
+// Merge overlays custom entries by id: empty nested fields inherit the
+// builtin so small affiliate/metadata overlays need not copy whole entries.
 func Merge(base, extra []*Entry) []*Entry {
 	pos := map[string]int{}
 	out := make([]*Entry, len(base))
@@ -128,7 +185,7 @@ func Merge(base, extra []*Entry) []*Entry {
 	}
 	for _, e := range extra {
 		if i, ok := pos[e.ID]; ok {
-			out[i] = e
+			out[i] = mergeEntry(out[i], e)
 			continue
 		}
 		pos[e.ID] = len(out)
@@ -156,6 +213,27 @@ func checkArgv(where string, argv []string) error {
 	for i, a := range argv {
 		if len(a) == 0 || len(a) > 4096 {
 			return fmt.Errorf("%w: %s argv[%d] invalid length", ErrInvalidCatalog, where, i)
+		}
+	}
+	return nil
+}
+
+// ValidateSet checks cross-entry invariants after decoding/merging.
+func ValidateSet(entries []*Entry) error {
+	seen := map[string]bool{}
+	runtimes := map[string]bool{}
+	for _, e := range entries {
+		if seen[e.ID] {
+			return fmt.Errorf("%w: duplicate entry id %s", ErrInvalidCatalog, e.ID)
+		}
+		seen[e.ID] = true
+		if e.Kind == "runtime" {
+			runtimes[e.ID] = true
+		}
+	}
+	for _, e := range entries {
+		if e.Kind == "model" && !runtimes[e.Runtime] {
+			return fmt.Errorf("%w: %s: unknown runtime %s", ErrInvalidCatalog, e.ID, e.Runtime)
 		}
 	}
 	return nil
