@@ -397,6 +397,7 @@ type ptyHarness struct {
 	cmd  *exec.Cmd
 	ptmx *os.File
 
+	writeMu         sync.Mutex
 	mu              sync.Mutex
 	recorder        *castRecorder
 	rawTail         []byte
@@ -406,18 +407,26 @@ type ptyHarness struct {
 	waitErr         error
 }
 
-func spawn(ctx context.Context, binary string, sc Scenario, cols, rows int, scr *screen.Screen, recorder *castRecorder) (*ptyHarness, func(), error) {
-	root, err := os.MkdirTemp("", "tu-input-proof-")
+func prepareSandbox() (root, home, work string, err error) {
+	root, err = os.MkdirTemp("", "tu-input-proof-")
 	if err != nil {
-		return nil, nil, err
+		return "", "", "", err
 	}
-	home := filepath.Join(root, "home")
-	work := filepath.Join(root, "work")
+	home = filepath.Join(root, "home")
+	work = filepath.Join(root, "work")
 	for _, dir := range []string{home, work, filepath.Join(home, ".config"), filepath.Join(home, ".local", "share"), filepath.Join(home, ".cache")} {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			_ = os.RemoveAll(root)
-			return nil, nil, err
+			return "", "", "", err
 		}
+	}
+	return root, home, work, nil
+}
+
+func spawn(ctx context.Context, binary string, sc Scenario, cols, rows int, scr *screen.Screen, recorder *castRecorder) (*ptyHarness, func(), error) {
+	root, home, work, err := prepareSandbox()
+	if err != nil {
+		return nil, nil, err
 	}
 
 	runCtx, cancel := context.WithCancel(ctx)
@@ -446,7 +455,7 @@ func spawn(ctx context.Context, binary string, sc Scenario, cols, rows int, scr 
 				}
 				_, _ = scr.Write(chunk)
 				responder.feed(chunk, scr, func(resp []byte) {
-					if _, werr := ptmx.Write(resp); werr == nil {
+					if werr := h.writeTerminalResponse(resp); werr == nil {
 						queriesAnswered.Add(1)
 					}
 				})
@@ -511,8 +520,22 @@ func (h *ptyHarness) diagnostic(scr *screen.Screen) string {
 	return fmt.Sprintf("queries_answered=%d screen=%q raw_tail=%q", queries, excerpt(snapshotText(scr), 2000), string(raw))
 }
 
+func (h *ptyHarness) writeBytes(b []byte) error {
+	h.writeMu.Lock()
+	defer h.writeMu.Unlock()
+	_, err := h.ptmx.Write(b)
+	return err
+}
+
+// writeTerminalResponse serializes emulator answers with proof input.
+// These bytes are not recorded as operator input: they are terminal
+// implementation responses to queries the child itself emitted.
+func (h *ptyHarness) writeTerminalResponse(b []byte) error {
+	return h.writeBytes(b)
+}
+
 func (h *ptyHarness) writeString(s string) error {
-	_, err := h.ptmx.Write([]byte(s))
+	err := h.writeBytes([]byte(s))
 	if err == nil && h.recorder != nil {
 		h.recorder.event("i", s)
 	}
@@ -575,9 +598,18 @@ var inputProofVersionRe = regexp.MustCompile(`\d+\.\d+(?:\.\d+)?`)
 // extracts the first semver-shaped token. This mirrors production pin
 // probing while staying local to the development harness.
 func probeVersion(ctx context.Context, binary string) string {
+	root, home, work, err := prepareSandbox()
+	if err != nil {
+		return ""
+	}
+	defer func() { _ = os.RemoveAll(root) }()
+	env := isolatedEnv(home, root, nil)
 	for _, arg := range []string{"--version", "version"} {
 		cctx, cancel := context.WithTimeout(ctx, versionProbeTimeout)
-		out, _ := exec.CommandContext(cctx, binary, arg).CombinedOutput()
+		cmd := exec.CommandContext(cctx, binary, arg)
+		cmd.Dir = work
+		cmd.Env = env
+		out, _ := cmd.CombinedOutput()
 		cancel()
 		if v := inputProofVersionRe.FindString(string(out)); v != "" {
 			return v
