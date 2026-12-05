@@ -105,3 +105,34 @@ func LookupExeFor(pl Placement, name string, userBinPatterns []string) string {
 	}
 	return ""
 }
+
+// ProbeArgv wraps a non-interactive probe for the session placement. In
+// nsenter mode the probe must resolve and execute on the host, not in the
+// daemon container; the returned argv is the literal wrapper suitable for
+// both exec.Command and audit. Empty output means the probe cannot be
+// placed honestly.
+func ProbeArgv(pl Placement, cwd string, argv []string) []string {
+	if len(argv) == 0 {
+		return nil
+	}
+	if !pl.Nsenter {
+		return append([]string(nil), argv...)
+	}
+	if strings.TrimSpace(pl.User) == "" {
+		return nil
+	}
+	if cwd == "" {
+		cwd = pl.Home()
+	}
+	inner := "cd " + squote(cwd) + " && exec " + sjoin(argv)
+	return []string{"nsenter", "-t", "1", "-m", "-u", "-i", "-n", "-p", "su", pl.User, "-c", inner}
+}
+
+func squote(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'" }
+func sjoin(argv []string) string {
+	out := make([]string, len(argv))
+	for i, a := range argv {
+		out[i] = squote(a)
+	}
+	return strings.Join(out, " ")
+}

@@ -181,6 +181,13 @@ func resolvePinProbeExe(pl hostctx.Placement, tool string) string {
 // hard timeout and extracts a semver-ish token. Env is scrubbed like the
 // session spawn path — TU_* never reaches a child.
 func probeVersionExe(exe, arg string) string {
+	return probeVersionArgv([]string{exe, arg})
+}
+
+func probeVersionArgv(argv []string) string {
+	if len(argv) == 0 {
+		return ""
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), pinProbeTimeout)
 	defer cancel()
 	env := make([]string, 0, len(os.Environ()))
@@ -190,7 +197,7 @@ func probeVersionExe(exe, arg string) string {
 		}
 		env = append(env, e)
 	}
-	cmd := exec.CommandContext(ctx, exe, arg)
+	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	cmd.Env = env
 	out, _ := cmd.CombinedOutput() // several CLIs print versions on stderr
 	return versionRe.FindString(string(out))

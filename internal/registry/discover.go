@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/jedafe/terminu/internal/db/gen"
+	"github.com/jedafe/terminu/internal/hostctx"
 )
 
 // discoveryTimeout bounds one --help scrape — a hanging tool can't stall
@@ -35,6 +36,21 @@ const discoveryFlagCap = 30
 // their manifests exist, so the caller never re-enters.
 const discoverCooldown = 15 * time.Minute
 
+// ProbeArgv returns the literal probe argv for this registry placement.
+// In nsenter mode the bare tool is resolved by the host shell inside the
+// host namespaces; in host/container mode it is resolved before audit.
+func (r *Registry) ProbeArgv(cwd, exe string, args ...string) []string {
+	logical := append([]string{exe}, args...)
+	if r.placement.Nsenter {
+		return hostctx.ProbeArgv(r.placement, cwd, logical)
+	}
+	path := r.ResolveExe(exe)
+	if path == "" {
+		return nil
+	}
+	return append([]string{path}, args...)
+}
+
 // Discover runs `{exe} --help` on the local target, parses its
 // subcommand list + flag table, and writes provisional `discovered`
 // manifests — one per subcommand and one per flag. Returns the
@@ -45,18 +61,18 @@ func (r *Registry) Discover(ctx context.Context, exe string) ([]*Manifest, error
 	if exe == "" || strings.ContainsAny(exe, "/\\ \t") {
 		return nil, ErrInvalidManifest // bare binary names only
 	}
-	path := r.ResolveExe(exe)
-	if path == "" {
+	probeArgv := r.ProbeArgv("", exe, "--help")
+	if len(probeArgv) == 0 {
 		return nil, errors.New("no such binary: " + exe)
 	}
-	return r.DiscoverResolved(ctx, exe, path)
+	return r.DiscoverResolved(ctx, exe, probeArgv)
 }
 
 // DiscoverResolved is Discover with the already-resolved executable path.
 // Broker callers resolve before writing their intent row so audit and exec
 // name the same literal argv.
-func (r *Registry) DiscoverResolved(ctx context.Context, exe, path string) ([]*Manifest, error) {
-	subs, flags, err := scrapeHelp(ctx, path)
+func (r *Registry) DiscoverResolved(ctx context.Context, exe string, probeArgv []string) ([]*Manifest, error) {
+	subs, flags, err := scrapeHelp(ctx, probeArgv)
 	if err != nil {
 		return nil, err
 	}
@@ -211,7 +227,7 @@ func parseFlagLine(line string) (disp, canon, desc string, ok bool) {
 // through to the next argv form (ls help errors with output; it isn't
 // a help screen). Env scrubbing matches the session spawn path —
 // daemon config never leaks into a child (TU_* is deployment secret).
-func scrapeHelp(ctx context.Context, exe string) (subs, flags []subcmd, err error) {
+func scrapeHelp(ctx context.Context, argv []string) (subs, flags []subcmd, err error) {
 	env := make([]string, 0, len(os.Environ()))
 	for _, e := range os.Environ() {
 		if strings.HasPrefix(e, "TU_") {
@@ -220,7 +236,7 @@ func scrapeHelp(ctx context.Context, exe string) (subs, flags []subcmd, err erro
 		env = append(env, e)
 	}
 	c, cancel := context.WithTimeout(ctx, discoveryTimeout)
-	cmd := exec.CommandContext(c, exe, "--help")
+	cmd := exec.CommandContext(c, argv[0], argv[1:]...)
 	cmd.Env = env
 	out, runErr := cmd.CombinedOutput()
 	cancel()
@@ -669,23 +685,23 @@ func (r *Registry) ProbeSlash(ctx context.Context, app, cwd string) (map[string]
 	if argv == nil {
 		return nil, fmt.Errorf("no probe for %s", app)
 	}
-	exe := r.ResolveExe(app)
-	if exe == "" {
+	probeArgv := r.ProbeArgv(cwd, app, argv...)
+	if len(probeArgv) == 0 {
 		return nil, fmt.Errorf("%s not resolvable", app)
 	}
-	return r.ProbeSlashResolved(ctx, app, exe, cwd)
+	return r.ProbeSlashResolved(ctx, app, probeArgv, cwd)
 }
 
 // ProbeSlashResolved is ProbeSlash with the same resolved executable path
 // the broker audited before execution.
-func (r *Registry) ProbeSlashResolved(ctx context.Context, app, exe, cwd string) (map[string]string, error) {
+func (r *Registry) ProbeSlashResolved(ctx context.Context, app string, probeArgv []string, cwd string) (map[string]string, error) {
 	argv := slashProbes[app]
 	if argv == nil {
 		return nil, fmt.Errorf("no probe for %s", app)
 	}
 	cctx, cancel := context.WithTimeout(ctx, discoveryTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(cctx, exe, argv...)
+	cmd := exec.CommandContext(cctx, probeArgv[0], probeArgv[1:]...)
 	env := make([]string, 0, len(os.Environ()))
 	for _, e := range os.Environ() {
 		if !strings.HasPrefix(e, "TU_") {
@@ -693,7 +709,7 @@ func (r *Registry) ProbeSlashResolved(ctx context.Context, app, exe, cwd string)
 		}
 	}
 	cmd.Env = env
-	if cwd != "" {
+	if cwd != "" && !r.placement.Nsenter {
 		cmd.Dir = cwd
 	}
 	out, err := cmd.CombinedOutput()

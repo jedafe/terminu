@@ -2,6 +2,7 @@ package hostctx
 
 import (
 	"os"
+	"strings"
 	"testing"
 )
 
@@ -27,5 +28,21 @@ func TestNsenterHomeDoesNotUseContainerPasswdOrDaemonFallback(t *testing.T) {
 	p.HomeDir = "/srv/custom"
 	if got := p.Home(); got != "/srv/custom" {
 		t.Fatalf("override home = %q", got)
+	}
+}
+
+func TestProbeArgvNsenterWrapsHostExecution(t *testing.T) {
+	got := ProbeArgv(Placement{User: "operator", Nsenter: true}, "/work dir", []string{"devin", "--version"})
+	if len(got) == 0 || got[0] != "nsenter" {
+		t.Fatalf("nsenter probe argv = %#v", got)
+	}
+	inner := got[len(got)-1]
+	for _, want := range []string{"cd '/work dir'", "exec 'devin' '--version'"} {
+		if !strings.Contains(inner, want) {
+			t.Fatalf("inner %q missing %q (argv %#v)", inner, want, got)
+		}
+	}
+	if got := ProbeArgv(Placement{}, "", []string{"devin"}); len(got) != 1 || got[0] != "devin" {
+		t.Fatalf("direct probe argv = %#v", got)
 	}
 }

@@ -25,6 +25,7 @@ import (
 	"github.com/jedafe/terminu/internal/config"
 	"github.com/jedafe/terminu/internal/db/gen"
 	"github.com/jedafe/terminu/internal/domain"
+	"github.com/jedafe/terminu/internal/hostctx"
 	"github.com/jedafe/terminu/internal/proc"
 	"github.com/jedafe/terminu/internal/screen"
 	"github.com/jedafe/terminu/internal/shellenv"
@@ -619,20 +620,26 @@ var errPinNoVersion = errors.New("pin probe returned no version")
 // system principal owns the rows.
 func (m *Manager) SetBroker(br *broker.Broker) {
 	m.pins.setExecute(func(tool string) string {
-		exe := resolvePinProbeExe(m.cfg.HostPlacement(), tool)
-		if exe == "" {
-			return "" // no child executed, so there is nothing to audit
-		}
+		pl := m.cfg.HostPlacement()
 		for _, arg := range []string{"--version", "version"} {
+			probeArgv := hostctx.ProbeArgv(pl, pl.Home(), []string{tool, arg})
+			if !pl.Nsenter {
+				exe := resolvePinProbeExe(pl, tool)
+				if exe == "" {
+					return "" // no child executed, so there is nothing to audit
+				}
+				probeArgv = []string{exe, arg}
+			}
+			if len(probeArgv) == 0 {
+				return ""
+			}
 			op := broker.Op{
 				Actor: auth.SystemPrincipal, Action: "adapter.pin_probe", Target: "local",
-				// The row names the resolved executable — per-user bin
-				// resolution is part of the execution identity.
-				Argv: []string{exe, arg}, Risk: broker.RiskInformational,
+				Argv: probeArgv, Risk: broker.RiskInformational,
 			}
 			ver := ""
 			err := br.Execute(context.Background(), op, func() error {
-				ver = probeVersionExe(exe, arg)
+				ver = probeVersionArgv(probeArgv)
 				if ver == "" {
 					return errPinNoVersion
 				}
