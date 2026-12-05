@@ -39,7 +39,12 @@ func TestAuditRouteAccess(t *testing.T) {
 	if err := q.WriteAudit(ctx, gen.WriteAuditParams{
 		Actor: "admin", Action: "terminal.spawn", Target: "local", Argv: "/bin/sh /tmp", Result: "ok",
 	}); err != nil {
-		t.Fatalf("write audit: %v", err)
+		t.Fatalf("write legacy audit: %v", err)
+	}
+	if err := q.WriteAudit(ctx, gen.WriteAuditParams{
+		Actor: "admin", Action: "command.discover", Target: "local", Argv: `["/bin/fakecli","--help"]`, Result: "ok",
+	}); err != nil {
+		t.Fatalf("write canonical audit: %v", err)
 	}
 
 	s := &Server{
@@ -103,11 +108,29 @@ func TestAuditRouteAccess(t *testing.T) {
 	if status != http.StatusOK {
 		t.Fatalf("admin status = %d, want 200", status)
 	}
-	if len(rows) != 1 {
-		t.Fatalf("audit rows = %#v, want one row", rows)
+	if len(rows) != 2 {
+		t.Fatalf("audit rows = %#v, want two rows", rows)
 	}
-	row := rows[0]
-	if row["actor"] != "admin" || row["action"] != "terminal.spawn" || row["argv"] != "/bin/sh /tmp" || row["result"] != "ok" {
-		t.Fatalf("audit row shape/content: %#v", row)
+	canonical := rows[0]
+	if canonical["actor"] != "admin" || canonical["action"] != "command.discover" || canonical["argv"] != `["/bin/fakecli","--help"]` || canonical["result"] != "ok" {
+		t.Fatalf("canonical audit row shape/content: %#v", canonical)
+	}
+	if canonical["argv_format"] != "json_array" {
+		t.Fatalf("canonical argv_format = %#v", canonical["argv_format"])
+	}
+	structured, ok := canonical["argv_structured"].([]any)
+	if !ok || len(structured) != 2 || structured[0] != "/bin/fakecli" || structured[1] != "--help" {
+		t.Fatalf("canonical argv_structured = %#v", canonical["argv_structured"])
+	}
+
+	legacy := rows[1]
+	if legacy["actor"] != "admin" || legacy["action"] != "terminal.spawn" || legacy["argv"] != "/bin/sh /tmp" || legacy["result"] != "ok" {
+		t.Fatalf("legacy audit row shape/content: %#v", legacy)
+	}
+	if legacy["argv_format"] != "legacy_text" {
+		t.Fatalf("legacy argv_format = %#v", legacy["argv_format"])
+	}
+	if structured, present := legacy["argv_structured"]; !present || structured != nil {
+		t.Fatalf("legacy argv_structured = %#v (present %v), want explicit null", structured, present)
 	}
 }

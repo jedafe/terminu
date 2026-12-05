@@ -663,13 +663,54 @@ func (s *Server) putWorkspace(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]string{"status": "ok"})
 }
 
+// auditOut is the admin API shape of one audit row. `argv` remains the
+// exact stored TEXT value so legacy rows and existing operators lose no
+// evidence; canonical rows additionally decode into argv_structured.
+// argv_format is the provenance discriminator — never guess structure by
+// space-splitting legacy text, because argument boundaries are unrecoverable.
+type auditOut struct {
+	ID             int64    `json:"id"`
+	Actor          string   `json:"actor"`
+	ActorID        *int64   `json:"actor_id,omitempty"`
+	Action         string   `json:"action"`
+	Target         string   `json:"target"`
+	Argv           string   `json:"argv"`
+	ArgvStructured []string `json:"argv_structured"`
+	ArgvFormat     string   `json:"argv_format"`
+	Result         string   `json:"result"`
+	At             string   `json:"at"`
+}
+
+func auditRowOut(row gen.AuditLog) auditOut {
+	out := auditOut{
+		ID: row.ID, Actor: row.Actor, Action: row.Action, Target: row.Target,
+		Argv: row.Argv, ArgvFormat: "legacy_text", Result: row.Result, At: row.At,
+	}
+	if row.ActorID.Valid {
+		id := row.ActorID.Int64
+		out.ActorID = &id
+	}
+	if strings.HasPrefix(strings.TrimSpace(row.Argv), "[") {
+		var argv []string
+		if err := json.Unmarshal([]byte(row.Argv), &argv); err == nil {
+			out.ArgvStructured = argv
+			out.ArgvFormat = "json_array"
+		}
+	}
+	return out
+}
+
 func (s *Server) listAudit(w http.ResponseWriter, r *http.Request) {
 	rows, err := s.q.ListAudit(r.Context(), 200)
 	if err != nil {
 		s.internalErr(w, err)
 		return
 	}
-	writeJSON(w, 200, rows)
+	out := make([]auditOut, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, auditRowOut(row))
+	}
+	writeJSON(w, 200, out)
 }
 
 // ---------- alerts ----------

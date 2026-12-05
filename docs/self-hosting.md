@@ -293,8 +293,13 @@ Every privileged lifecycle action — spawn, terminate, bulk clear, profile
 launch, discovery probe — appends to `audit_log` with actor, action,
 target, redacted argv, result, and timestamp.
 
-The authenticated admin API route is `GET /api/audit`. Example using a
-temporary cookie jar:
+The authenticated admin API route is `GET /api/audit`. Each row keeps the
+stored raw `argv` string for compatibility. Rows written by the current
+broker also carry `argv_structured` (the decoded canonical JSON argv array)
+and `argv_format: "json_array"`; rows written before canonical audit argv
+keep `argv_format: "legacy_text"` and an explicit null structured value —
+the API never space-splits old rows and pretends their argument boundaries
+are recoverable. Example using a temporary cookie jar:
 
 ```sh
 curl -fsS -c terminu-cookies.txt \
