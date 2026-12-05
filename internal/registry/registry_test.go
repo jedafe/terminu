@@ -17,6 +17,29 @@ import (
 	"github.com/jedafe/terminu/internal/hostctx"
 )
 
+// discoverForTest walks the same probe chain production uses, but without
+// the broker wrapper — server tests own the audit assertions. Registry tests
+// use it to verify parsing/persistence behavior in isolation.
+func discoverForTest(t *testing.T, ctx context.Context, r *Registry, exe string) ([]*Manifest, error) {
+	t.Helper()
+	probes, err := r.DiscoveryProbeArgvs(exe)
+	if err != nil {
+		return nil, err
+	}
+	var lastErr error
+	for _, argv := range probes {
+		probe, err := r.ProbeHelp(ctx, exe, argv)
+		if err == nil {
+			return r.PersistDiscovery(ctx, exe, probe)
+		}
+		lastErr = err
+	}
+	if lastErr == nil {
+		lastErr = errors.New("no discovery probe ran")
+	}
+	return nil, lastErr
+}
+
 // The curated set must always decode — a malformed builtin file is a
 // build-time bug, not a runtime surprise.
 func TestBuiltinSetDecodes(t *testing.T) {
@@ -200,7 +223,6 @@ func TestDiscoveryReservationCooldown(t *testing.T) {
 	if !r.ReserveDiscovery("no-such-binary-xyz") {
 		t.Fatal("first attempt should reserve")
 	}
-	_, _ = r.Discover(ctx, "no-such-binary-xyz")
 	if r.ReserveDiscovery("no-such-binary-xyz") {
 		t.Fatal("retry inside cooldown should be skipped")
 	}
@@ -229,7 +251,7 @@ func TestDiscoverReplacesStale(t *testing.T) {
 	defer func() { _ = d.Close() }()
 	r := New(gen.New(d), t.TempDir(), hostctx.Placement{})
 
-	got, err := r.Discover(ctx, "fakecli")
+	got, err := discoverForTest(t, ctx, r, "fakecli")
 	if err != nil || len(got) != 2 {
 		t.Fatalf("discover: %v got=%v", err, got)
 	}
@@ -239,7 +261,7 @@ func TestDiscoverReplacesStale(t *testing.T) {
 	}
 	// Second run drops oldsub, adds newsub.
 	write("  newsub     does new\n")
-	if _, err := r.Discover(ctx, "fakecli"); err != nil {
+	if _, err := discoverForTest(t, ctx, r, "fakecli"); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := r.Get("fakecli.oldsub"); ok {
@@ -269,17 +291,56 @@ func TestDiscoverReadsStderrHelp(t *testing.T) {
 	defer func() { _ = d.Close() }()
 	r := New(gen.New(d), t.TempDir(), hostctx.Placement{})
 
-	got, err := r.Discover(ctx, "stderrcli")
+	got, err := discoverForTest(t, ctx, r, "stderrcli")
 	if err != nil || len(got) != 1 || got[0].ID != "stderrcli.go" {
 		t.Fatalf("stderr scrape: %v got=%v", err, got)
 	}
 }
 
-// Fallback help argv forms are deliberately not executed: each brokered
-// probe must name one exact argv, so an unaudited -h/help fallback chain
-// would violate the execution contract. Tools without --help simply do
-// not auto-discover.
-func TestDiscoverDoesNotExecuteUnauditedHelpFallbacks(t *testing.T) {
+// Probe execution and manifest persistence are separate stages: parsing a
+// real help probe must not write rows, and persistence consumes only the
+// probe evidence it is handed.
+func TestDiscoveryProbeAndPersistenceAreSeparate(t *testing.T) {
+	ctx := context.Background()
+	bin := t.TempDir()
+	exe := filepath.Join(bin, "stagecli")
+	body := "#!/bin/sh\nprintf 'Commands:\\n  run   do it\\n'\n"
+	if err := os.WriteFile(exe, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	d, err := db.Open(ctx, filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatalf("db: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+	r := New(gen.New(d), t.TempDir(), hostctx.Placement{})
+	probes, err := r.DiscoveryProbeArgvs("stagecli")
+	if err != nil || len(probes) == 0 {
+		t.Fatalf("probe plan: %v %#v", err, probes)
+	}
+	probe, err := r.ProbeHelp(ctx, "stagecli", probes[0])
+	if err != nil {
+		t.Fatalf("probe help: %v", err)
+	}
+	if got := len(r.ListDiscovered()); got != 0 {
+		t.Fatalf("probe alone persisted %d manifests", got)
+	}
+	ms, err := r.PersistDiscovery(ctx, "stagecli", probe)
+	if err != nil || len(ms) != 1 {
+		t.Fatalf("persist probe: %v len=%d", err, len(ms))
+	}
+	if got := len(r.ListDiscovered()); got != 1 {
+		t.Fatalf("persisted manifests = %d, want 1", got)
+	}
+}
+
+// The help fallback chain is part of §04 discovery. Registry behavior
+// verifies that --help/-h failures fall through to the help subcommand;
+// server tests verify that each exact argv is brokered and audited
+// independently rather than hidden inside one composite execution.
+func TestDiscoverHelpFallbackChain(t *testing.T) {
 	ctx := context.Background()
 	bin := t.TempDir()
 	exe := filepath.Join(bin, "subcli")
@@ -303,9 +364,9 @@ exit 2
 	defer func() { _ = d.Close() }()
 	r := New(gen.New(d), t.TempDir(), hostctx.Placement{})
 
-	got, err := r.Discover(ctx, "subcli")
-	if err == nil || len(got) != 0 {
-		t.Fatalf("unaudited help fallback executed: err=%v got=%v", err, got)
+	got, err := discoverForTest(t, ctx, r, "subcli")
+	if err != nil || len(got) != 1 || got[0].ID != "subcli.run" {
+		t.Fatalf("help fallback discovery: err=%v got=%v", err, got)
 	}
 }
 
@@ -579,7 +640,7 @@ func TestDiscoverResolvesOffPathExe(t *testing.T) {
 	r := New(gen.New(d), t.TempDir(), hostctx.Placement{})
 	r.exePath = map[string]string{"offpath": bin}
 
-	got, err := r.Discover(ctx, "offpath")
+	got, err := discoverForTest(t, ctx, r, "offpath")
 	if err != nil || len(got) != 1 || got[0].ID != "offpath.go" {
 		t.Fatalf("off-path discover: %v got=%v", err, got)
 	}

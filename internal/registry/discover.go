@@ -51,39 +51,85 @@ func (r *Registry) ProbeArgv(cwd, exe string, args ...string) []string {
 	return append([]string{path}, args...)
 }
 
-// Discover runs `{exe} --help` on the local target, parses its
-// subcommand list + flag table, and writes provisional `discovered`
-// manifests — one per subcommand and one per flag. Returns the
-// manifests written this run.
-// `exe` is required: discovery is per-tool and invoked explicitly
-// (GET /api/discovered?exe=).
-func (r *Registry) Discover(ctx context.Context, exe string) ([]*Manifest, error) {
-	if exe == "" || strings.ContainsAny(exe, "/\\ \t") {
-		return nil, ErrInvalidManifest // bare binary names only
-	}
-	probeArgv := r.ProbeArgv("", exe, "--help")
-	if len(probeArgv) == 0 {
-		return nil, errors.New("no such binary: " + exe)
-	}
-	return r.DiscoverResolved(ctx, exe, probeArgv)
+// discoveryHelpSuffixes is the help-form chain tried in order — many
+// CLIs expose help under a different flag or subcommand (ssh: -h,
+// docker-style: help). Each suffix becomes one independently brokered
+// argv in the server; never run the chain inside one audit row.
+var discoveryHelpSuffixes = [][]string{{"--help"}, {"-h"}, {"help"}}
+
+// ValidDiscoveryExe reports whether exe is a bare binary name discovery
+// may resolve — paths/whitespace are never accepted from the API.
+func ValidDiscoveryExe(exe string) bool {
+	return exe != "" && !strings.ContainsAny(exe, "/\\ \t")
 }
 
-// DiscoverResolved is Discover with the already-resolved executable path.
-// Broker callers resolve before writing their intent row so audit and exec
-// name the same literal argv.
-func (r *Registry) DiscoverResolved(ctx context.Context, exe string, probeArgv []string) ([]*Manifest, error) {
+// DiscoveryProbeArgvs plans one literal argv per help form. Resolution
+// happens before broker audit so every row names exactly what execution
+// will run; in nsenter mode the host shell performs the final bare-name
+// resolution inside the host namespaces. Execution order is the slice
+// order, and callers stop at the first parseable probe.
+func (r *Registry) DiscoveryProbeArgvs(exe string) ([][]string, error) {
+	if !ValidDiscoveryExe(exe) {
+		return nil, ErrInvalidManifest
+	}
+	out := make([][]string, 0, len(discoveryHelpSuffixes))
+	for _, suffix := range discoveryHelpSuffixes {
+		if argv := r.ProbeArgv("", exe, suffix...); len(argv) > 0 {
+			out = append(out, argv)
+		}
+	}
+	if len(out) == 0 {
+		return nil, errors.New("no such binary: " + exe)
+	}
+	return out, nil
+}
+
+// HelpProbe is the parsed result of one executed help probe. It is
+// deliberately opaque: the server can carry it from brokered execution to
+// persistence, but cannot mutate or fabricate the probe evidence.
+type HelpProbe struct {
+	subs  []subcmd
+	flags []subcmd
+}
+
+// ProbeHelp executes exactly one already-resolved help argv and parses
+// its output. This function is probe mechanics only — it never writes
+// manifests. Production callers invoke it inside broker.Execute so the
+// child process is policy-checked and audited before persistence happens.
+func (r *Registry) ProbeHelp(ctx context.Context, exe string, probeArgv []string) (*HelpProbe, error) {
+	if !ValidDiscoveryExe(exe) {
+		return nil, ErrInvalidManifest
+	}
+	if len(probeArgv) == 0 {
+		return nil, errors.New("empty help probe argv")
+	}
 	subs, flags, err := scrapeHelp(ctx, probeArgv)
 	if err != nil {
 		return nil, err
 	}
+	return &HelpProbe{subs: subs, flags: flags}, nil
+}
+
+// PersistDiscovery writes a successful probe's provisional `discovered`
+// manifests — one per subcommand and one per flag. Persistence is
+// deliberately separate from ProbeHelp: database writes are not target
+// execution and must not make the broker's execution outcome row lie.
+// Returns the manifests written this run.
+func (r *Registry) PersistDiscovery(ctx context.Context, exe string, probe *HelpProbe) ([]*Manifest, error) {
+	if !ValidDiscoveryExe(exe) {
+		return nil, ErrInvalidManifest
+	}
+	if probe == nil || len(probe.subs)+len(probe.flags) == 0 {
+		return nil, errors.New("empty help probe")
+	}
 	// A successful scrape replaces the exe's provisional set wholesale —
-	// subs dropped from --help since the last run leave no stale rows.
-	// On scrape failure the old set survives (better stale than empty).
+	// subs dropped from help output since the last run leave no stale rows.
+	// On probe failure the old set survives (better stale than empty).
 	if err := r.q.DeleteDiscoveredManifests(ctx, exe); err != nil {
 		return nil, err
 	}
 	var out []*Manifest
-	for _, s := range subs {
+	for _, s := range probe.subs {
 		m := &Manifest{
 			// IDs are canonical dotted-lowercase (idRe) — a CamelCase
 			// sub still validates; argv keeps the real-case token.
@@ -105,7 +151,7 @@ func (r *Registry) DiscoverResolved(ctx context.Context, exe string, probeArgv [
 		}
 		out = append(out, m)
 	}
-	for _, f := range flags {
+	for _, f := range probe.flags {
 		m := &Manifest{
 			// Flag manifests live in a .flag. id segment — never
 			// shadow a subcommand of the same name; argv keeps the

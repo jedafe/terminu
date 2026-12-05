@@ -8,6 +8,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -153,6 +154,58 @@ func (s *Server) probeDue(app string) bool {
 	return false
 }
 
+// errDiscoveryPersistence marks the post-probe database half of discovery.
+// It is deliberately distinct from target execution failure: the broker's
+// outcome row describes only the child process, while a manifest-write
+// failure is an internal storage error.
+var errDiscoveryPersistence = errors.New("discovery persistence failed")
+
+// executeDiscoveryProbes runs the planned help argv chain in order, one
+// broker operation per exact argv. A form that errors or has no parseable
+// help table is audited as that probe's error and the next form is tried;
+// the first parseable probe is persisted outside the broker closure. Audit
+// failure stops the chain immediately — continuing would multiply privileged
+// executions while the audit subsystem is already known to be lossy.
+func (s *Server) executeDiscoveryProbes(ctx context.Context, p *auth.Principal, exe string, probes [][]string) ([]*registry.Manifest, error) {
+	var lastErr error
+	for _, path := range probes {
+		if len(path) == 0 {
+			continue
+		}
+		op := broker.Op{
+			Actor: p, Action: "command.discover", Target: "local",
+			Argv: path, Risk: broker.RiskControlled,
+		}
+		if err := s.br.Check(op); err != nil {
+			return nil, err
+		}
+		var probe *registry.HelpProbe
+		err := s.br.Execute(ctx, op, func() error {
+			var perr error
+			probe, perr = s.reg.ProbeHelp(ctx, exe, path)
+			return perr
+		})
+		if broker.IsAuditError(err) {
+			return nil, err
+		}
+		if err == nil {
+			ms, perr := s.reg.PersistDiscovery(ctx, exe, probe)
+			if perr != nil {
+				return nil, fmt.Errorf("%w: %w", errDiscoveryPersistence, perr)
+			}
+			return ms, nil
+		}
+		lastErr = err
+		if ctx.Err() != nil {
+			break // a canceled request must not launch the remaining chain
+		}
+	}
+	if lastErr == nil {
+		lastErr = errors.New("no executable help probe")
+	}
+	return nil, lastErr
+}
+
 // commandSummary is the palette/list row shape — full manifests only
 // come down on the detail route.
 type commandSummary struct {
@@ -258,28 +311,28 @@ func (s *Server) commandContext(w http.ResponseWriter, r *http.Request) {
 	}
 	if cover == 0 && len(procs) > 0 && procs[0] != tool {
 		exe := procs[0]
-		path := s.reg.ProbeArgv("", exe, "--help")
-		op := broker.Op{
-			Actor: principal(r), Action: "command.discover", Target: "local",
-			Argv: path, Risk: broker.RiskControlled,
-		}
+		probes, probeErr := s.reg.DiscoveryProbeArgvs(exe)
 		// Auto-discovery is opportunistic: a forbidden role simply gets no
 		// discovery. Reserve only after the policy precheck so denial does not
-		// consume the dedup window, then run the scrape inside the broker's
-		// check→execute→audit chokepoint.
-		if len(path) > 0 && s.br.Check(op) == nil && s.reg.ReserveDiscovery(exe) {
-			var dms []*registry.Manifest
-			derr := s.br.Execute(r.Context(), op, func() error {
-				var err error
-				dms, err = s.reg.DiscoverResolved(r.Context(), exe, path)
-				return err
-			})
-			if broker.IsAuditError(derr) {
-				writeAuditErr(w)
-				return
+		// consume the dedup window, then broker each help-form argv independently.
+		if probeErr == nil && len(probes) > 0 {
+			first := broker.Op{
+				Actor: principal(r), Action: "command.discover", Target: "local",
+				Argv: probes[0], Risk: broker.RiskControlled,
 			}
-			if derr == nil && len(dms) > 0 {
-				ms = s.reg.Context(procs, cwd)
+			if s.br.Check(first) == nil && s.reg.ReserveDiscovery(exe) {
+				dms, derr := s.executeDiscoveryProbes(r.Context(), principal(r), exe, probes)
+				if broker.IsAuditError(derr) {
+					writeAuditErr(w)
+					return
+				}
+				if errors.Is(derr, errDiscoveryPersistence) {
+					s.internalErr(w, derr)
+					return
+				}
+				if derr == nil && len(dms) > 0 {
+					ms = s.reg.Context(procs, cwd)
+				}
 			}
 		}
 	}
@@ -373,35 +426,34 @@ func (s *Server) discovered(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p := principal(r)
-	path := s.reg.ProbeArgv("", exe, "--help")
-	if len(path) == 0 {
+	probes, probeErr := s.reg.DiscoveryProbeArgvs(exe)
+	if probeErr != nil {
+		if errors.Is(probeErr, registry.ErrInvalidManifest) {
+			writeErr(w, 400, "invalid_manifest", "invalid tool name")
+			return
+		}
 		writeErr(w, 502, "provider_unavailable", "could not resolve "+exe)
 		return
 	}
-	op := broker.Op{
-		Actor: p, Action: "command.discover", Target: "local",
-		Argv: path, Risk: broker.RiskControlled,
-	}
-	if err := s.br.Check(op); err != nil {
-		writeErr(w, 403, "action_restricted", "role may not run discovery")
-		return
-	}
-	var ms []*registry.Manifest
-	err := s.br.Execute(r.Context(), op, func() error {
-		var derr error
-		ms, derr = s.reg.DiscoverResolved(r.Context(), exe, path)
-		return derr
-	})
+	ms, err := s.executeDiscoveryProbes(r.Context(), p, exe, probes)
 	if err != nil {
 		if broker.IsAuditError(err) {
 			writeAuditErr(w)
+			return
+		}
+		if errors.Is(err, errDiscoveryPersistence) {
+			s.internalErr(w, err)
+			return
+		}
+		if errors.Is(err, broker.ErrRestricted) {
+			writeErr(w, 403, "action_restricted", "role may not run discovery")
 			return
 		}
 		if errors.Is(err, registry.ErrInvalidManifest) {
 			writeErr(w, 400, "invalid_manifest", "invalid tool name")
 			return
 		}
-		writeErr(w, 502, "provider_unavailable", "could not read --help from "+exe)
+		writeErr(w, 502, "provider_unavailable", "could not read help from "+exe)
 		return
 	}
 	out := make([]commandSummary, 0, len(ms))
