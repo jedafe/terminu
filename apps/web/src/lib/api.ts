@@ -61,7 +61,7 @@ export const api = {
 	// §13 agent bootstrap gallery — backend-owned catalog merged with
 	// installed/running/profile status. Mutations return visible sessions.
 	agentCatalog: () => req<AgentCatalogResult>('/api/agent-catalog'),
-	launchCatalogEntry: (id: string, o: { variant?: string; resume?: boolean; cols?: number; rows?: number } = {}) =>
+	launchCatalogEntry: (id: string, o: { variant?: string; resume?: boolean; force?: boolean; cols?: number; rows?: number } = {}) =>
 		req<CatalogLaunchResult>(`/api/agent-catalog/${encodeURIComponent(id)}/launch`, {
 			method: 'POST',
 			body: JSON.stringify(o)
@@ -285,6 +285,7 @@ export interface AgentInstallMethod {
 	copy?: string;
 	notes?: string;
 	platforms?: string[];
+	mutable?: boolean;
 	available: boolean;
 	reason?: string;
 }
@@ -299,6 +300,11 @@ export interface AgentCatalogEntry {
 	runtime?: string;
 	model?: string;
 	size?: string;
+	license?: string;
+	requirements?: string;
+	min_free_gb?: number;
+	reviewed_at?: string;
+	disk_free_gb?: number;
 	logo: AgentLogo;
 	links: AgentLinks;
 	launch: AgentLaunchSpec;

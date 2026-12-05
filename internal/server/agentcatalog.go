@@ -14,11 +14,13 @@ import (
 	"path/filepath"
 	goruntime "runtime"
 	"strings"
+	"time"
 
 	"github.com/jedafe/terminu/internal/agentcatalog"
 	"github.com/jedafe/terminu/internal/broker"
 	"github.com/jedafe/terminu/internal/db/gen"
 	"github.com/jedafe/terminu/internal/domain"
+	"golang.org/x/sys/unix"
 )
 
 const catalogInstallPrefix = "install "
@@ -30,6 +32,7 @@ type catalogMethodOut struct {
 	Copy      string   `json:"copy,omitempty"`
 	Notes     string   `json:"notes,omitempty"`
 	Platforms []string `json:"platforms,omitempty"`
+	Mutable   bool     `json:"mutable,omitempty"`
 	Available bool     `json:"available"`
 	Reason    string   `json:"reason,omitempty"`
 }
@@ -45,6 +48,11 @@ type catalogEntryOut struct {
 	Runtime          string              `json:"runtime,omitempty"`
 	Model            string              `json:"model,omitempty"`
 	Size             string              `json:"size,omitempty"`
+	License          string              `json:"license,omitempty"`
+	Requirements     string              `json:"requirements,omitempty"`
+	MinFreeGB        int                 `json:"min_free_gb,omitempty"`
+	ReviewedAt       string              `json:"reviewed_at,omitempty"`
+	DiskFreeGB       float64             `json:"disk_free_gb,omitempty"`
 	Logo             agentcatalog.Logo   `json:"logo"`
 	Links            agentcatalog.Links  `json:"links"`
 	Launch           agentcatalog.Launch `json:"launch"`
@@ -179,7 +187,57 @@ func platformOK(platforms []string) bool {
 	return false
 }
 
-func methodAvailability(s *Server, e *agentcatalog.Entry, m agentcatalog.InstallMethod, inventory map[string]string, runtimeInstalled bool) (bool, string) {
+func expandCatalogHome(s *Server, exe string) string {
+	if !strings.HasPrefix(exe, "~/") || s.cfg == nil {
+		return exe
+	}
+	home := s.cfg.HostPlacement().Home()
+	if home == "" {
+		return exe
+	}
+	return filepath.Join(home, exe[2:])
+}
+
+func executableFile(path string) bool {
+	st, err := os.Stat(path)
+	return err == nil && !st.IsDir() && st.Mode()&0o111 != 0
+}
+
+// catalogExecutableAvailable resolves the session-user forms the catalog
+// supports: bare PATH/inventory names, absolute paths, and ~/ paths relative
+// to the effective session user's home. nsenter remains unknown rather than
+// falsely consulting container filesystem truth.
+func catalogExecutableAvailable(s *Server, exe string, inventory map[string]string) bool {
+	exe = expandCatalogHome(s, exe)
+	if strings.ContainsAny(exe, `/\`) {
+		if s.cfg != nil && s.cfg.HostPlacement().Nsenter {
+			return true
+		}
+		return executableFile(exe)
+	}
+	if inventory != nil {
+		if _, ok := inventory[exe]; ok {
+			return true
+		}
+	}
+	if s.reg != nil && s.reg.ResolveExe(exe) != "" {
+		return true
+	}
+	return s.cfg != nil && s.cfg.HostPlacement().Nsenter
+}
+
+func diskFreeGB(path string) (float64, bool) {
+	if path == "" {
+		return 0, false
+	}
+	var st unix.Statfs_t
+	if err := unix.Statfs(path, &st); err != nil {
+		return 0, false
+	}
+	return float64(st.Bavail) * float64(st.Bsize) / (1 << 30), true
+}
+
+func methodAvailability(s *Server, e *agentcatalog.Entry, m agentcatalog.InstallMethod, inventory map[string]string, runtimeInstalled bool, freeGB float64) (bool, string) {
 	if !platformOK(m.Platforms) {
 		return false, "not for this platform"
 	}
@@ -189,20 +247,22 @@ func methodAvailability(s *Server, e *agentcatalog.Entry, m agentcatalog.Install
 	if len(m.Argv) == 0 {
 		return true, "copy-only"
 	}
+	if e.Kind == "model" && e.MinFreeGB > 0 && freeGB >= 0 && freeGB < float64(e.MinFreeGB) {
+		return false, "insufficient disk space"
+	}
 	exe := m.Argv[0]
-	if _, ok := inventory[exe]; ok {
-		return true, ""
-	}
-	if s.reg != nil && s.reg.ResolveExe(exe) != "" {
-		return true, ""
-	}
-	// nsenter cannot resolve host binaries from the container before exec;
-	// the spawn target's own shell resolution is the honest check there.
-	if s.cfg != nil && s.cfg.HostPlacement().Nsenter {
+	if catalogExecutableAvailable(s, exe, inventory) {
 		return true, ""
 	}
 	return false, exe + " missing"
 }
+
+type modelScanResult struct {
+	installed bool
+	at        time.Time
+}
+
+const modelScanTTL = 15 * time.Second
 
 func compactModelToken(s string) string {
 	var b strings.Builder
@@ -245,8 +305,16 @@ func lmStudioModelInstalled(home, model string) bool {
 			return filepath.SkipDir
 		}
 		walked++
-		if walked > 20000 {
+		if walked > 5000 {
 			return filepath.SkipAll
+		}
+		rel, relErr := filepath.Rel(root, path)
+		depth := 0
+		if relErr == nil && rel != "." {
+			depth = strings.Count(rel, string(filepath.Separator)) + 1
+		}
+		if d.IsDir() && depth >= 3 {
+			return filepath.SkipDir
 		}
 		if strings.Contains(compactModelToken(filepath.Base(path)), want) {
 			found = true
@@ -262,13 +330,38 @@ func modelInstalledOnDisk(s *Server, e *agentcatalog.Entry) bool {
 		return false
 	}
 	home := s.cfg.HostPlacement().Home()
+	key := home + "\x00" + e.Runtime + "\x00" + e.Model
+	now := time.Now()
+	s.modelScanMu.Lock()
+	if s.modelScan != nil {
+		if hit, ok := s.modelScan[key]; ok && now.Sub(hit.at) < modelScanTTL {
+			s.modelScanMu.Unlock()
+			return hit.installed
+		}
+	}
+	s.modelScanMu.Unlock()
+
+	installed := false
 	switch e.Runtime {
 	case "ollama":
-		return ollamaModelInstalled(home, e.Model)
+		installed = ollamaModelInstalled(home, e.Model)
 	case "lmstudio":
-		return lmStudioModelInstalled(home, e.Model)
+		installed = lmStudioModelInstalled(home, e.Model)
 	}
-	return false
+
+	s.modelScanMu.Lock()
+	if s.modelScan == nil {
+		s.modelScan = map[string]modelScanResult{}
+	}
+	s.modelScan[key] = modelScanResult{installed: installed, at: now}
+	s.modelScanMu.Unlock()
+	return installed
+}
+
+func (s *Server) invalidateModelScan() {
+	s.modelScanMu.Lock()
+	s.modelScan = nil
+	s.modelScanMu.Unlock()
 }
 
 func (s *Server) catalogView(r *http.Request) ([]catalogEntryOut, error) {
@@ -299,6 +392,12 @@ func (s *Server) catalogView(r *http.Request) ([]catalogEntryOut, error) {
 		}
 	}
 	byID := catalogEntryIndex(entries)
+	freeGB := -1.0
+	if s.cfg != nil && !s.cfg.HostPlacement().Nsenter {
+		if free, ok := diskFreeGB(s.cfg.HostPlacement().Home()); ok {
+			freeGB = free
+		}
+	}
 	out := make([]catalogEntryOut, 0, len(entries))
 	for _, e := range entries {
 		installed := false
@@ -324,15 +423,15 @@ func (s *Server) catalogView(r *http.Request) ([]catalogEntryOut, error) {
 			ID: e.ID, Kind: e.Kind, Name: e.Name, Tool: e.Tool,
 			Publisher: e.Publisher, Description: e.Description,
 			Executables: e.Executables, Runtime: e.Runtime, Model: e.Model,
-			Size: e.Size, Logo: e.Logo, Links: e.Links, Launch: e.Launch,
+			Size: e.Size, License: e.License, Requirements: e.Requirements, MinFreeGB: e.MinFreeGB, ReviewedAt: e.ReviewedAt, Logo: e.Logo, Links: e.Links, Launch: e.Launch,
 			Source: e.Source, Installed: installed, Running: entryRunning(e, sessions, agentTools),
-			RuntimeInstalled: runtimeInstalled, ModelInstalled: modelInstalledOnDisk(s, e), Unverified: s.cfg != nil && s.cfg.HostPlacement().Nsenter, ProfileID: profileForEntry(profiles, e), Executable: exeFound,
+			RuntimeInstalled: runtimeInstalled, ModelInstalled: modelInstalledOnDisk(s, e), DiskFreeGB: max(freeGB, 0), Unverified: s.cfg != nil && s.cfg.HostPlacement().Nsenter, ProfileID: profileForEntry(profiles, e), Executable: exeFound,
 		}
 		for _, m := range e.Install {
-			avail, reason := methodAvailability(s, e, m, inventory, runtimeInstalled)
+			avail, reason := methodAvailability(s, e, m, inventory, runtimeInstalled, freeGB)
 			row.Install = append(row.Install, catalogMethodOut{
 				ID: m.ID, Label: m.Label, Argv: m.Argv, Copy: m.Copy,
-				Notes: m.Notes, Platforms: m.Platforms,
+				Notes: m.Notes, Platforms: m.Platforms, Mutable: m.Mutable,
 				Available: avail, Reason: reason,
 			})
 		}
@@ -373,13 +472,43 @@ func catalogEntryByID(entries []*agentcatalog.Entry, id string) *agentcatalog.En
 
 func resolveCatalogExecutable(s *Server, argv []string) []string {
 	out := append([]string(nil), argv...)
-	if len(out) == 0 || strings.ContainsAny(out[0], `/\\`) || s.reg == nil {
+	if len(out) == 0 {
+		return out
+	}
+	out[0] = expandCatalogHome(s, out[0])
+	if strings.ContainsAny(out[0], `/\`) || s.reg == nil {
 		return out
 	}
 	if p := s.reg.ResolveExe(out[0]); p != "" {
 		out[0] = p
 	}
 	return out
+}
+
+// catalogLaunchExecutableKnown applies the same installed/truth boundary the
+// gallery displays before materializing a profile. It prevents direct API
+// calls from leaving orphan profiles for executables that cannot launch in
+// placements where local truth is meaningful; nsenter remains unknown.
+func catalogLaunchExecutableKnown(s *Server, e *agentcatalog.Entry) bool {
+	if len(e.Launch.Argv) == 0 || s.cfg != nil && s.cfg.HostPlacement().Nsenter {
+		return true
+	}
+	if s.reg == nil {
+		return false
+	}
+	s.reg.EnsureApps()
+	apps, _ := s.reg.Apps()
+	inventory := map[string]string{}
+	for _, a := range apps {
+		if a.Installed {
+			inventory[a.Name] = a.Path
+		}
+	}
+	argv := resolveCatalogExecutable(s, e.Launch.Argv)
+	if len(argv) == 0 {
+		return false
+	}
+	return catalogExecutableAvailable(s, argv[0], inventory)
 }
 
 func createCatalogProfile(ctx context.Context, s *Server, e *agentcatalog.Entry) (gen.LaunchProfile, error) {
@@ -479,6 +608,7 @@ func (s *Server) launchCatalogEntry(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Variant string `json:"variant"`
 		Resume  bool   `json:"resume"`
+		Force   bool   `json:"force"`
 		Cols    int    `json:"cols"`
 		Rows    int    `json:"rows"`
 	}
@@ -500,6 +630,11 @@ func (s *Server) launchCatalogEntry(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "bad_request", "catalog entry has no launch")
 		return
 	}
+	unverified := s.cfg != nil && s.cfg.HostPlacement().Nsenter
+	if e.Kind == "model" && !body.Force && !unverified && !modelInstalledOnDisk(s, e) {
+		writeErr(w, 409, "model_not_installed", "model is not detected locally — pull/download it first or launch with force")
+		return
+	}
 	profiles, err := s.q.ListProfiles(r.Context())
 	if err != nil {
 		s.internalErr(w, err)
@@ -511,6 +646,10 @@ func (s *Server) launchCatalogEntry(w http.ResponseWriter, r *http.Request) {
 	if profileID != 0 {
 		row, err = s.q.GetProfile(r.Context(), profileID)
 	} else {
+		if !catalogLaunchExecutableKnown(s, e) {
+			writeErr(w, 400, "bad_request", "launch executable is not installed")
+			return
+		}
 		row, err = createCatalogProfile(r.Context(), s, e)
 		created = err == nil
 	}
@@ -582,9 +721,19 @@ func (s *Server) installCatalogEntry(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if e.Kind == "model" && e.MinFreeGB > 0 && (s.cfg == nil || !s.cfg.HostPlacement().Nsenter) {
+		home := ""
+		if s.cfg != nil {
+			home = s.cfg.HostPlacement().Home()
+		}
+		if free, ok := diskFreeGB(home); ok && free < float64(e.MinFreeGB) {
+			writeErr(w, 409, "install_method_unavailable", "insufficient disk space for model download")
+			return
+		}
+	}
 	argv := resolveCatalogExecutable(s, method.Argv)
 	if s.cfg == nil || !s.cfg.HostPlacement().Nsenter {
-		if filepath.Base(argv[0]) == argv[0] && s.reg.ResolveExe(argv[0]) == "" {
+		if !catalogExecutableAvailable(s, argv[0], nil) {
 			writeErr(w, 409, "install_method_unavailable", method.Argv[0]+" is not installed")
 			return
 		}

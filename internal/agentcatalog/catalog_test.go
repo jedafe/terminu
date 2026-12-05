@@ -126,3 +126,30 @@ func TestValidateSetRejectsUnknownModelRuntime(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+func TestLoadPartialModelOverlay(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "overlay.yaml")
+	body := `id: lms-llama31-8b
+kind: model
+name: Llama 3.1 8B
+links:
+  affiliate: https://example.com/model-ref
+`
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if e.ID == "lms-llama31-8b" {
+			if e.Runtime != "lmstudio" || e.Model == "" || e.Links.Affiliate == "" {
+				t.Fatalf("model overlay = %#v", e)
+			}
+			return
+		}
+	}
+	t.Fatal("model missing")
+}

@@ -39,6 +39,9 @@ type Server struct {
 	agents     []*agentcatalog.Entry
 	agentsErr  error
 
+	modelScanMu sync.Mutex
+	modelScan   map[string]modelScanResult
+
 	throttle loginThrottle
 
 	// probeMu/probeAt throttle gate-driven agent slash probes — one
@@ -80,6 +83,7 @@ func (s *Server) watchCatalogInstallExits() {
 	for ev := range ch {
 		if ev.Type == "session.exited" && ev.Session != nil && strings.HasPrefix(ev.Session.Name, catalogInstallPrefix) {
 			s.reg.RefreshApps()
+			s.invalidateModelScan()
 		}
 	}
 }

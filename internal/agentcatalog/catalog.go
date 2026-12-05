@@ -57,33 +57,39 @@ type InstallMethod struct {
 	Copy      string   `yaml:"copy" json:"copy,omitempty"`
 	Notes     string   `yaml:"notes" json:"notes,omitempty"`
 	Platforms []string `yaml:"platforms" json:"platforms,omitempty"`
+	Mutable   bool     `yaml:"mutable" json:"mutable,omitempty"`
 }
 
 type Entry struct {
-	ID          string          `yaml:"id" json:"id"`
-	Kind        string          `yaml:"kind" json:"kind"` // agent | runtime | model
-	Name        string          `yaml:"name" json:"name"`
-	Tool        string          `yaml:"tool" json:"tool,omitempty"`
-	Publisher   string          `yaml:"publisher" json:"publisher,omitempty"`
-	Description string          `yaml:"description" json:"description,omitempty"`
-	Executables []string        `yaml:"executables" json:"executables,omitempty"`
-	Runtime     string          `yaml:"runtime" json:"runtime,omitempty"`
-	Model       string          `yaml:"model" json:"model,omitempty"`
-	Size        string          `yaml:"size" json:"size,omitempty"`
-	Logo        Logo            `yaml:"logo" json:"logo"`
-	Links       Links           `yaml:"links" json:"links"`
-	Launch      Launch          `yaml:"launch" json:"launch"`
-	Install     []InstallMethod `yaml:"install" json:"install"`
-	Source      string          `yaml:"-" json:"source"`
+	ID           string          `yaml:"id" json:"id"`
+	Kind         string          `yaml:"kind" json:"kind"` // agent | runtime | model
+	Name         string          `yaml:"name" json:"name"`
+	Tool         string          `yaml:"tool" json:"tool,omitempty"`
+	Publisher    string          `yaml:"publisher" json:"publisher,omitempty"`
+	Description  string          `yaml:"description" json:"description,omitempty"`
+	Executables  []string        `yaml:"executables" json:"executables,omitempty"`
+	Runtime      string          `yaml:"runtime" json:"runtime,omitempty"`
+	Model        string          `yaml:"model" json:"model,omitempty"`
+	Size         string          `yaml:"size" json:"size,omitempty"`
+	License      string          `yaml:"license" json:"license,omitempty"`
+	Requirements string          `yaml:"requirements" json:"requirements,omitempty"`
+	MinFreeGB    int             `yaml:"min_free_gb" json:"min_free_gb,omitempty"`
+	ReviewedAt   string          `yaml:"reviewed_at" json:"reviewed_at,omitempty"`
+	Logo         Logo            `yaml:"logo" json:"logo"`
+	Links        Links           `yaml:"links" json:"links"`
+	Launch       Launch          `yaml:"launch" json:"launch"`
+	Install      []InstallMethod `yaml:"install" json:"install"`
+	Source       string          `yaml:"-" json:"source"`
 }
 
 var (
 	idRe    = regexp.MustCompile(`^[a-z0-9][a-z0-9_.-]{0,127}$`)
 	exeRe   = regexp.MustCompile(`^[a-zA-Z0-9_.+-]{1,128}$`)
 	colorRe = regexp.MustCompile(`^#[0-9a-fA-F]{6}$`)
+	dateRe  = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}$`)
 )
 
-func decode(r io.Reader, source string) ([]*Entry, error) {
+func decode(r io.Reader, source string, validate bool) ([]*Entry, error) {
 	dec := yaml.NewDecoder(r)
 	var out []*Entry
 	for {
@@ -96,8 +102,10 @@ func decode(r io.Reader, source string) ([]*Entry, error) {
 			return nil, fmt.Errorf("%w: yaml: %v", ErrInvalidCatalog, err)
 		}
 		e.Source = source
-		if err := e.Validate(); err != nil {
-			return nil, err
+		if validate {
+			if err := e.Validate(); err != nil {
+				return nil, err
+			}
 		}
 		out = append(out, &e)
 	}
@@ -111,11 +119,11 @@ func Builtin() ([]*Entry, error) {
 		return nil, err
 	}
 	defer func() { _ = f.Close() }()
-	return decode(f, "builtin")
+	return decode(f, "builtin", true)
 }
 
 // DecodeCustom parses one operator catalog stream.
-func DecodeCustom(r io.Reader) ([]*Entry, error) { return decode(r, "custom") }
+func DecodeCustom(r io.Reader) ([]*Entry, error) { return decode(r, "custom", false) }
 
 func mergeEntry(base, custom *Entry) *Entry {
 	out := *custom
@@ -139,6 +147,18 @@ func mergeEntry(base, custom *Entry) *Entry {
 	}
 	if out.Size == "" {
 		out.Size = base.Size
+	}
+	if out.ReviewedAt == "" {
+		out.ReviewedAt = base.ReviewedAt
+	}
+	if out.Requirements == "" {
+		out.Requirements = base.Requirements
+	}
+	if out.License == "" {
+		out.License = base.License
+	}
+	if out.MinFreeGB == 0 {
+		out.MinFreeGB = base.MinFreeGB
 	}
 	if out.Logo.Src == "" {
 		out.Logo.Src = base.Logo.Src
@@ -258,6 +278,15 @@ func (e *Entry) Validate() error {
 	}
 	if e.Kind == "model" && (e.Runtime == "" || e.Model == "") {
 		return bad("model entries require runtime + model")
+	}
+	if e.ReviewedAt != "" && !dateRe.MatchString(e.ReviewedAt) {
+		return bad("reviewed_at must be YYYY-MM-DD")
+	}
+	if e.MinFreeGB < 0 || e.MinFreeGB > 4096 {
+		return bad("min_free_gb out of range")
+	}
+	if len(e.License) > 160 || len(e.Requirements) > 256 {
+		return bad("license/requirements too long")
 	}
 	for _, x := range e.Executables {
 		if !exeRe.MatchString(x) {

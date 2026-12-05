@@ -29,7 +29,7 @@ var extraBinDirs = []string{
 	"~/.nix-profile/bin", "/nix/var/nix/profiles/default/bin",
 	"/opt/homebrew/bin", "/home/linuxbrew/.linuxbrew/bin",
 	"~/.nvm/versions/node/*/bin", "~/.volta/bin", "~/.asdf/shims",
-	"~/.local/share/mise/shims", "~/.local/share/pnpm",
+	"~/.local/share/mise/shims", "~/.local/share/pnpm", "~/.lmstudio/bin",
 	"~/snap/bin", "/snap/bin",
 }
 

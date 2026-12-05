@@ -67,7 +67,11 @@
 	function canLaunch(e: AgentCatalogEntry) {
 		if (!e.launch?.argv?.length && !e.launch?.shell) return false;
 		if (e.unverified) return true;
-		return e.kind === 'model' ? !!e.runtime_installed : e.installed;
+		if (e.kind === 'model') return !!e.runtime_installed && !!e.model_installed;
+		return e.installed;
+	}
+	function canTryModelLaunch(e: AgentCatalogEntry) {
+		return e.kind === 'model' && !e.model_installed && !!(e.runtime_installed || e.unverified) && !busy;
 	}
 	function shellQuote(x: string) {
 		return /^[a-zA-Z0-9_@%+=:,./-]+$/.test(x) ? x : `'${x.replaceAll("'", `'\\''`)}'`;
@@ -82,12 +86,12 @@
 		return e instanceof ApiError ? e.message : fallback;
 	}
 
-	async function launch(e: AgentCatalogEntry, variant?: string, resume = false) {
+	async function launch(e: AgentCatalogEntry, variant?: string, resume = false, force = false) {
 		if (busy) return;
 		busy = `launch:${e.id}`;
 		err = notice = '';
 		try {
-			const res = await api.launchCatalogEntry(e.id, { variant, resume, cols: 120, rows: 30 });
+			const res = await api.launchCatalogEntry(e.id, { variant, resume, force, cols: 120, rows: 30 });
 			onopen(res.session);
 			onclose();
 		} catch (ex) {
@@ -174,16 +178,24 @@
 										<span class="gstatus" class:live={e.running} class:ready={e.installed || e.runtime_installed || e.model_installed}>{status(e)}</span>
 										{#if e.profile_id}<span class="gtag">profile</span>{/if}
 									</div>
-									{#if e.publisher}<div class="gpub">{e.publisher}{#if e.size} · {e.size}{/if}</div>{/if}
+									{#if e.publisher}<div class="gpub">{e.publisher}{#if e.size} · {e.size}{/if}{#if e.license} · {e.license}{/if}</div>{/if}
 									{#if e.description}<p>{e.description}</p>{/if}
+										{#if e.requirements}<div class="gmeta">{e.requirements}</div>{/if}
+										{#if e.min_free_gb}
+											<div class="gmeta">needs ≥{e.min_free_gb} GB free{#if e.disk_free_gb} · {e.disk_free_gb.toFixed(1)} GB available{/if}</div>
+										{/if}
+										{#if e.reviewed_at}<div class="gmeta">catalog reviewed {e.reviewed_at}</div>{/if}
 								</div>
 							</div>
 
 							<div class="gactions">
 								{#if e.launch?.argv?.length || e.launch?.shell}
 									<button class="gbtn primary" disabled={!canLaunch(e) || busy !== ''} title={canLaunch(e) ? argvText(e.launch.argv) : 'not installed on this host'} onclick={() => launch(e)}>
-										{busy === `launch:${e.id}` ? 'opening…' : canLaunch(e) ? 'open' : 'not installed'}
+										{busy === `launch:${e.id}` ? 'opening…' : canLaunch(e) ? 'open' : e.kind === 'model' && e.runtime_installed ? 'download needed' : 'not installed'}
 									</button>
+								{/if}
+								{#if canTryModelLaunch(e)}
+									<button class="gbtn copy" disabled={busy !== ''} title="The model is not detected locally. Ollama may download it implicitly; LM Studio may fail or prompt." onclick={() => launch(e, undefined, false, true)}>open anyway</button>
 								{/if}
 								{#each e.launch?.variants ?? [] as v (v.name)}
 									<button class="gbtn" disabled={!canLaunch(e) || busy !== ''} title={argvText(v.argv)} onclick={() => launch(e, v.name)}>{v.name}</button>
@@ -197,7 +209,7 @@
 											class="gbtn"
 											disabled={!m.available || busy !== ''}
 											title={m.available ? `${argvText(m.argv)}${m.notes ? ` — ${m.notes}` : ''}` : m.reason || 'unavailable'}
-											onclick={() => requestInstall(e, m)}
+											onclick={() => (pendingInstall === methodKey(e, m) ? confirmInstall(e, m) : requestInstall(e, m))}
 										>
 											{busy === methodKey(e, m) ? 'starting…' : pendingInstall === methodKey(e, m) ? 'confirm?' : m.label}
 										</button>
@@ -213,6 +225,9 @@
 										<div>Start visible terminal install?</div>
 										<code>{argvText(m.argv)}</code>
 										{#if m.notes}<p>{m.notes}</p>{/if}
+										{#if m.mutable}<p class="gwarn">Mutable upstream package/model — contents can change after catalog review.</p>{/if}
+										{#if e.license}<p>license: {e.license}</p>{/if}
+										{#if e.requirements}<p>{e.requirements}</p>{/if}
 										<div class="gconfirm-actions">
 											<button class="gbtn primary" onclick={() => confirmInstall(e, m)}>confirm install</button>
 											<button class="gbtn" onclick={() => (pendingInstall = '')}>cancel</button>
@@ -396,6 +411,14 @@
 	}
 	.gstatus.live {
 		color: #f4bf4f;
+	}
+	.gmeta {
+		font-size: 11px;
+		color: var(--dim);
+		margin-top: 2px;
+	}
+	.gwarn {
+		color: var(--amber, #f59e0b);
 	}
 	.gpub {
 		margin-top: 2px;

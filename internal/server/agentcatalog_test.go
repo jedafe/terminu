@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/jedafe/terminu/internal/agentcatalog"
 	"github.com/jedafe/terminu/internal/auth"
 	"github.com/jedafe/terminu/internal/broker"
 	"github.com/jedafe/terminu/internal/config"
@@ -45,6 +46,31 @@ launch:
 install:
   - {id: echo, label: echo test, argv: [/bin/sleep, 30]}
   - {id: script, label: copy test, copy: "curl -fsSL https://example.com/install.sh | bash"}
+---
+id: missing-agent
+kind: agent
+name: Missing Agent
+tool: missingagent
+executables: [definitely-missing-terminu-test]
+launch:
+  argv: [definitely-missing-terminu-test]
+---
+id: test-runtime
+kind: runtime
+name: Test Runtime
+executables: [sleep]
+launch:
+  argv: [/bin/sleep, 30]
+---
+id: test-model
+kind: model
+name: Test Model
+runtime: test-runtime
+model: test-model
+launch:
+  argv: [/bin/sleep, 30]
+install:
+  - {id: pull, label: pull test, argv: [/bin/sleep, 30]}
 `
 	cpath := filepath.Join(dir, "agents.yaml")
 	if err := os.WriteFile(cpath, []byte(catalog), 0600); err != nil {
@@ -250,5 +276,90 @@ func TestAgentCatalogInvalidCustomFileIsVisibleWithoutDetails(t *testing.T) {
 	f.s.agentCatalog(rr, authedCatalogReq(http.MethodGet, "/api/agent-catalog", ""))
 	if rr.Code != 200 || !strings.Contains(rr.Body.String(), `"catalog_error":true`) || strings.Contains(rr.Body.String(), "missing.yaml") {
 		t.Fatalf("status/body = %d %s", rr.Code, rr.Body.String())
+	}
+}
+
+func TestCatalogTildeExecutableUsesSessionHome(t *testing.T) {
+	home := t.TempDir()
+	bin := filepath.Join(home, ".lmstudio", "bin")
+	if err := os.MkdirAll(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	lms := filepath.Join(bin, "lms")
+	if err := os.WriteFile(lms, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{cfg: &config.Config{LocalTargetMode: "host", HostUser: "operator", HostHome: home}}
+	if !catalogExecutableAvailable(s, "~/.lmstudio/bin/lms", nil) {
+		t.Fatal("tilde executable not available")
+	}
+	got := resolveCatalogExecutable(s, []string{"~/.lmstudio/bin/lms", "bootstrap"})
+	if got[0] != lms {
+		t.Fatalf("resolved argv[0] = %q, want %q", got[0], lms)
+	}
+}
+
+func TestCatalogModelLaunchRequiresDetectionOrForce(t *testing.T) {
+	f := newGalleryFixture(t)
+	defer f.db()
+	defer f.mgr.CloseAll()
+	req := authedCatalogReq(http.MethodPost, "/api/agent-catalog/test-model/launch", `{"cols":80,"rows":24}`)
+	req.SetPathValue("id", "test-model")
+	rr := httptest.NewRecorder()
+	f.s.launchCatalogEntry(rr, req)
+	if rr.Code != http.StatusConflict || !strings.Contains(rr.Body.String(), "model_not_installed") {
+		t.Fatalf("unforced status/body = %d %s", rr.Code, rr.Body.String())
+	}
+	profiles, _ := f.s.q.ListProfiles(context.Background())
+	if len(profiles) != 0 {
+		t.Fatalf("rejected model launch created profiles: %#v", profiles)
+	}
+
+	req = authedCatalogReq(http.MethodPost, "/api/agent-catalog/test-model/launch", `{"force":true,"cols":80,"rows":24}`)
+	req.SetPathValue("id", "test-model")
+	rr = httptest.NewRecorder()
+	f.s.launchCatalogEntry(rr, req)
+	if rr.Code != http.StatusCreated {
+		t.Fatalf("forced status/body = %d %s", rr.Code, rr.Body.String())
+	}
+}
+
+func TestCatalogLaunchDoesNotCreateProfileForMissingExecutable(t *testing.T) {
+	f := newGalleryFixture(t)
+	defer f.db()
+	defer f.mgr.CloseAll()
+	req := authedCatalogReq(http.MethodPost, "/api/agent-catalog/missing-agent/launch", `{"cols":80,"rows":24}`)
+	req.SetPathValue("id", "missing-agent")
+	rr := httptest.NewRecorder()
+	f.s.launchCatalogEntry(rr, req)
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("status/body = %d %s", rr.Code, rr.Body.String())
+	}
+	profiles, _ := f.s.q.ListProfiles(context.Background())
+	if len(profiles) != 0 {
+		t.Fatalf("missing executable created profiles: %#v", profiles)
+	}
+}
+
+func TestCatalogModelScanCacheInvalidation(t *testing.T) {
+	home := t.TempDir()
+	s := &Server{cfg: &config.Config{LocalTargetMode: "host", HostUser: "operator", HostHome: home}}
+	e := &agentcatalog.Entry{Kind: "model", Runtime: "ollama", Model: "cachetest:7b"}
+	if modelInstalledOnDisk(s, e) {
+		t.Fatal("model unexpectedly installed")
+	}
+	manifest := filepath.Join(home, ".ollama", "models", "manifests", "registry.ollama.ai", "library", "cachetest", "7b")
+	if err := os.MkdirAll(filepath.Dir(manifest), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(manifest, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if modelInstalledOnDisk(s, e) {
+		t.Fatal("negative result was not cached")
+	}
+	s.invalidateModelScan()
+	if !modelInstalledOnDisk(s, e) {
+		t.Fatal("model not detected after cache invalidation")
 	}
 }

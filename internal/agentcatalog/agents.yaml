@@ -5,6 +5,7 @@
 
 id: devin
 kind: agent
+reviewed_at: "2026-12-05"
 name: Devin CLI
 tool: devin
 publisher: Cognition
@@ -22,15 +23,18 @@ launch:
 install:
   - id: npm
     label: npm
+    mutable: true
     argv: [npm, install, -g, devin]
     notes: User-owned npm prefix recommended; do not use sudo.
   - id: installer
     label: official installer
+    mutable: true
     copy: curl -fsSL https://cli.devin.ai/install.sh | bash
     notes: Shell pipeline — copy, inspect, and run manually.
 ---
 id: claude-code
 kind: agent
+reviewed_at: "2026-12-05"
 name: Claude Code
 tool: claude
 publisher: Anthropic
@@ -50,15 +54,18 @@ launch:
 install:
   - id: npm
     label: npm
+    mutable: true
     argv: [npm, install, -g, "@anthropic-ai/claude-code@latest"]
     notes: User-owned npm prefix recommended; upstream now presents npm as a legacy path.
   - id: installer
     label: official installer
+    mutable: true
     copy: curl -fsSL https://claude.ai/install.sh | bash
     notes: Shell pipeline — copy, inspect, and run manually.
 ---
 id: codex
 kind: agent
+reviewed_at: "2026-12-05"
 name: Codex CLI
 tool: codex
 publisher: OpenAI
@@ -77,15 +84,18 @@ launch:
 install:
   - id: npm
     label: npm
+    mutable: true
     argv: [npm, install, -g, "@openai/codex"]
     notes: User-owned npm prefix recommended; do not use sudo.
   - id: brew
     label: Homebrew
+    mutable: true
     argv: [brew, install, --cask, codex]
     platforms: [darwin]
 ---
 id: gemini-cli
 kind: agent
+reviewed_at: "2026-12-05"
 name: Gemini CLI
 tool: gemini
 publisher: Google
@@ -101,14 +111,17 @@ launch:
 install:
   - id: npm
     label: npm
+    mutable: true
     argv: [npm, install, -g, "@google/gemini-cli"]
     notes: User-owned npm prefix recommended; do not use sudo.
   - id: brew
     label: Homebrew
+    mutable: true
     argv: [brew, install, gemini-cli]
 ---
 id: opencode
 kind: agent
+reviewed_at: "2026-12-05"
 name: OpenCode
 tool: opencode
 publisher: Anomaly
@@ -123,15 +136,18 @@ launch:
 install:
   - id: npm
     label: npm
+    mutable: true
     argv: [npm, install, -g, opencode-ai]
     notes: V1 package matching the currently pinned adapter surface; upstream also publishes a v2 line.
   - id: installer
     label: official installer
+    mutable: true
     copy: curl -fsSL https://opencode.ai/install | bash
     notes: Shell pipeline — copy, inspect, and run manually.
 ---
 id: aider
 kind: agent
+reviewed_at: "2026-12-05"
 name: Aider
 tool: aider
 publisher: Aider
@@ -146,15 +162,18 @@ launch:
 install:
   - id: pipx
     label: pipx
+    mutable: true
     argv: [pipx, install, aider-chat]
     notes: Requires pipx; keeps aider's Python dependencies isolated.
   - id: uv
     label: uv
+    mutable: true
     argv: [uv, tool, install, --force, --python, python3.12, --with, pip, aider-chat@latest]
     notes: Requires uv and Python 3.12 availability.
 ---
 id: crush
 kind: agent
+reviewed_at: "2026-12-05"
 name: Crush
 tool: crush
 publisher: Charm
@@ -169,13 +188,16 @@ launch:
 install:
   - id: npm
     label: npm
+    mutable: true
     argv: [npm, install, -g, "@charmland/crush"]
   - id: brew
     label: Homebrew
+    mutable: true
     argv: [brew, install, charmbracelet/tap/crush]
 ---
 id: goose
 kind: agent
+reviewed_at: "2026-12-05"
 name: goose
 tool: goose
 publisher: Block
@@ -192,14 +214,17 @@ launch:
 install:
   - id: brew
     label: Homebrew
+    mutable: true
     argv: [brew, install, block-goose-cli]
   - id: installer
     label: official installer
+    mutable: true
     copy: curl -fsSL https://github.com/aaif-goose/goose/releases/download/stable/download_cli.sh | bash
     notes: Shell pipeline — copy, inspect, and run manually.
 ---
 id: ollama
 kind: runtime
+reviewed_at: "2026-12-05"
 name: Ollama
 publisher: Ollama
 description: Local model runtime and model library.
@@ -213,15 +238,18 @@ launch:
 install:
   - id: brew
     label: Homebrew
+    mutable: true
     argv: [brew, install, ollama]
     notes: Homebrew builds may be CPU-focused; the official installer carries GPU backends.
   - id: installer
     label: official installer
+    mutable: true
     copy: curl -fsSL https://ollama.com/install.sh | sh
     notes: Shell pipeline — copy, inspect, and run manually.
 ---
 id: lmstudio
 kind: runtime
+reviewed_at: "2026-12-05"
 name: LM Studio / lms
 publisher: LM Studio
 description: Local model runtime, model hub, and lms terminal client.
@@ -235,24 +263,30 @@ launch:
 install:
   - id: brew
     label: Homebrew
+    mutable: true
     argv: [brew, install, --cask, lm-studio]
     notes: Installs the desktop app; run lms bootstrap once after installation.
   - id: bootstrap
     label: lms bootstrap
-    argv: [lms, bootstrap]
+    argv: ["~/.lmstudio/bin/lms", bootstrap]
     notes: Run once after installing LM Studio/llmster so lms is linked onto PATH.
   - id: llmster
     label: llmster installer
+    mutable: true
     copy: curl -fsSL https://lmstudio.ai/install.sh | bash
     notes: Headless LM Studio daemon installer — copy, inspect, and run manually.
 ---
 id: ollama-qwen25-coder-7b
 kind: model
+reviewed_at: "2026-12-05"
 name: Qwen2.5 Coder 7B
 publisher: Qwen
 runtime: ollama
 model: qwen2.5-coder:7b
 size: ~4.7 GB
+license: Apache-2.0
+requirements: Approximately 8 GB RAM recommended; GPU optional; quantization dependent.
+min_free_gb: 6
 description: Compact coding-focused local model recipe for Ollama.
 logo: { src: /agent-logos/model-qwen.svg, alt: Qwen model logo, fallback: Q, color: "#6366f1" }
 links:
@@ -262,15 +296,20 @@ launch:
 install:
   - id: pull
     label: ollama pull
+    mutable: true
     argv: [ollama, pull, qwen2.5-coder:7b]
 ---
 id: ollama-llama31-8b
 kind: model
+reviewed_at: "2026-12-05"
 name: Llama 3.1 8B
 publisher: Meta
 runtime: ollama
 model: llama3.1:8b
 size: ~4.9 GB
+license: Llama 3.1 Community License
+requirements: Approximately 8 GB RAM recommended; GPU optional; quantization dependent.
+min_free_gb: 6
 description: General-purpose local model recipe for Ollama.
 logo: { src: /agent-logos/model-llama.svg, alt: Llama model logo, fallback: L, color: "#0ea5e9" }
 links:
@@ -280,14 +319,19 @@ launch:
 install:
   - id: pull
     label: ollama pull
+    mutable: true
     argv: [ollama, pull, llama3.1:8b]
 ---
 id: lms-llama31-8b
 kind: model
+reviewed_at: "2026-12-05"
 name: Llama 3.1 8B
 publisher: Meta
 runtime: lmstudio
 model: llama-3.1-8b
+license: Llama 3.1 Community License
+requirements: Approximately 8 GB RAM recommended; exact footprint depends on selected quantization.
+min_free_gb: 6
 description: General-purpose local model recipe for LM Studio's lms client.
 logo: { src: /agent-logos/model-llama.svg, alt: Llama model logo, fallback: L, color: "#0ea5e9" }
 links:
@@ -297,15 +341,20 @@ launch:
 install:
   - id: get
     label: lms get
+    mutable: true
     argv: [lms, get, llama-3.1-8b]
     notes: lms may ask which quantization to download; answer in the visible terminal.
 ---
 id: lms-qwen25-coder-7b
 kind: model
+reviewed_at: "2026-12-05"
 name: Qwen2.5 Coder 7B
 publisher: Qwen
 runtime: lmstudio
 model: qwen2.5-coder-7b-instruct
+license: Apache-2.0
+requirements: Approximately 8 GB RAM recommended; exact footprint depends on selected quantization.
+min_free_gb: 6
 description: Coding-focused local model recipe for LM Studio's lms client.
 logo: { src: /agent-logos/model-qwen.svg, alt: Qwen model logo, fallback: Q, color: "#6366f1" }
 links:
@@ -315,5 +364,6 @@ launch:
 install:
   - id: get
     label: lms get
+    mutable: true
     argv: [lms, get, qwen2.5-coder-7b-instruct]
     notes: lms may ask which quantization to download; answer in the visible terminal.
