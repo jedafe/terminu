@@ -1,0 +1,9 @@
+{"version":2,"width":100,"height":30,"timestamp":1796435185,"env":{"TERM":"xterm-256color"}}
+[0.123288468,"o","\u001b7"]
+[0.123446113,"o","\u001b]10;?\u0007\u001b]11;?\u0007\u001b[c"]
+[0.126764593,"o","\r\r\n⠀⣴⣾⣶⡄⠀⠀⠀⠀\r\r\n⠀⠛⠿⠟⠻⣶⣾⣶⡄  Devin CLI\r\r\n⠀⣤⣶⣦⣴⠿⢿⠿⠃  \u001b[38;5;244mv3000.16.16\u001b[0m\r\r\n⠀⠻⢿⠿⠃⠀⠀⠀⠀\r\n\r\n"]
+[0.127539201,"o","\u001b]10;?\u0007\u001b]11;?\u0007\u001b[c"]
+[0.127832319,"o","\u001b[?u\u001b[c"]
+[0.127951758,"o","\u001b[?2004h\u001b[>1u"]
+[0.127973359,"o","\u001b[6n"]
+[0.129530737,"o","\u001b[?2026h\r \u001b[1mHow would you like to log in?\u001b[0m\r\n\r\n \u001b[1m\u001b[38;5;81m\u001b[48;5;234m❭\u001b[0m\u001b[48;5;234m \u001b[0m\u001b[38;5;244m\u001b[48;5;234m1\u001b[0m\u001b[48;5;234m \u001b[0m\u001b[1m\u001b[38;5;81m\u001b[48;5;234mLog in with browser\u001b[0m\u001b[48;5;234m\u001b[K\u001b[0m\r\n \u001b[48;5;234m    \u001b[0m\u001b[38;5;244m\u001b[48;5;234mRecommended for most users\u001b[0m\u001b[48;5;234m\u001b[K\u001b[0m\r\n   \u001b[38;5;244m2\u001b[0m Paste a token manually\r\n     \u001b[38;5;244mFor SSH or remote sessions without browser access\u001b[0m\r\n   \u001b[38;5;244m3\u001b[0m Log in with Windsurf for Enterprise\r\n     \u001b[38;5;244mFor enterprise customers only\u001b[0m\r\n\r\n \u001b[38;5;244m↑↓\u001b[0m \u001b[38;5;244mselect\u001b[0m \u001b[38;5;244m·\u001b[0m \u001b[38;5;244m↵\u001b[0m \u001b[38;5;244mconfirm\u001b[0m \u001b[38;5;244m·\u001b[0m \u001b[38;5;244mesc\u001b[0m \u001b[38;5;244mcancel\u001b[0m\u001b[?25l\u001b[?2026l"]

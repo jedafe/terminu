@@ -1,7 +1,8 @@
 // Ref: .teos/specs/adapter-design.md §7.2 — devin (Devin CLI).
 // Interactive numbered option lists (org selection, project prompts)
 // plus free-text setup questions. v3000.15.14 fixtures verify the
-// bare-number menu grammar (`❭ 1 …`) and auth token input chrome.
+// bare-number menu grammar (`❭ 1 …`) and auth token input chrome;
+// v3000.16.16 transcripts verify the same grammar on the current release.
 package adapter
 
 import (
@@ -23,7 +24,7 @@ func (devinAdapter) MatchesProcess(proc string, argv []string) bool {
 }
 
 func (devinAdapter) Pin() AdapterPin {
-	return AdapterPin{Tool: "devin", Constraint: ">=3000.15 <3000.16", VerifiedAt: "2026-11-30"}
+	return AdapterPin{Tool: "devin", Constraint: ">=3000.15 <3000.17", VerifiedAt: "2026-12-05", InputVerifiedAt: "2026-12-05"}
 }
 
 // devinBareOpt matches the current Devin menu row: `❭ 1 Label` on the

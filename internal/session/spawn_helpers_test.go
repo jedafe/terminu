@@ -298,8 +298,14 @@ func TestPromptInputsRequireVerifiedPinAndLiveVersion(t *testing.T) {
 	if !m.reg.promptInputsAllowed(verifiedInput) {
 		t.Fatal("input-verified pinned devin should be actionable")
 	}
-	if m.reg.promptInputsAllowed(adapter.Devin()) {
+	outputOnly := inputPinOverrideAdapter{Adapter: adapter.Devin(), pin: adapter.AdapterPin{
+		Tool: "devin", Constraint: ">=3000.15 <3000.16", VerifiedAt: "2026-11-30",
+	}}
+	if m.reg.promptInputsAllowed(outputOnly) {
 		t.Fatal("output-fixture verification alone must not enable machine input")
+	}
+	if !m.reg.promptInputsAllowed(adapter.Devin()) {
+		t.Fatal("live-proven devin pin should be actionable")
 	}
 	if m.reg.promptInputsAllowed(adapter.Claude()) {
 		t.Fatal("claude has no fixture/input verification date and must stay informational")
