@@ -7,9 +7,11 @@
 package inputproof
 
 import (
+	"bufio"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -18,6 +20,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/creack/pty"
@@ -113,6 +116,10 @@ type Options struct {
 	// DisableVersionProbe exists only for unit tests of non-versioned
 	// synthetic targets. Real pinned proofs always probe the binary version.
 	DisableVersionProbe bool
+	// CastPath optionally records the proof as asciinema-v2, including
+	// setup/proof input events. The artifact may contain sensitive screen
+	// content and must be reviewed/sanitized before committing.
+	CastPath string
 }
 
 const (
@@ -128,7 +135,7 @@ const (
 // Run executes one scenario and returns proof only when the adapter's
 // exact input bytes produce every requested postcondition. Any mismatch,
 // timeout, missing input, wrong version, or process error fails the proof.
-func Run(ctx context.Context, sc Scenario, opts Options) (*Proof, error) {
+func Run(ctx context.Context, sc Scenario, opts Options) (proof *Proof, err error) {
 	if err := validateScenario(sc); err != nil {
 		return nil, err
 	}
@@ -174,7 +181,19 @@ func Run(ctx context.Context, sc Scenario, opts Options) (*Proof, error) {
 	}
 	started := time.Now()
 	scr := screen.New(cols, rows, 200)
-	h, cleanup, err := spawn(ctx, binary, sc, cols, rows, scr)
+	var recorder *castRecorder
+	if opts.CastPath != "" {
+		recorder, err = newCastRecorder(opts.CastPath, cols, rows)
+		if err != nil {
+			return nil, err
+		}
+		defer func() {
+			if cerr := recorder.Close(); err == nil && cerr != nil {
+				err = cerr
+			}
+		}()
+	}
+	h, cleanup, err := spawn(ctx, binary, sc, cols, rows, scr, recorder)
 	if err != nil {
 		return nil, err
 	}
@@ -192,7 +211,7 @@ func Run(ctx context.Context, sc Scenario, opts Options) (*Proof, error) {
 		}
 		if step.WaitPrompt != nil {
 			if _, err := waitPrompt(ctx, scr, ad, dctx, *step.WaitPrompt, wait); err != nil {
-				return nil, fmt.Errorf("setup %d waiting for prompt: %w", i, err)
+				return nil, fmt.Errorf("setup %d waiting for prompt: %w; %s", i, err, h.diagnostic(scr))
 			}
 		}
 		if step.Send == "" {
@@ -205,7 +224,7 @@ func Run(ctx context.Context, sc Scenario, opts Options) (*Proof, error) {
 
 	match, err := waitPrompt(ctx, scr, ad, dctx, sc.Prompt, wait)
 	if err != nil {
-		return nil, fmt.Errorf("target prompt: %w", err)
+		return nil, fmt.Errorf("target prompt: %w; %s", err, h.diagnostic(scr))
 	}
 	opt, err := selectOption(match, sc.Option)
 	if err != nil {
@@ -225,7 +244,7 @@ func Run(ctx context.Context, sc Scenario, opts Options) (*Proof, error) {
 		return nil, fmt.Errorf("postcondition not met after exact input %q: %w", opt.Input, err)
 	}
 
-	proof := &Proof{
+	proof = &Proof{
 		Name: sc.Name, Tool: sc.Tool, Binary: binary,
 		BinarySHA256: sha256File(binary), BinaryVersion: version, PinConstraint: pin.Constraint,
 		VersionSatisfiesPin: version != "" && adapter.Satisfies(pin.Constraint, version),
@@ -378,13 +397,16 @@ type ptyHarness struct {
 	cmd  *exec.Cmd
 	ptmx *os.File
 
-	mu            sync.Mutex
-	exitedFlag    bool
-	exitCodeValue int
-	waitErr       error
+	mu              sync.Mutex
+	recorder        *castRecorder
+	rawTail         []byte
+	queriesAnswered *atomic.Int64
+	exitedFlag      bool
+	exitCodeValue   int
+	waitErr         error
 }
 
-func spawn(ctx context.Context, binary string, sc Scenario, cols, rows int, scr *screen.Screen) (*ptyHarness, func(), error) {
+func spawn(ctx context.Context, binary string, sc Scenario, cols, rows int, scr *screen.Screen, recorder *castRecorder) (*ptyHarness, func(), error) {
 	root, err := os.MkdirTemp("", "tu-input-proof-")
 	if err != nil {
 		return nil, nil, err
@@ -408,16 +430,26 @@ func spawn(ctx context.Context, binary string, sc Scenario, cols, rows int, scr 
 		_ = os.RemoveAll(root)
 		return nil, nil, err
 	}
-	h := &ptyHarness{cmd: cmd, ptmx: ptmx, exitCodeValue: -1}
+	h := &ptyHarness{cmd: cmd, ptmx: ptmx, exitCodeValue: -1, recorder: recorder}
 	responder := &terminalResponder{}
+	var queriesAnswered atomic.Int64
+	h.queriesAnswered = &queriesAnswered
 	go func() {
 		buf := make([]byte, 4096)
 		for {
 			n, rerr := ptmx.Read(buf)
 			if n > 0 {
 				chunk := append([]byte(nil), buf[:n]...)
+				h.appendRaw(chunk)
+				if h.recorder != nil {
+					h.recorder.event("o", string(chunk))
+				}
 				_, _ = scr.Write(chunk)
-				responder.feed(chunk, scr, func(resp []byte) { _, _ = ptmx.Write(resp) })
+				responder.feed(chunk, scr, func(resp []byte) {
+					if _, werr := ptmx.Write(resp); werr == nil {
+						queriesAnswered.Add(1)
+					}
+				})
 			}
 			if rerr != nil {
 				return
@@ -459,8 +491,31 @@ func spawn(ctx context.Context, binary string, sc Scenario, cols, rows int, scr 
 	return h, cleanup, nil
 }
 
+func (h *ptyHarness) appendRaw(chunk []byte) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.rawTail = append(h.rawTail, chunk...)
+	if len(h.rawTail) > 8192 {
+		h.rawTail = append([]byte(nil), h.rawTail[len(h.rawTail)-8192:]...)
+	}
+}
+
+func (h *ptyHarness) diagnostic(scr *screen.Screen) string {
+	h.mu.Lock()
+	raw := append([]byte(nil), h.rawTail...)
+	queries := int64(0)
+	if h.queriesAnswered != nil {
+		queries = h.queriesAnswered.Load()
+	}
+	h.mu.Unlock()
+	return fmt.Sprintf("queries_answered=%d screen=%q raw_tail=%q", queries, excerpt(snapshotText(scr), 2000), string(raw))
+}
+
 func (h *ptyHarness) writeString(s string) error {
 	_, err := h.ptmx.Write([]byte(s))
+	if err == nil && h.recorder != nil {
+		h.recorder.event("i", s)
+	}
 	return err
 }
 
@@ -531,6 +586,85 @@ func probeVersion(ctx context.Context, binary string) string {
 	return ""
 }
 
+// castRecorder writes asciinema-v2 events incrementally. Input events are
+// proof evidence; terminal-query responses are deliberately not recorded
+// because they are emulator implementation details, not operator input.
+type castRecorder struct {
+	mu       sync.Mutex
+	f        *os.File
+	w        *bufio.Writer
+	start    time.Time
+	closed   bool
+	writeErr error
+}
+
+type castHeader struct {
+	Version   int               `json:"version"`
+	Width     int               `json:"width"`
+	Height    int               `json:"height"`
+	Timestamp int64             `json:"timestamp"`
+	Env       map[string]string `json:"env"`
+}
+
+func newCastRecorder(path string, cols, rows int) (*castRecorder, error) {
+	if dir := filepath.Dir(path); dir != "." {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return nil, err
+		}
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	r := &castRecorder{f: f, w: bufio.NewWriter(f), start: time.Now()}
+	r.writeJSON(castHeader{Version: 2, Width: cols, Height: rows, Timestamp: r.start.Unix(), Env: map[string]string{"TERM": "xterm-256color"}})
+	return r, nil
+}
+
+func (r *castRecorder) event(kind, data string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return
+	}
+	r.writeJSON([]any{time.Since(r.start).Seconds(), kind, data})
+}
+
+func (r *castRecorder) writeJSON(v any) {
+	if r.writeErr != nil {
+		return
+	}
+	b, err := json.Marshal(v)
+	if err == nil {
+		_, err = r.w.Write(b)
+	}
+	if err == nil {
+		err = r.w.WriteByte('\n')
+	}
+	if err == nil {
+		err = r.w.Flush()
+	}
+	if err != nil {
+		r.writeErr = err
+	}
+}
+
+func (r *castRecorder) Close() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return r.writeErr
+	}
+	r.closed = true
+	if err := r.w.Flush(); r.writeErr == nil {
+		r.writeErr = err
+	}
+	if err := r.f.Close(); r.writeErr == nil {
+		r.writeErr = err
+	}
+	return r.writeErr
+}
+
 // terminalResponder answers the small set of terminal queries real CLIs
 // issue before drawing their prompts. Without this the PTY is only half a
 // terminal: many TUIs eventually time out, but exact-input proof should
@@ -539,7 +673,7 @@ type terminalResponder struct {
 	buf []byte
 }
 
-var terminalQueryRe = regexp.MustCompile(`\x1b\[6n|\x1b\[(?:0)?c|\x1b\]10;\?(?:\x07|\x1b\\)|\x1b\]11;\?(?:\x07|\x1b\\)`)
+var terminalQueryRe = regexp.MustCompile(`\x1b\[6n|\x1b\[(?:0)?c|\x1b\[\?u|\x1b\]10;\?(?:\x07|\x1b\\)|\x1b\]11;\?(?:\x07|\x1b\\)`)
 
 func (r *terminalResponder) feed(chunk []byte, scr *screen.Screen, write func([]byte)) {
 	r.buf = append(r.buf, chunk...)
@@ -558,7 +692,9 @@ func (r *terminalResponder) feed(chunk []byte, scr *screen.Screen, write func([]
 			}
 			write([]byte(fmt.Sprintf("\x1b[%d;%dR", y+1, x+1)))
 		case q == "\x1b[c" || q == "\x1b[0c":
-			write([]byte("\x1b[?1;2c"))
+			write([]byte("\x1b[?64;1;2;6;9;15;18;21;22c"))
+		case q == "\x1b[?u":
+			write([]byte("\x1b[?0u"))
 		case strings.HasPrefix(q, "\x1b]10;?"):
 			write([]byte("\x1b]10;rgb:ffff/ffff/ffff\x07"))
 		case strings.HasPrefix(q, "\x1b]11;?"):

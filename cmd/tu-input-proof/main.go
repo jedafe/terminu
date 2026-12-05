@@ -18,12 +18,13 @@ import (
 )
 
 func main() {
-	var scenarioName, scenarioFile, binary, outPath string
+	var scenarioName, scenarioFile, binary, outPath, castPath string
 	var timeout time.Duration
 	flag.StringVar(&scenarioName, "scenario", "", "built-in scenario name ("+strings.Join(inputproof.BuiltinNames(), ", ")+")")
 	flag.StringVar(&scenarioFile, "file", "", "JSON scenario file (overrides -scenario)")
 	flag.StringVar(&binary, "binary", "", "pinned tool binary to execute")
 	flag.StringVar(&outPath, "out", "", "write proof JSON here instead of stdout")
+	flag.StringVar(&castPath, "cast", "", "write asciinema-v2 proof transcript here")
 	flag.DurationVar(&timeout, "timeout", 45*time.Second, "overall proof timeout")
 	flag.Usage = func() {
 		fmt.Fprintf(flag.CommandLine.Output(), `usage: tu-input-proof -scenario NAME -binary PATH [-out proof.json]
@@ -39,13 +40,13 @@ Built-in scenarios: %s
 		flag.PrintDefaults()
 	}
 	flag.Parse()
-	if err := run(scenarioName, scenarioFile, binary, outPath, timeout); err != nil {
+	if err := run(scenarioName, scenarioFile, binary, outPath, castPath, timeout); err != nil {
 		fmt.Fprintln(os.Stderr, "tu-input-proof:", err)
 		os.Exit(1)
 	}
 }
 
-func run(scenarioName, scenarioFile, binaryPath, outPath string, timeout time.Duration) error {
+func run(scenarioName, scenarioFile, binaryPath, outPath, castPath string, timeout time.Duration) error {
 	var sc inputproof.Scenario
 	if scenarioFile != "" {
 		b, err := os.ReadFile(expandHome(scenarioFile))
@@ -70,7 +71,7 @@ func run(scenarioName, scenarioFile, binaryPath, outPath string, timeout time.Du
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	proof, err := inputproof.Run(ctx, sc, inputproof.Options{Binary: expandHome(binaryPath)})
+	proof, err := inputproof.Run(ctx, sc, inputproof.Options{Binary: expandHome(binaryPath), CastPath: expandHome(castPath)})
 	if err != nil {
 		return err
 	}

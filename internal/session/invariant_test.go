@@ -140,11 +140,14 @@ func scanSource(t *testing.T, root string) {
 			return rerr
 		}
 		for i, line := range strings.Split(string(data), "\n") {
-			// cmd/tu-capture is a standalone operator utility: it records
-			// OTHER programs' PTYs into fixture transcripts — it never
-			// touches a terminu session PTY, so the ownership invariant
-			// (no UI path writes session PTYs) doesn't apply to it.
-			if strings.HasPrefix(rel, "cmd/tu-capture/") {
+			// cmd/tu-capture and the input-proof harness are standalone
+			// operator verification utilities: they create PTYs for OTHER
+			// programs to capture or proof exact input semantics — never a
+			// terminu session PTY — so the session-ownership invariant does
+			// not apply to them.
+			if strings.HasPrefix(rel, "cmd/tu-capture/") ||
+				strings.HasPrefix(rel, "cmd/tu-input-proof/") ||
+				strings.HasPrefix(rel, "internal/inputproof/") {
 				break
 			}
 			if !strings.HasPrefix(rel, sessionOK) {

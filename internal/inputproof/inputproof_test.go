@@ -2,6 +2,7 @@ package inputproof
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -50,6 +51,8 @@ func (a proofShellAdapter) Detect(s *screen.Screen, ctx *adapter.SessionCtx) *ad
 	return nil
 }
 
+func intPtr(v int) *int { return &v }
+
 func writeProofShell(t *testing.T) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "proofshell")
@@ -82,16 +85,18 @@ func proofScenario() Scenario {
 		Tool:      "proofshell",
 		Prompt:    PromptSelector{Kind: "option", TitleContains: "choose one"},
 		Option:    OptionSelector{Index: 1, LabelContains: "second"},
-		Expect:    Expectation{TextContains: "SECOND-CONSUMED", Exit: true, TimeoutMS: 2500},
+		Expect:    Expectation{TextContains: "SECOND-CONSUMED", Exit: true, ExitCode: intPtr(0), TimeoutMS: 2500},
 		TimeoutMS: 3000,
 	}
 }
 
 func TestRunProofsExactInputThroughRealPTY(t *testing.T) {
 	binary := writeProofShell(t)
+	castPath := filepath.Join(t.TempDir(), "proof.cast")
 	proof, err := Run(context.Background(), proofScenario(), Options{
-		Binary:  binary,
-		Adapter: proofShellAdapter{input: "Z\r"},
+		Binary:   binary,
+		Adapter:  proofShellAdapter{input: "Z\r"},
+		CastPath: castPath,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -104,6 +109,29 @@ func TestRunProofsExactInputThroughRealPTY(t *testing.T) {
 	}
 	if !strings.Contains(proof.AfterText, "SECOND-CONSUMED") || !strings.Contains(proof.BeforeText, "Choose one?") {
 		t.Fatalf("proof excerpts missing evidence: before=%q after=%q", proof.BeforeText, proof.AfterText)
+	}
+
+	castBytes, err := os.ReadFile(castPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(castBytes)), "\n")
+	if len(lines) < 3 {
+		t.Fatalf("cast has %d lines", len(lines))
+	}
+	var header map[string]any
+	if err := json.Unmarshal([]byte(lines[0]), &header); err != nil || header["version"] != float64(2) {
+		t.Fatalf("cast header = %v / %v", header, err)
+	}
+	inputEvents := 0
+	for _, line := range lines[1:] {
+		var ev []any
+		if err := json.Unmarshal([]byte(line), &ev); err == nil && len(ev) == 3 && ev[1] == "i" && ev[2] == "Z\r" {
+			inputEvents++
+		}
+	}
+	if inputEvents != 1 {
+		t.Fatalf("proof input events = %d, cast=%s", inputEvents, castBytes)
 	}
 }
 
@@ -144,8 +172,8 @@ func TestTerminalResponderAnswersCursorAndColorQueries(t *testing.T) {
 	scr := screen.New(80, 24, 10)
 	var replies []string
 	r := &terminalResponder{}
-	r.feed([]byte("prefix\x1b[6n\x1b]11;?\x07"), scr, func(b []byte) { replies = append(replies, string(b)) })
-	if len(replies) != 2 || replies[0] != "\x1b[1;1R" || !strings.HasPrefix(replies[1], "\x1b]11;rgb:") {
+	r.feed([]byte("prefix\x1b[6n\x1b]11;?\x07\x1b[?u"), scr, func(b []byte) { replies = append(replies, string(b)) })
+	if len(replies) != 3 || replies[0] != "\x1b[1;1R" || !strings.HasPrefix(replies[1], "\x1b]11;rgb:") || replies[2] != "\x1b[?0u" {
 		t.Fatalf("replies = %q", replies)
 	}
 }

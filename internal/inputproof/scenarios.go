@@ -6,28 +6,9 @@ package inputproof
 // depend on or disclose operator secrets.
 func builtinScenarios() map[string]Scenario {
 	return map[string]Scenario{
-		"devin-trust-no-exit": {
-			Name: "devin-trust-no-exit",
-			Tool: "devin",
-			Prompt: PromptSelector{
-				Kind:          "option",
-				TitleContains: "trust the authors",
-			},
-			Option: OptionSelector{Index: 1, LabelContains: "no"},
-			Expect: Expectation{Exit: true, ExitCode: intPtr(0), TimeoutMS: 6000},
-			// The first draw can wait out terminal-feature fallback timers
-			// even though the harness answers cursor/color queries.
-			TimeoutMS: 20000,
-		},
 		"devin-login-token-option": {
 			Name: "devin-login-token-option",
 			Tool: "devin",
-			Setup: []SetupStep{
-				{
-					WaitPrompt: &PromptSelector{Kind: "option", TitleContains: "trust the authors"},
-					Send:       "\r", // accept the default trust answer only to reach login
-				},
-			},
 			Prompt: PromptSelector{
 				Kind:          "option",
 				TitleContains: "how would you like to log in",
@@ -43,8 +24,6 @@ func builtinScenarios() map[string]Scenario {
 	}
 }
 
-func intPtr(v int) *int { return &v }
-
 // Builtin returns one named scenario.
 func Builtin(name string) (Scenario, bool) {
 	sc, ok := builtinScenarios()[name]
@@ -53,5 +32,5 @@ func Builtin(name string) (Scenario, bool) {
 
 // BuiltinNames lists the stable scenario names for CLI help.
 func BuiltinNames() []string {
-	return []string{"devin-login-token-option", "devin-trust-no-exit"}
+	return []string{"devin-login-token-option"}
 }
