@@ -68,14 +68,10 @@ real pinned binary:
 
 ```sh
 go run ./cmd/tu-input-proof \
-  -scenario devin-trust-no-exit \
-  -binary "$HOME/.local/share/devin/cli/_versions/3000.15.14/bin/devin" \
-  -out /tmp/devin-trust-input-proof.json
-
-go run ./cmd/tu-input-proof \
   -scenario devin-login-token-option \
-  -binary "$HOME/.local/share/devin/cli/_versions/3000.15.14/bin/devin" \
-  -out /tmp/devin-login-input-proof.json
+  -binary "$HOME/.local/share/devin/cli/_versions/3000.16.16/bin/devin" \
+  -out /tmp/devin-login-input-proof.json \
+  -cast /tmp/devin-login-proof.cast
 ```
 
 The harness spawns the binary behind a real PTY with isolated HOME/XDG
@@ -88,7 +84,9 @@ adapter pin constraint.
 
 A passing artifact records the binary path and SHA-256, probed version,
 selected option, exact input bytes as JSON text and hex, and bounded
-before/after visible-screen excerpts. Treat those artifacts as sensitive:
+before/after visible-screen excerpts. `-cast` additionally records the
+asciinema-v2 proof transcript, including input events, which can be split
+and sanitized into output fixtures. Treat proof artifacts as sensitive:
 use credential-free startup/trust/login scenarios, and do not commit output
 that contains account data or secrets. If a new binary release is outside
 the current pin constraint, first verify and widen output coverage; then
