@@ -32,7 +32,7 @@ export const api = {
 			body: JSON.stringify({ username, password })
 		}),
 	logout: () => req('/api/auth/logout', { method: 'POST' }),
-	me: () => req<{ user_id: number; username: string; role: string }>('/api/auth/me'),
+	me: () => req<{ user_id: number; username: string; role: string; agents_enabled?: boolean }>('/api/auth/me'),
 	sessions: () => req<Session[]>('/api/sessions'),
 	spawn: (s: SpawnRequest) => req<Session>('/api/sessions', { method: 'POST', body: JSON.stringify(s) }),
 	kill: (id: string) => req(`/api/sessions/${id}`, { method: 'DELETE' }),
@@ -316,7 +316,6 @@ export interface AgentCatalogEntry {
 	model_installed?: boolean;
 	unverified?: boolean;
 	profile_id?: number;
-	executable?: string;
 }
 export interface AgentCatalogResult {
 	enabled: boolean;

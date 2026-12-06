@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -64,7 +65,6 @@ type catalogEntryOut struct {
 	ModelInstalled   bool                `json:"model_installed,omitempty"`
 	Unverified       bool                `json:"unverified,omitempty"`
 	ProfileID        int64               `json:"profile_id,omitempty"`
-	Executable       string              `json:"executable,omitempty"`
 }
 
 func (s *Server) loadAgentCatalog() ([]*agentcatalog.Entry, error) {
@@ -145,6 +145,12 @@ func entryRunning(e *agentcatalog.Entry, sessions []domain.Session, agentTools m
 	}
 	for _, sess := range sessions {
 		if !liveSessionState(sess.State) {
+			continue
+		}
+		// A catalog install terminal runs the runtime binary with the model
+		// token in argv (ollama pull <model>, lms get <model>) — that is a
+		// download, not the model running, and must not light up the row.
+		if strings.HasPrefix(sess.Name, catalogInstallPrefix) {
 			continue
 		}
 		if e.Tool != "" && sess.Tool == e.Tool {
@@ -230,11 +236,28 @@ func diskFreeGB(path string) (float64, bool) {
 	if path == "" {
 		return 0, false
 	}
-	var st unix.Statfs_t
-	if err := unix.Statfs(path, &st); err != nil {
-		return 0, false
+	// Model storage dirs often do not exist before the first download —
+	// statfs then fails with ENOENT and the space check would silently
+	// never fire for exactly the first-time downloads it exists to guard.
+	// A not-yet-created directory cannot be a mountpoint, so the nearest
+	// existing ancestor is the filesystem the download would write to.
+	// Other errors (EACCES crossing a private home) stay unknown rather
+	// than reporting a possibly-different ancestor filesystem.
+	for {
+		var st unix.Statfs_t
+		err := unix.Statfs(path, &st)
+		if err == nil {
+			return float64(st.Bavail) * float64(st.Bsize) / (1 << 30), true
+		}
+		if !errors.Is(err, unix.ENOENT) && !errors.Is(err, unix.ENOTDIR) {
+			return 0, false
+		}
+		parent := filepath.Dir(path)
+		if parent == path {
+			return 0, false
+		}
+		path = parent
 	}
-	return float64(st.Bavail) * float64(st.Bsize) / (1 << 30), true
 }
 
 func methodAvailability(s *Server, e *agentcatalog.Entry, m agentcatalog.InstallMethod, inventory map[string]string, runtimeInstalled bool, freeGB float64) (bool, string) {
@@ -256,13 +279,6 @@ func methodAvailability(s *Server, e *agentcatalog.Entry, m agentcatalog.Install
 	}
 	return false, exe + " missing"
 }
-
-type modelScanResult struct {
-	installed bool
-	at        time.Time
-}
-
-const modelScanTTL = 15 * time.Second
 
 func compactModelToken(s string) string {
 	var b strings.Builder
@@ -331,18 +347,14 @@ func modelStoragePath(s *Server, e *agentcatalog.Entry) string {
 	return home
 }
 
-func lmStudioModelInstalled(home, model string) bool {
-	root := filepath.Join(home, ".lmstudio", "models")
-	if home == "" {
-		return false
-	}
-	want := compactModelToken(model)
-	if want == "" {
-		return false
-	}
-	found, walked := false, 0
+// lmStudioScanTokens walks the LM Studio model store once within the
+// depth/cost budget and collects compacted basenames — one scan then serves
+// every lmstudio model recipe in the catalog instead of one walk per model.
+func lmStudioScanTokens(root string) []string {
+	var out []string
+	walked := 0
 	_ = filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
-		if err != nil || found {
+		if err != nil {
 			return filepath.SkipDir
 		}
 		walked++
@@ -357,51 +369,91 @@ func lmStudioModelInstalled(home, model string) bool {
 		if d.IsDir() && depth >= 3 {
 			return filepath.SkipDir
 		}
-		if strings.Contains(compactModelToken(filepath.Base(path)), want) {
-			found = true
-			return filepath.SkipAll
+		if tok := compactModelToken(filepath.Base(path)); tok != "" {
+			out = append(out, tok)
 		}
 		return nil
 	})
-	return found
+	return out
+}
+
+func lmStudioMatchTokens(tokens []string, model string) bool {
+	want := compactModelToken(model)
+	if want == "" {
+		return false
+	}
+	for _, tok := range tokens {
+		if strings.Contains(tok, want) {
+			return true
+		}
+	}
+	return false
+}
+
+// lmStudioModelInstalled is the uncached one-shot form — tests and probes;
+// the server path goes through the shared cached scan.
+func lmStudioModelInstalled(home, model string) bool {
+	if home == "" {
+		return false
+	}
+	return lmStudioMatchTokens(lmStudioScanTokens(filepath.Join(home, ".lmstudio", "models")), model)
+}
+
+// lmScanResult is the shared LM Studio model-store scan. §13: scans are
+// depth/cost bounded and briefly cached, invalidated when a catalog install
+// terminal exits.
+type lmScanResult struct {
+	home   string
+	tokens []string
+	at     time.Time
+}
+
+const modelScanTTL = 15 * time.Second
+
+func (s *Server) lmStudioTokensCached(home string) []string {
+	now := time.Now()
+	s.modelScanMu.Lock()
+	if s.lmScan != nil && s.lmScan.home == home && now.Sub(s.lmScan.at) < modelScanTTL {
+		tokens := s.lmScan.tokens
+		s.modelScanMu.Unlock()
+		return tokens
+	}
+	s.modelScanMu.Unlock()
+	tokens := lmStudioScanTokens(filepath.Join(home, ".lmstudio", "models"))
+	s.modelScanMu.Lock()
+	s.lmScan = &lmScanResult{home: home, tokens: tokens, at: now}
+	s.modelScanMu.Unlock()
+	return tokens
 }
 
 func modelInstalledOnDisk(s *Server, e *agentcatalog.Entry) bool {
 	if e.Kind != "model" || s.cfg == nil {
 		return false
 	}
-	home := s.cfg.HostPlacement().Home()
-	key := home + "\x00" + e.Runtime + "\x00" + e.Model
-	now := time.Now()
-	s.modelScanMu.Lock()
-	if s.modelScan != nil {
-		if hit, ok := s.modelScan[key]; ok && now.Sub(hit.at) < modelScanTTL {
-			s.modelScanMu.Unlock()
-			return hit.installed
-		}
+	// nsenter: detection means scanning the session user's filesystem, but
+	// the container's mount namespace is not host truth — unknowable stays
+	// not-detected and the unverified flag carries that to the UI, rather
+	// than reporting container-local noise as host state.
+	if s.cfg.HostPlacement().Nsenter {
+		return false
 	}
-	s.modelScanMu.Unlock()
-
-	installed := false
+	home := s.cfg.HostPlacement().Home()
 	switch e.Runtime {
 	case "ollama":
-		installed = ollamaModelInstalled(home, e.Model)
+		// Exact manifest-path stats are cheap enough to stay uncached.
+		return ollamaModelInstalled(home, e.Model)
 	case "lmstudio":
-		installed = lmStudioModelInstalled(home, e.Model)
+		if home == "" {
+			return false
+		}
+		return lmStudioMatchTokens(s.lmStudioTokensCached(home), e.Model)
 	}
-
-	s.modelScanMu.Lock()
-	if s.modelScan == nil {
-		s.modelScan = map[string]modelScanResult{}
-	}
-	s.modelScan[key] = modelScanResult{installed: installed, at: now}
-	s.modelScanMu.Unlock()
-	return installed
+	return false
 }
 
 func (s *Server) invalidateModelScan() {
 	s.modelScanMu.Lock()
-	s.modelScan = nil
+	s.lmScan = nil
 	s.modelScanMu.Unlock()
 }
 
@@ -437,10 +489,9 @@ func (s *Server) catalogView(r *http.Request) ([]catalogEntryOut, error) {
 	out := make([]catalogEntryOut, 0, len(entries))
 	for _, e := range entries {
 		installed := false
-		exeFound := ""
 		for _, x := range e.Executables {
 			if _, ok := inventory[x]; ok {
-				installed, exeFound = true, x
+				installed = true
 				break
 			}
 		}
@@ -467,7 +518,7 @@ func (s *Server) catalogView(r *http.Request) ([]catalogEntryOut, error) {
 			Executables: e.Executables, Runtime: e.Runtime, Model: e.Model,
 			Size: e.Size, License: e.License, Requirements: e.Requirements, MinFreeGB: e.MinFreeGB, ReviewedAt: e.ReviewedAt, Logo: e.Logo, Links: e.Links, Launch: e.Launch,
 			Source: e.Source, Installed: installed, Running: entryRunning(e, sessions, agentTools),
-			RuntimeInstalled: runtimeInstalled, ModelInstalled: modelInstalledOnDisk(s, e), DiskFreeGB: max(entryFreeGB, 0), Unverified: s.cfg != nil && s.cfg.HostPlacement().Nsenter, ProfileID: profileForEntry(profiles, e), Executable: exeFound,
+			RuntimeInstalled: runtimeInstalled, ModelInstalled: modelInstalledOnDisk(s, e), DiskFreeGB: max(entryFreeGB, 0), Unverified: s.cfg != nil && s.cfg.HostPlacement().Nsenter, ProfileID: profileForEntry(profiles, e),
 		}
 		for _, m := range e.Install {
 			avail, reason := methodAvailability(s, e, m, inventory, runtimeInstalled, entryFreeGB)
@@ -654,7 +705,7 @@ func (s *Server) launchCatalogEntry(w http.ResponseWriter, r *http.Request) {
 		Cols    int    `json:"cols"`
 		Rows    int    `json:"rows"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
 		writeErr(w, 400, "bad_request", "invalid JSON")
 		return
 	}
@@ -677,23 +728,37 @@ func (s *Server) launchCatalogEntry(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 409, "model_not_installed", "model is not detected locally — pull/download it first or launch with force")
 		return
 	}
-	profiles, err := s.q.ListProfiles(r.Context())
-	if err != nil {
-		s.internalErr(w, err)
+	// Authorize before any mutation: a role-denied launch must not leave
+	// a materialized profile behind — §13's no-orphan-profiles contract
+	// covers rejected spawns, not just missing executables.
+	p := principal(r)
+	if err := s.br.Check(broker.Op{Actor: p, Action: "agent.launch", Target: "local", Risk: broker.RiskControlled}); err != nil {
+		writeErr(w, 403, "action_restricted", "role may not launch agents")
 		return
 	}
-	profileID := profileForEntry(profiles, e)
-	created := false
-	var row gen.LaunchProfile
-	if profileID != 0 {
-		row, err = s.q.GetProfile(r.Context(), profileID)
-	} else {
-		if !catalogLaunchExecutableKnown(s, e) {
-			writeErr(w, 400, "bad_request", "launch executable is not installed")
-			return
+	// Match-or-materialize under the mutex: two concurrent first launches
+	// of the same entry otherwise both miss the match and both insert a
+	// profile row.
+	row, created, exeMissing, err := func() (gen.LaunchProfile, bool, bool, error) {
+		s.catalogProfileMu.Lock()
+		defer s.catalogProfileMu.Unlock()
+		profiles, err := s.q.ListProfiles(r.Context())
+		if err != nil {
+			return gen.LaunchProfile{}, false, false, err
 		}
-		row, err = createCatalogProfile(r.Context(), s, e)
-		created = err == nil
+		if profileID := profileForEntry(profiles, e); profileID != 0 {
+			row, err := s.q.GetProfile(r.Context(), profileID)
+			return row, false, false, err
+		}
+		if !catalogLaunchExecutableKnown(s, e) {
+			return gen.LaunchProfile{}, false, true, nil
+		}
+		row, err := createCatalogProfile(r.Context(), s, e)
+		return row, err == nil, false, err
+	}()
+	if exeMissing {
+		writeErr(w, 400, "bad_request", "launch executable is not installed")
+		return
 	}
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -719,7 +784,7 @@ func (s *Server) installCatalogEntry(w http.ResponseWriter, r *http.Request) {
 		Cols   int    `json:"cols"`
 		Rows   int    `json:"rows"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
 		writeErr(w, 400, "bad_request", "invalid JSON")
 		return
 	}

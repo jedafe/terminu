@@ -93,12 +93,22 @@ func decode(r io.Reader, source string, validate bool) ([]*Entry, error) {
 	dec := yaml.NewDecoder(r)
 	var out []*Entry
 	for {
-		var e Entry
-		err := dec.Decode(&e)
+		// Decode through the node tree so empty documents — a trailing
+		// `---`, a comment-only doc — are skipped instead of surfacing as
+		// zero-value entries that fail validation with an empty id.
+		var node yaml.Node
+		err := dec.Decode(&node)
 		if errors.Is(err, io.EOF) {
 			break
 		}
 		if err != nil {
+			return nil, fmt.Errorf("%w: yaml: %v", ErrInvalidCatalog, err)
+		}
+		if emptyYAMLDoc(&node) {
+			continue
+		}
+		var e Entry
+		if err := node.Decode(&e); err != nil {
 			return nil, fmt.Errorf("%w: yaml: %v", ErrInvalidCatalog, err)
 		}
 		e.Source = source
@@ -110,6 +120,20 @@ func decode(r io.Reader, source string, validate bool) ([]*Entry, error) {
 		out = append(out, &e)
 	}
 	return out, nil
+}
+
+// emptyYAMLDoc reports whether the document holds no content — either a
+// bare `---` separator or a comment-only body, both of which yaml.v3
+// otherwise materializes as a zero-value struct.
+func emptyYAMLDoc(n *yaml.Node) bool {
+	if n.Kind == 0 {
+		return true
+	}
+	if n.Kind != yaml.DocumentNode || len(n.Content) == 0 {
+		return false
+	}
+	c := n.Content[0]
+	return c.Kind == yaml.ScalarNode && c.Tag == "!!null"
 }
 
 // Builtin returns the embedded catalog in file order.
@@ -342,9 +366,19 @@ func (e *Entry) Validate() error {
 			if strings.TrimSpace(m.Argv[0]) == "" {
 				return bad("install method %s argv[0] required", m.ID)
 			}
+			// Lint, not a security boundary: the catalog is operator-curated,
+			// so this catches accidents rather than attacks. Shells are the
+			// shell-string shape §13 forbids; the privilege wrappers (sudo,
+			// doas, su) contradict every method's "do not use sudo" contract;
+			// the indirection wrappers (env, nice, nohup, stdbuf, xargs,
+			// busybox) trivially re-introduce all of the above as argv[1].
 			switch strings.ToLower(filepath.Base(m.Argv[0])) {
-			case "sh", "bash", "zsh", "fish", "cmd", "powershell", "pwsh":
+			case "sh", "bash", "zsh", "fish", "cmd", "powershell", "pwsh", "dash", "busybox":
 				return bad("install method %s must be a direct package-manager/runtime argv, not a shell wrapper", m.ID)
+			case "sudo", "doas", "su":
+				return bad("install method %s must not elevate — installs run as the session user", m.ID)
+			case "env", "nice", "nohup", "stdbuf", "xargs":
+				return bad("install method %s must name the package manager directly, not an indirection wrapper", m.ID)
 			}
 			if err := checkArgv("install "+m.ID, m.Argv); err != nil {
 				return err

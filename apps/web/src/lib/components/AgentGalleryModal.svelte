@@ -71,7 +71,7 @@
 		return e.installed;
 	}
 	function canTryModelLaunch(e: AgentCatalogEntry) {
-		return e.kind === 'model' && !e.model_installed && !!(e.runtime_installed || e.unverified) && !busy;
+		return e.kind === 'model' && !e.model_installed && !!(e.runtime_installed || e.unverified);
 	}
 	function shellQuote(x: string) {
 		return /^[a-zA-Z0-9_@%+=:,./-]+$/.test(x) ? x : `'${x.replaceAll("'", `'\\''`)}'`;
@@ -177,6 +177,7 @@
 										<h3>{e.name}</h3>
 										<span class="gstatus" class:live={e.running} class:ready={e.installed || e.runtime_installed || e.model_installed}>{status(e)}</span>
 										{#if e.profile_id}<span class="gtag">profile</span>{/if}
+										{#if e.source === 'custom'}<span class="gtag custom" title="operator overlay entry (TU_AGENTS_CATALOG)">custom</span>{/if}
 									</div>
 									{#if e.publisher}<div class="gpub">{e.publisher}{#if e.size} · {e.size}{/if}{#if e.license} · {e.license}{/if}</div>{/if}
 									{#if e.description}<p>{e.description}</p>{/if}
@@ -214,7 +215,7 @@
 											{busy === methodKey(e, m) ? 'starting…' : pendingInstall === methodKey(e, m) ? 'confirm?' : m.label}
 										</button>
 									{:else if m.copy}
-										<button class="gbtn copy" title={m.notes || m.copy} onclick={() => copyInstall(m)}>copy installer</button>
+										<button class="gbtn copy" disabled={!m.available} title={m.available ? m.notes || m.copy : m.reason || 'unavailable'} onclick={() => copyInstall(m)}>copy installer</button>
 									{/if}
 								{/each}
 							</div>
@@ -228,6 +229,8 @@
 										{#if m.mutable}<p class="gwarn">Mutable upstream package/model — contents can change after catalog review.</p>{/if}
 										{#if e.license}<p>license: {e.license}</p>{/if}
 										{#if e.requirements}<p>{e.requirements}</p>{/if}
+										{#if e.reviewed_at}<p>recipe reviewed {e.reviewed_at}</p>{/if}
+										{#if e.min_free_gb}<p>needs ≥{e.min_free_gb} GB free{#if e.disk_free_gb} · {e.disk_free_gb.toFixed(1)} GB available{/if}</p>{/if}
 										<div class="gconfirm-actions">
 											<button class="gbtn primary" onclick={() => confirmInstall(e, m)}>confirm install</button>
 											<button class="gbtn" onclick={() => (pendingInstall = '')}>cancel</button>
@@ -408,6 +411,9 @@
 	}
 	.gstatus.ready {
 		color: #37c8ab;
+	}
+	.gtag.custom {
+		color: #d8b4fe;
 	}
 	.gstatus.live {
 		color: #f4bf4f;

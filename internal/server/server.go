@@ -15,7 +15,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/jedafe/terminu/internal/agentcatalog"
 	"github.com/jedafe/terminu/internal/auth"
 	"github.com/jedafe/terminu/internal/broker"
 	"github.com/jedafe/terminu/internal/config"
@@ -35,12 +34,12 @@ type Server struct {
 	reg  *registry.Registry
 	mux  *http.ServeMux
 
-	agentsOnce sync.Once
-	agents     []*agentcatalog.Entry
-	agentsErr  error
+	// catalogProfileMu serializes gallery match-or-materialize so two
+	// concurrent first launches of one entry cannot both insert a profile.
+	catalogProfileMu sync.Mutex
 
 	modelScanMu sync.Mutex
-	modelScan   map[string]modelScanResult
+	lmScan      *lmScanResult
 
 	throttle loginThrottle
 
@@ -337,7 +336,13 @@ func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) me(w http.ResponseWriter, r *http.Request) {
 	p := principal(r)
-	writeJSON(w, 200, p)
+	// agents_enabled rides the bootstrapping auth call so the client knows
+	// whether to offer the §13 gallery without a full catalog scan-merge
+	// per page load — the catalog itself stays the per-request truth.
+	writeJSON(w, 200, map[string]any{
+		"user_id": p.UserID, "username": p.Username, "role": p.Role,
+		"agents_enabled": s.galleryEnabled(),
+	})
 }
 
 // ---------- sessions ----------

@@ -7,6 +7,7 @@
 	import interact from 'interactjs';
 	import { api, ApiError, type Session } from '$lib/api';
 	import {
+		me,
 		sessions,
 		panes,
 		activePane,
@@ -400,10 +401,6 @@
 			if (panelsReady) scheduleSave();
 		});
 		const clock = setInterval(() => (now = Date.now()), 15000);
-		void api
-			.agentCatalog()
-			.then((r) => (galleryEnabled = r.enabled))
-			.catch(() => (galleryEnabled = false));
 		void (async () => {
 			await refreshSessions();
 			await refreshAgents();
@@ -458,9 +455,10 @@
 	// picking an app binds the right panel's commands view to it.
 	let appsOpen = $state(false);
 	// §13 gallery is default-off server-side; the topbar affordance appears
-	// only when the authenticated catalog says the feature is enabled.
+	// only when the feature is enabled — the bit rides /api/auth/me at boot
+	// rather than costing a full catalog scan-merge per page load.
 	let galleryOpen = $state(false);
-	let galleryEnabled = $state(false);
+	let galleryEnabled = $derived($me?.agents_enabled ?? false);
 	function toggleGallery() {
 		galleryOpen = !galleryOpen;
 	}

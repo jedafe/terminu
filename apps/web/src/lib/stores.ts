@@ -4,7 +4,7 @@ import { api, type Alert, type LaunchProfile, type Session, type Workspace } fro
 import { subscribeEvents, type PromptFrame } from './ws';
 
 export const sessions = writable<Session[]>([]);
-export const me = writable<{ username: string; role: string } | null>(null);
+export const me = writable<{ username: string; role: string; agents_enabled?: boolean } | null>(null);
 
 // Detection state per session id — fed by /api/agents + agent.state
 // events. Ref: .teos/sections/05-agent-session-management.md

@@ -19,6 +19,7 @@ import (
 	"github.com/jedafe/terminu/internal/config"
 	"github.com/jedafe/terminu/internal/db"
 	"github.com/jedafe/terminu/internal/db/gen"
+	"github.com/jedafe/terminu/internal/domain"
 	"github.com/jedafe/terminu/internal/registry"
 	"github.com/jedafe/terminu/internal/session"
 )
@@ -344,10 +345,30 @@ func TestCatalogLaunchDoesNotCreateProfileForMissingExecutable(t *testing.T) {
 func TestCatalogModelScanCacheInvalidation(t *testing.T) {
 	home := t.TempDir()
 	s := &Server{cfg: &config.Config{LocalTargetMode: "host", HostUser: "operator", HostHome: home}}
-	e := &agentcatalog.Entry{Kind: "model", Runtime: "ollama", Model: "cachetest:7b"}
+	e := &agentcatalog.Entry{Kind: "model", Runtime: "lmstudio", Model: "cachetest-7b"}
 	if modelInstalledOnDisk(s, e) {
 		t.Fatal("model unexpectedly installed")
 	}
+	// The shared LM Studio scan is cached: a model directory appearing
+	// after the first scan stays undetected until invalidation.
+	modelDir := filepath.Join(home, ".lmstudio", "models", "cachetest", "Cachetest-7B-GGUF")
+	if err := os.MkdirAll(modelDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if modelInstalledOnDisk(s, e) {
+		t.Fatal("negative scan was not cached")
+	}
+	s.invalidateModelScan()
+	if !modelInstalledOnDisk(s, e) {
+		t.Fatal("model not detected after cache invalidation")
+	}
+}
+
+func TestCatalogModelDetectionUnknownUnderNsenter(t *testing.T) {
+	home := t.TempDir()
+	// Even with a perfectly matching container-local manifest, nsenter
+	// placement must report not-detected: the scan would read container
+	// filesystem truth, not host truth.
 	manifest := filepath.Join(home, ".ollama", "models", "manifests", "registry.ollama.ai", "library", "cachetest", "7b")
 	if err := os.MkdirAll(filepath.Dir(manifest), 0o755); err != nil {
 		t.Fatal(err)
@@ -355,11 +376,104 @@ func TestCatalogModelScanCacheInvalidation(t *testing.T) {
 	if err := os.WriteFile(manifest, []byte("{}"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	s := &Server{cfg: &config.Config{LocalTargetMode: "nsenter", HostUser: "operator", HostHome: home}}
+	e := &agentcatalog.Entry{Kind: "model", Runtime: "ollama", Model: "cachetest:7b"}
 	if modelInstalledOnDisk(s, e) {
-		t.Fatal("negative result was not cached")
+		t.Fatal("nsenter detection must stay not-detected")
 	}
-	s.invalidateModelScan()
-	if !modelInstalledOnDisk(s, e) {
-		t.Fatal("model not detected after cache invalidation")
+}
+
+func TestDiskFreeGBResolvesNearestExistingAncestor(t *testing.T) {
+	base := t.TempDir()
+	missing := filepath.Join(base, "no", "such", "path")
+	free, ok := diskFreeGB(missing)
+	if !ok {
+		t.Fatal("statfs of not-yet-created path must fall back to nearest existing ancestor")
+	}
+	if free <= 0 {
+		t.Fatalf("free = %v, want positive", free)
+	}
+	if _, ok := diskFreeGB(""); ok {
+		t.Fatal("empty path must stay unknown")
+	}
+}
+
+func TestEntryRunningIgnoresInstallSessions(t *testing.T) {
+	e := &agentcatalog.Entry{
+		Kind: "model", Runtime: "ollama", Model: "qwen2.5-coder:7b",
+		Launch: agentcatalog.Launch{Argv: []string{"ollama", "run", "qwen2.5-coder:7b"}},
+	}
+	pull := domain.Session{
+		Name:  "install Qwen2.5 Coder 7B",
+		State: domain.StateWorking,
+		Argv:  []string{"/usr/bin/ollama", "pull", "qwen2.5-coder:7b"},
+	}
+	if entryRunning(e, []domain.Session{pull}, nil) {
+		t.Fatal("install pull session must not count as the model running")
+	}
+	run := domain.Session{
+		Name:  "Qwen2.5 Coder 7B",
+		State: domain.StateWorking,
+		Argv:  []string{"/usr/bin/ollama", "run", "qwen2.5-coder:7b"},
+	}
+	if !entryRunning(e, []domain.Session{run}, nil) {
+		t.Fatal("genuine run session must count as running")
+	}
+}
+
+func TestCatalogLaunchViewerDeniedBeforeProfileCreation(t *testing.T) {
+	f := newGalleryFixture(t)
+	defer f.db()
+	defer f.mgr.CloseAll()
+	req := httptest.NewRequest(http.MethodPost, "/api/agent-catalog/test-agent/launch", bytes.NewBufferString(`{"cols":80,"rows":24}`))
+	req = req.WithContext(context.WithValue(req.Context(), ctxPrincipal, &auth.Principal{Username: "viewer", Role: "viewer", UserID: 2}))
+	req.SetPathValue("id", "test-agent")
+	rr := httptest.NewRecorder()
+	f.s.launchCatalogEntry(rr, req)
+	if rr.Code != http.StatusForbidden {
+		t.Fatalf("viewer status/body = %d %s", rr.Code, rr.Body.String())
+	}
+	profiles, _ := f.s.q.ListProfiles(context.Background())
+	if len(profiles) != 0 {
+		t.Fatalf("denied launch materialized profiles: %#v", profiles)
+	}
+}
+
+func TestCatalogConcurrentFirstLaunchCreatesOneProfile(t *testing.T) {
+	f := newGalleryFixture(t)
+	defer f.db()
+	defer f.mgr.CloseAll()
+	const n = 4
+	codes := make(chan int, n)
+	for i := 0; i < n; i++ {
+		go func() {
+			req := authedCatalogReq(http.MethodPost, "/api/agent-catalog/test-agent/launch", `{"cols":80,"rows":24}`)
+			req.SetPathValue("id", "test-agent")
+			rr := httptest.NewRecorder()
+			f.s.launchCatalogEntry(rr, req)
+			codes <- rr.Code
+		}()
+	}
+	for i := 0; i < n; i++ {
+		if c := <-codes; c != http.StatusCreated {
+			t.Fatalf("launch status = %d", c)
+		}
+	}
+	profiles, _ := f.s.q.ListProfiles(context.Background())
+	if len(profiles) != 1 {
+		t.Fatalf("concurrent first launches created %d profiles, want 1", len(profiles))
+	}
+}
+
+func TestCatalogLaunchToleratesEmptyBody(t *testing.T) {
+	f := newGalleryFixture(t)
+	defer f.db()
+	defer f.mgr.CloseAll()
+	req := authedCatalogReq(http.MethodPost, "/api/agent-catalog/test-agent/launch", ``)
+	req.SetPathValue("id", "test-agent")
+	rr := httptest.NewRecorder()
+	f.s.launchCatalogEntry(rr, req)
+	if rr.Code != http.StatusCreated {
+		t.Fatalf("empty-body status/body = %d %s", rr.Code, rr.Body.String())
 	}
 }

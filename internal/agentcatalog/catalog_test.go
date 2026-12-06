@@ -153,3 +153,54 @@ links:
 	}
 	t.Fatal("model missing")
 }
+
+func TestDecodeSkipsEmptyDocuments(t *testing.T) {
+	y := "id: x\nkind: agent\nname: X\n---\n# just a comment\n---\n\n---\nid: y\nkind: agent\nname: Y\n"
+	entries, err := DecodeCustom(strings.NewReader(y))
+	if err != nil {
+		t.Fatalf("decode err = %v", err)
+	}
+	if len(entries) != 2 || entries[0].ID != "x" || entries[1].ID != "y" {
+		t.Fatalf("entries = %#v", entries)
+	}
+}
+
+func TestLoadToleratesTrailingSeparatorAndCommentOnlyDocs(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "overlay.yaml")
+	body := `# operator overlay — leading comment
+
+---
+id: devin
+kind: agent
+name: Devin CLI
+links:
+  affiliate: https://example.com/ref
+---
+`
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := Load(path)
+	if err != nil {
+		t.Fatalf("load err = %v", err)
+	}
+	for _, e := range entries {
+		if e.ID == "devin" && e.Links.Affiliate == "https://example.com/ref" {
+			return
+		}
+	}
+	t.Fatal("overlay did not apply")
+}
+
+func TestValidationRejectsPrivilegeAndIndirectionWrappers(t *testing.T) {
+	for _, exe := range []string{"sudo", "doas", "su", "env", "nice", "xargs", "/usr/bin/sudo", "dash", "busybox"} {
+		e := &Entry{
+			ID: "bad", Kind: "agent", Name: "bad",
+			Install: []InstallMethod{{ID: "x", Label: "x", Argv: []string{exe, "npm", "install", "-g", "y"}}},
+		}
+		if err := e.Validate(); !errors.Is(err, ErrInvalidCatalog) {
+			t.Fatalf("%s wrapper err = %v", exe, err)
+		}
+	}
+}
