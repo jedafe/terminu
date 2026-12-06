@@ -55,6 +55,11 @@
 			.filter((g) => g.rows.length > 0)
 	);
 
+	function runtimeName(key?: string) {
+		if (!key) return '';
+		return entries.find((x) => x.kind === 'runtime' && x.id === key)?.name ?? key;
+	}
+
 	function status(e: AgentCatalogEntry) {
 		if (e.running) return 'running';
 		if (e.unverified) return 'unverified host';
@@ -176,6 +181,7 @@
 									<div class="gtitle">
 										<h3>{e.name}</h3>
 										<span class="gstatus" class:live={e.running} class:ready={e.installed || e.runtime_installed || e.model_installed}>{status(e)}</span>
+										{#if e.runtime}<span class="gtag runtime" title="{runtimeName(e.runtime)} recipe — model id {e.model}">{e.runtime}</span>{/if}
 										{#if e.profile_id}<span class="gtag">profile</span>{/if}
 										{#if e.source === 'custom'}<span class="gtag custom" title="operator overlay entry (TU_AGENTS_CATALOG)">custom</span>{/if}
 									</div>
@@ -414,6 +420,9 @@
 	}
 	.gtag.custom {
 		color: #d8b4fe;
+	}
+	.gtag.runtime {
+		color: #7dd3fc;
 	}
 	.gstatus.live {
 		color: #f4bf4f;
