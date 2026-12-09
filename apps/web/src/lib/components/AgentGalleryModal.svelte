@@ -314,6 +314,7 @@
 	.gq {
 		flex: 1;
 		min-width: 0;
+		height: 44px;
 		border: 0;
 		background: none;
 		color: #e6f2ff;
@@ -321,6 +322,8 @@
 		outline: none;
 	}
 	.gicon {
+		min-width: 44px;
+		min-height: 44px;
 		border: 0;
 		background: none;
 		color: #4a5568;
@@ -451,12 +454,14 @@
 		gap: 6px;
 	}
 	.gbtn {
+		min-width: 44px;
+		min-height: 44px;
 		border: 1px solid #22304a;
 		border-radius: 6px;
 		background: #16203a;
 		color: #bfdbfe;
 		font: 11px ui-monospace, monospace;
-		padding: 6px 8px;
+		padding: 8px 10px;
 		cursor: pointer;
 	}
 	.gbtn.primary {
@@ -521,6 +526,11 @@
 		font: 10px ui-monospace, monospace;
 	}
 	.glinks a {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		min-width: 44px;
+		min-height: 44px;
 		color: #60a5fa;
 		text-decoration: none;
 	}
