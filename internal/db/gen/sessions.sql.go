@@ -128,11 +128,11 @@ SELECT id, name, target_kind, target_id, cwd, shell, state, exit_code,
 FROM sessions
 WHERE tool != '' AND state IN ('done','error')
   AND ended_at > strftime('%Y-%m-%dT%H:%M:%fZ','now','-1 hour')
-ORDER BY ended_at DESC L
+ORDER BY ended_at DESC LIMIT 20
 `
 
-// Done/error agent rows from the last hour — the agent registry's
-// terminal tail (§05 ordering: waiting → working → done/error recent).
+// Done/error agent rows from the last hour - the agent registry's
+// terminal tail (section 05 ordering: waiting -> working -> done/error recent).
 func (q *Queries) ListEndedAgentSessions(ctx context.Context) ([]Session, error) {
 	rows, err := q.db.QueryContext(ctx, listEndedAgentSessions)
 	if err != nil {
@@ -254,9 +254,7 @@ func (q *Queries) MarkLiveSessionsEnded(ctx context.Context) error {
 }
 
 const setSessionToolIfEmpty = `-- name: SetSessionToolIfEmpty :exec
-MIT 20;
-
-UPDATE sessions SET tool = ? WHERE id = ? AND
+UPDATE sessions SET tool = ? WHERE id = ? AND tool = ''
 `
 
 type SetSessionToolIfEmptyParams struct {
@@ -264,7 +262,7 @@ type SetSessionToolIfEmptyParams struct {
 	ID   string `json:"id"`
 }
 
-// Detection-bound agents claim the row's tool on first bind — prebound
+// Detection-bound agents claim the row's tool on first bind - prebound
 // launch-profile tools win (the guard), and the row keeps its first
 // agent even if fg later moves on: the registry tail asks "was this an
 // agent session", not "which agent ran last".

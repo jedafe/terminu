@@ -49,6 +49,42 @@ type AuthSession struct {
 	RevokedAt sql.NullString `json:"revoked_at"`
 }
 
+type BuilderField struct {
+	ID           int64          `json:"id"`
+	Pack         string         `json:"pack"`
+	Key          string         `json:"key"`
+	Label        string         `json:"label"`
+	Type         string         `json:"type"`
+	Help         string         `json:"help"`
+	OptionsJson  string         `json:"options_json"`
+	Fragment     string         `json:"fragment"`
+	DefaultJson  sql.NullString `json:"default_json"`
+	Sort         int64          `json:"sort"`
+	Enabled      int64          `json:"enabled"`
+	Origin       string         `json:"origin"`
+	SeedVersion  int64          `json:"seed_version"`
+	CustomizedAt sql.NullString `json:"customized_at"`
+	CreatedAt    string         `json:"created_at"`
+	UpdatedAt    string         `json:"updated_at"`
+}
+
+type BuilderTemplate struct {
+	ID           int64          `json:"id"`
+	Pack         string         `json:"pack"`
+	Key          string         `json:"key"`
+	Name         string         `json:"name"`
+	Description  string         `json:"description"`
+	Skeleton     string         `json:"skeleton"`
+	ValuesJson   string         `json:"values_json"`
+	Sort         int64          `json:"sort"`
+	Enabled      int64          `json:"enabled"`
+	Origin       string         `json:"origin"`
+	SeedVersion  int64          `json:"seed_version"`
+	CustomizedAt sql.NullString `json:"customized_at"`
+	CreatedAt    string         `json:"created_at"`
+	UpdatedAt    string         `json:"updated_at"`
+}
+
 type CommandManifest struct {
 	ID           string         `json:"id"`
 	Source       string         `json:"source"`

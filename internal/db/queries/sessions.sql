@@ -49,8 +49,8 @@ SELECT COUNT(*) FROM sessions
 WHERE state IN ('starting','working','waiting-for-input','undetectable');
 
 -- name: ListEndedAgentSessions :many
--- Done/error agent rows from the last hour — the agent registry's
--- terminal tail (§05 ordering: waiting → working → done/error recent).
+-- Done/error agent rows from the last hour - the agent registry's
+-- terminal tail (section 05 ordering: waiting -> working -> done/error recent).
 SELECT id, name, target_kind, target_id, cwd, shell, state, exit_code,
        workspace_id, cols, rows, created_at, detached_at, ended_at, tool, argv
 FROM sessions
@@ -59,7 +59,7 @@ WHERE tool != '' AND state IN ('done','error')
 ORDER BY ended_at DESC LIMIT 20;
 
 -- name: SetSessionToolIfEmpty :exec
--- Detection-bound agents claim the row's tool on first bind — prebound
+-- Detection-bound agents claim the row's tool on first bind - prebound
 -- launch-profile tools win (the guard), and the row keeps its first
 -- agent even if fg later moves on: the registry tail asks "was this an
 -- agent session", not "which agent ran last".
