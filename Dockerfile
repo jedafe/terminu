@@ -4,6 +4,9 @@
 FROM oven/bun:1 AS web
 WORKDIR /build
 COPY apps/web/package.json apps/web/bun.lock ./
+COPY apps/web/patches ./patches
+COPY apps/web/svelte.config.js apps/web/vite.config.ts apps/web/tsconfig.json ./
+COPY apps/web/src/app.html ./src/app.html
 RUN bun install --frozen-lockfile
 COPY apps/web ./
 RUN bun run build
