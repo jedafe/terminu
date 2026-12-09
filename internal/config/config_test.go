@@ -127,3 +127,41 @@ func TestHostHomeIgnoredWithoutHostPlacementUser(t *testing.T) {
 		t.Fatalf("container placement = %+v, want no host user/home override", pl)
 	}
 }
+
+func TestLoadPromptBuilderKnobs(t *testing.T) {
+	t.Setenv("TU_SESSION_SECRET", "test-secret")
+	t.Setenv("TU_DATA_DIR", t.TempDir())
+	t.Setenv("TU_PROMPT_BUILDER_ENABLED", "true")
+	t.Setenv("TU_PROMPT_BUILDER_MCP_CONFIG_MAX_KB", "128")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !cfg.PromptBuilderEnabled || cfg.PromptBuilderMCPConfigMaxKB != 128 {
+		t.Fatalf("prompt builder config = %v/%d", cfg.PromptBuilderEnabled, cfg.PromptBuilderMCPConfigMaxKB)
+	}
+
+	t.Setenv("TU_PROMPT_BUILDER_MCP_CONFIG_MAX_KB", "0")
+	if _, err := Load(); err == nil {
+		t.Fatal("nonpositive MCP config bound accepted")
+	}
+}
+
+func TestLoadTomlPromptBuilderKeys(t *testing.T) {
+	dir := t.TempDir()
+	body := []byte(`session.secret = "test-secret"
+prompt.builder_enabled = "true"
+prompt.builder_mcp_config_max_kb = "128"
+`)
+	if err := os.WriteFile(filepath.Join(dir, "terminu.toml"), body, 0o600); err != nil {
+		t.Fatalf("write toml: %v", err)
+	}
+	t.Setenv("TU_DATA_DIR", dir)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !cfg.PromptBuilderEnabled || cfg.PromptBuilderMCPConfigMaxKB != 128 {
+		t.Fatalf("toml prompt builder config = %v/%d", cfg.PromptBuilderEnabled, cfg.PromptBuilderMCPConfigMaxKB)
+	}
+}

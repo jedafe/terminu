@@ -124,22 +124,60 @@ func (q *Queries) CreateBuilderTemplate(ctx context.Context, arg CreateBuilderTe
 	return i, err
 }
 
-const deleteBuilderField = `-- name: DeleteBuilderField :exec
+const deleteBuilderField = `-- name: DeleteBuilderField :one
 DELETE FROM builder_fields WHERE id = ?
+RETURNING id, pack, "key", label, type, help, options_json, fragment, default_json, sort, enabled, origin, seed_version, customized_at, created_at, updated_at
 `
 
-func (q *Queries) DeleteBuilderField(ctx context.Context, id int64) error {
-	_, err := q.db.ExecContext(ctx, deleteBuilderField, id)
-	return err
+func (q *Queries) DeleteBuilderField(ctx context.Context, id int64) (BuilderField, error) {
+	row := q.db.QueryRowContext(ctx, deleteBuilderField, id)
+	var i BuilderField
+	err := row.Scan(
+		&i.ID,
+		&i.Pack,
+		&i.Key,
+		&i.Label,
+		&i.Type,
+		&i.Help,
+		&i.OptionsJson,
+		&i.Fragment,
+		&i.DefaultJson,
+		&i.Sort,
+		&i.Enabled,
+		&i.Origin,
+		&i.SeedVersion,
+		&i.CustomizedAt,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
 }
 
-const deleteBuilderTemplate = `-- name: DeleteBuilderTemplate :exec
+const deleteBuilderTemplate = `-- name: DeleteBuilderTemplate :one
 DELETE FROM builder_templates WHERE id = ?
+RETURNING id, pack, "key", name, description, skeleton, values_json, sort, enabled, origin, seed_version, customized_at, created_at, updated_at
 `
 
-func (q *Queries) DeleteBuilderTemplate(ctx context.Context, id int64) error {
-	_, err := q.db.ExecContext(ctx, deleteBuilderTemplate, id)
-	return err
+func (q *Queries) DeleteBuilderTemplate(ctx context.Context, id int64) (BuilderTemplate, error) {
+	row := q.db.QueryRowContext(ctx, deleteBuilderTemplate, id)
+	var i BuilderTemplate
+	err := row.Scan(
+		&i.ID,
+		&i.Pack,
+		&i.Key,
+		&i.Name,
+		&i.Description,
+		&i.Skeleton,
+		&i.ValuesJson,
+		&i.Sort,
+		&i.Enabled,
+		&i.Origin,
+		&i.SeedVersion,
+		&i.CustomizedAt,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
 }
 
 const disableUncustomizedSeedBuilderFields = `-- name: DisableUncustomizedSeedBuilderFields :exec
@@ -543,13 +581,14 @@ func (q *Queries) ListEnabledBuilderTemplates(ctx context.Context) ([]BuilderTem
 	return items, nil
 }
 
-const updateBuilderField = `-- name: UpdateBuilderField :exec
+const updateBuilderField = `-- name: UpdateBuilderField :one
 UPDATE builder_fields SET label = ?, type = ?, help = ?, options_json = ?,
     fragment = ?, default_json = ?, sort = ?, enabled = ?,
     customized_at = CASE WHEN origin = 'seed'
         THEN strftime('%Y-%m-%dT%H:%M:%fZ','now') ELSE customized_at END,
     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
 WHERE id = ?
+RETURNING id, pack, "key", label, type, help, options_json, fragment, default_json, sort, enabled, origin, seed_version, customized_at, created_at, updated_at
 `
 
 type UpdateBuilderFieldParams struct {
@@ -565,8 +604,8 @@ type UpdateBuilderFieldParams struct {
 }
 
 // Admin mutation freezes seed rows against later seed overwrite.
-func (q *Queries) UpdateBuilderField(ctx context.Context, arg UpdateBuilderFieldParams) error {
-	_, err := q.db.ExecContext(ctx, updateBuilderField,
+func (q *Queries) UpdateBuilderField(ctx context.Context, arg UpdateBuilderFieldParams) (BuilderField, error) {
+	row := q.db.QueryRowContext(ctx, updateBuilderField,
 		arg.Label,
 		arg.Type,
 		arg.Help,
@@ -577,16 +616,36 @@ func (q *Queries) UpdateBuilderField(ctx context.Context, arg UpdateBuilderField
 		arg.Enabled,
 		arg.ID,
 	)
-	return err
+	var i BuilderField
+	err := row.Scan(
+		&i.ID,
+		&i.Pack,
+		&i.Key,
+		&i.Label,
+		&i.Type,
+		&i.Help,
+		&i.OptionsJson,
+		&i.Fragment,
+		&i.DefaultJson,
+		&i.Sort,
+		&i.Enabled,
+		&i.Origin,
+		&i.SeedVersion,
+		&i.CustomizedAt,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
 }
 
-const updateBuilderTemplate = `-- name: UpdateBuilderTemplate :exec
+const updateBuilderTemplate = `-- name: UpdateBuilderTemplate :one
 UPDATE builder_templates SET name = ?, description = ?, skeleton = ?,
     values_json = ?, sort = ?, enabled = ?,
     customized_at = CASE WHEN origin = 'seed'
         THEN strftime('%Y-%m-%dT%H:%M:%fZ','now') ELSE customized_at END,
     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
 WHERE id = ?
+RETURNING id, pack, "key", name, description, skeleton, values_json, sort, enabled, origin, seed_version, customized_at, created_at, updated_at
 `
 
 type UpdateBuilderTemplateParams struct {
@@ -600,8 +659,8 @@ type UpdateBuilderTemplateParams struct {
 }
 
 // Admin mutation freezes seed rows against later seed overwrite.
-func (q *Queries) UpdateBuilderTemplate(ctx context.Context, arg UpdateBuilderTemplateParams) error {
-	_, err := q.db.ExecContext(ctx, updateBuilderTemplate,
+func (q *Queries) UpdateBuilderTemplate(ctx context.Context, arg UpdateBuilderTemplateParams) (BuilderTemplate, error) {
+	row := q.db.QueryRowContext(ctx, updateBuilderTemplate,
 		arg.Name,
 		arg.Description,
 		arg.Skeleton,
@@ -610,7 +669,24 @@ func (q *Queries) UpdateBuilderTemplate(ctx context.Context, arg UpdateBuilderTe
 		arg.Enabled,
 		arg.ID,
 	)
-	return err
+	var i BuilderTemplate
+	err := row.Scan(
+		&i.ID,
+		&i.Pack,
+		&i.Key,
+		&i.Name,
+		&i.Description,
+		&i.Skeleton,
+		&i.ValuesJson,
+		&i.Sort,
+		&i.Enabled,
+		&i.Origin,
+		&i.SeedVersion,
+		&i.CustomizedAt,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
 }
 
 const upsertSeedBuilderField = `-- name: UpsertSeedBuilderField :exec

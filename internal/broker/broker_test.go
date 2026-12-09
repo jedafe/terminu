@@ -130,3 +130,18 @@ func TestExecuteIntentAuditFailurePreventsExecution(t *testing.T) {
 		t.Fatal("mechanics ran despite intent audit failure")
 	}
 }
+
+func TestBuilderSchemaActionsRequireAdminAtBroker(t *testing.T) {
+	br := New(nil)
+	for _, action := range []string{"builder.field.save", "builder.field.delete", "builder.template.save", "builder.template.delete"} {
+		for _, role := range []string{"viewer", "operator"} {
+			err := br.Check(Op{Actor: &auth.Principal{Username: role, Role: role}, Action: action, Risk: RiskControlled})
+			if !errors.Is(err, ErrRestricted) {
+				t.Errorf("%s as %s: err=%v, want restricted", action, role, err)
+			}
+		}
+		if err := br.Check(Op{Actor: &auth.Principal{Username: "admin", Role: "admin"}, Action: action, Risk: RiskControlled}); err != nil {
+			t.Errorf("%s as admin: %v", action, err)
+		}
+	}
+}

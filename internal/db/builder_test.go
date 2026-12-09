@@ -45,7 +45,7 @@ func TestBuilderFieldMigrationAndSeedSyncSemantics(t *testing.T) {
 
 	// Admin mutation freezes the seed row: later seed sync must preserve both
 	// its content and its disabled state.
-	if err := q.UpdateBuilderField(ctx, gen.UpdateBuilderFieldParams{
+	if _, err := q.UpdateBuilderField(ctx, gen.UpdateBuilderFieldParams{
 		Label: "Operator task", Type: row.Type, Help: row.Help, OptionsJson: row.OptionsJson,
 		Fragment: row.Fragment, DefaultJson: row.DefaultJson, Sort: row.Sort, Enabled: 0, ID: row.ID,
 	}); err != nil {
@@ -123,7 +123,7 @@ func TestBuilderTemplateMigrationAndSeedSyncSemantics(t *testing.T) {
 	if err != nil {
 		t.Fatalf("get seed template: %v", err)
 	}
-	if err := q.UpdateBuilderTemplate(ctx, gen.UpdateBuilderTemplateParams{
+	if _, err := q.UpdateBuilderTemplate(ctx, gen.UpdateBuilderTemplateParams{
 		Name: "Operator implementation", Description: row.Description, Skeleton: row.Skeleton,
 		ValuesJson: row.ValuesJson, Sort: row.Sort, Enabled: 0, ID: row.ID,
 	}); err != nil {

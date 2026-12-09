@@ -21,17 +21,19 @@ SELECT id, pack, "key", label, type, help, options_json, fragment, default_json,
 -- name: ListEnabledBuilderFields :many
 SELECT id, pack, "key", label, type, help, options_json, fragment, default_json, sort, enabled, origin, seed_version, customized_at, created_at, updated_at FROM builder_fields WHERE enabled = 1 ORDER BY pack, sort, "key";
 
--- name: UpdateBuilderField :exec
+-- name: UpdateBuilderField :one
 -- Admin mutation freezes seed rows against later seed overwrite.
 UPDATE builder_fields SET label = ?, type = ?, help = ?, options_json = ?,
     fragment = ?, default_json = ?, sort = ?, enabled = ?,
     customized_at = CASE WHEN origin = 'seed'
         THEN strftime('%Y-%m-%dT%H:%M:%fZ','now') ELSE customized_at END,
     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
-WHERE id = ?;
+WHERE id = ?
+RETURNING id, pack, "key", label, type, help, options_json, fragment, default_json, sort, enabled, origin, seed_version, customized_at, created_at, updated_at;
 
--- name: DeleteBuilderField :exec
-DELETE FROM builder_fields WHERE id = ?;
+-- name: DeleteBuilderField :one
+DELETE FROM builder_fields WHERE id = ?
+RETURNING id, pack, "key", label, type, help, options_json, fragment, default_json, sort, enabled, origin, seed_version, customized_at, created_at, updated_at;
 
 -- name: DisableUncustomizedSeedBuilderFields :exec
 -- Seed sync first disables rows the current seed document no longer carries;
@@ -81,17 +83,19 @@ SELECT id, pack, "key", name, description, skeleton, values_json, sort, enabled,
 -- name: ListEnabledBuilderTemplates :many
 SELECT id, pack, "key", name, description, skeleton, values_json, sort, enabled, origin, seed_version, customized_at, created_at, updated_at FROM builder_templates WHERE enabled = 1 ORDER BY pack, sort, "key";
 
--- name: UpdateBuilderTemplate :exec
+-- name: UpdateBuilderTemplate :one
 -- Admin mutation freezes seed rows against later seed overwrite.
 UPDATE builder_templates SET name = ?, description = ?, skeleton = ?,
     values_json = ?, sort = ?, enabled = ?,
     customized_at = CASE WHEN origin = 'seed'
         THEN strftime('%Y-%m-%dT%H:%M:%fZ','now') ELSE customized_at END,
     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
-WHERE id = ?;
+WHERE id = ?
+RETURNING id, pack, "key", name, description, skeleton, values_json, sort, enabled, origin, seed_version, customized_at, created_at, updated_at;
 
--- name: DeleteBuilderTemplate :exec
-DELETE FROM builder_templates WHERE id = ?;
+-- name: DeleteBuilderTemplate :one
+DELETE FROM builder_templates WHERE id = ?
+RETURNING id, pack, "key", name, description, skeleton, values_json, sort, enabled, origin, seed_version, customized_at, created_at, updated_at;
 
 -- name: DisableUncustomizedSeedBuilderTemplates :exec
 UPDATE builder_templates SET enabled = 0,

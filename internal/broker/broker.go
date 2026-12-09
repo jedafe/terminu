@@ -45,11 +45,27 @@ type Broker struct {
 
 func New(q *gen.Queries) *Broker { return &Broker{q: q} }
 
+// builderSchemaAction marks configuration mutations §14 reserves for
+// admins even though their risk class is controlled. The decision lives here
+// because the broker is the authorization chokepoint, not a route annotation.
+func builderSchemaAction(action string) bool {
+	switch action {
+	case "builder.field.save", "builder.field.delete", "builder.template.save", "builder.template.delete":
+		return true
+	default:
+		return false
+	}
+}
+
 // Check applies identity → policy. Execute pairs it with the op mechanics
 // and audit write. Phase 1 policy: viewers get no mutations; operators/admin
-// spawn per TU_MAX_SESSIONS (enforced by the session manager).
+// spawn per TU_MAX_SESSIONS (enforced by the session manager). Builder schema
+// mutations are an action-local admin exception within controlled risk.
 func (b *Broker) Check(op Op) error {
 	if op.Actor == nil {
+		return ErrRestricted
+	}
+	if builderSchemaAction(op.Action) && op.Actor.Role != "admin" {
 		return ErrRestricted
 	}
 	switch op.Risk {

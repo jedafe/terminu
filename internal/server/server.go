@@ -207,6 +207,16 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/commands/{id}", s.requireAuth(s.getCommand))
 	s.mux.HandleFunc("GET /api/discovered", s.requireAuth(s.discovered))
 	s.mux.HandleFunc("GET /api/apps", s.requireAuth(s.appsInventory))
+	s.mux.HandleFunc("GET /api/prompt-builder/fields", s.requireAuth(s.listBuilderFields))
+	s.mux.HandleFunc("POST /api/prompt-builder/fields", s.requireAuth(s.createBuilderField))
+	s.mux.HandleFunc("GET /api/prompt-builder/fields/{id}", s.requireAuth(s.getBuilderField))
+	s.mux.HandleFunc("PATCH /api/prompt-builder/fields/{id}", s.requireAuth(s.patchBuilderField))
+	s.mux.HandleFunc("DELETE /api/prompt-builder/fields/{id}", s.requireAuth(s.deleteBuilderField))
+	s.mux.HandleFunc("GET /api/prompt-builder/templates", s.requireAuth(s.listBuilderTemplates))
+	s.mux.HandleFunc("POST /api/prompt-builder/templates", s.requireAuth(s.createBuilderTemplate))
+	s.mux.HandleFunc("GET /api/prompt-builder/templates/{id}", s.requireAuth(s.getBuilderTemplate))
+	s.mux.HandleFunc("PATCH /api/prompt-builder/templates/{id}", s.requireAuth(s.patchBuilderTemplate))
+	s.mux.HandleFunc("DELETE /api/prompt-builder/templates/{id}", s.requireAuth(s.deleteBuilderTemplate))
 	s.mux.HandleFunc("GET /api/alerts", s.requireAuth(s.listAlerts))
 	s.mux.HandleFunc("POST /api/alerts/{id}/ack", s.requireAuth(s.ackAlert))
 	s.mux.HandleFunc("GET /api/workspaces", s.requireAuth(s.listWorkspaces))
@@ -341,7 +351,8 @@ func (s *Server) me(w http.ResponseWriter, r *http.Request) {
 	// per page load — the catalog itself stays the per-request truth.
 	writeJSON(w, 200, map[string]any{
 		"user_id": p.UserID, "username": p.Username, "role": p.Role,
-		"agents_enabled": s.galleryEnabled(),
+		"agents_enabled":         s.galleryEnabled(),
+		"prompt_builder_enabled": s.promptBuilderEnabled(),
 	})
 }
 

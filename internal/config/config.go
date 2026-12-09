@@ -13,42 +13,44 @@ import (
 )
 
 type Config struct {
-	Port               int
-	Bind               string
-	PublicURL          string
-	DataDir            string
-	SQLitePath         string
-	SessionSecret      string
-	AdminUser          string
-	AdminPassHash      string
-	AdminPassword      string
-	AllowedOrigins     []string
-	DefaultShell       string
-	SessionBufferKB    int
-	MaxSessions        int
-	ReconnectWindowSec int
-	QuiescenceMS       int
-	ScanBottomRows     int
-	AlertRearmSec      int
-	ScreenScrollback   int
-	LLMEnabled         bool
-	LLMProvider        string
-	LLMEndpoint        string
-	LLMAPIKey          string
-	LLMModel           string
-	AgentsEnabled      bool
-	AgentsCatalog      string
-	DockerSocket       string
-	SFTPEnabled        bool
-	SFTPPort           int
-	LocalTargetMode    string // host | nsenter | container
-	HostUser           string // user spawned sessions switch to (host/nsenter modes)
-	HostHome           string // optional explicit home for that user (needed for nonstandard nsenter homes)
-	SSHKnownHosts      string
-	LogLevel           string
-	SecretsKey         string
-	WSMaxFrameKB       int
-	WSCompression      string // off | message | context — permessage-deflate mode
+	Port                        int
+	Bind                        string
+	PublicURL                   string
+	DataDir                     string
+	SQLitePath                  string
+	SessionSecret               string
+	AdminUser                   string
+	AdminPassHash               string
+	AdminPassword               string
+	AllowedOrigins              []string
+	DefaultShell                string
+	SessionBufferKB             int
+	MaxSessions                 int
+	ReconnectWindowSec          int
+	QuiescenceMS                int
+	ScanBottomRows              int
+	AlertRearmSec               int
+	ScreenScrollback            int
+	LLMEnabled                  bool
+	LLMProvider                 string
+	LLMEndpoint                 string
+	LLMAPIKey                   string
+	LLMModel                    string
+	AgentsEnabled               bool
+	AgentsCatalog               string
+	PromptBuilderEnabled        bool
+	PromptBuilderMCPConfigMaxKB int
+	DockerSocket                string
+	SFTPEnabled                 bool
+	SFTPPort                    int
+	LocalTargetMode             string // host | nsenter | container
+	HostUser                    string // user spawned sessions switch to (host/nsenter modes)
+	HostHome                    string // optional explicit home for that user (needed for nonstandard nsenter homes)
+	SSHKnownHosts               string
+	LogLevel                    string
+	SecretsKey                  string
+	WSMaxFrameKB                int
+	WSCompression               string // off | message | context — permessage-deflate mode
 	// Rate tiers (§10) — per-IP fixed-window limits. The terminal data
 	// plane (ws input/output) is never rate-limited below usability.
 	RateReadPerMin   int
@@ -110,24 +112,25 @@ func getbool(key string, def bool) bool {
 // toml key = var minus TU_, lowercased, first '_' → '.' (env-vars-catalog).
 func Load() (*Config, error) {
 	c := &Config{
-		Port:               7700,
-		Bind:               "127.0.0.1",
-		DataDir:            "./data",
-		SessionBufferKB:    512,
-		MaxSessions:        50,
-		ReconnectWindowSec: 300,
-		QuiescenceMS:       400,
-		ScanBottomRows:     12,
-		AlertRearmSec:      5,
-		ScreenScrollback:   1000,
-		DockerSocket:       "/var/run/docker.sock",
-		SFTPPort:           2022,
-		LocalTargetMode:    "container",
-		LogLevel:           "info",
-		WSMaxFrameKB:       64,
-		WSCompression:      "message",
-		RateReadPerMin:     300,
-		RateMutatePerMin:   120,
+		Port:                        7700,
+		Bind:                        "127.0.0.1",
+		DataDir:                     "./data",
+		SessionBufferKB:             512,
+		MaxSessions:                 50,
+		ReconnectWindowSec:          300,
+		QuiescenceMS:                400,
+		ScanBottomRows:              12,
+		AlertRearmSec:               5,
+		ScreenScrollback:            1000,
+		DockerSocket:                "/var/run/docker.sock",
+		SFTPPort:                    2022,
+		LocalTargetMode:             "container",
+		LogLevel:                    "info",
+		WSMaxFrameKB:                64,
+		WSCompression:               "message",
+		PromptBuilderMCPConfigMaxKB: 256,
+		RateReadPerMin:              300,
+		RateMutatePerMin:            120,
 	}
 	applyToml(c)
 	c.Port = getint("TU_PORT", c.Port)
@@ -157,6 +160,8 @@ func Load() (*Config, error) {
 	c.LLMModel = getenv("TU_LLM_MODEL", c.LLMModel)
 	c.AgentsEnabled = getbool("TU_AGENTS_ENABLED", c.AgentsEnabled)
 	c.AgentsCatalog = getenv("TU_AGENTS_CATALOG", c.AgentsCatalog)
+	c.PromptBuilderEnabled = getbool("TU_PROMPT_BUILDER_ENABLED", c.PromptBuilderEnabled)
+	c.PromptBuilderMCPConfigMaxKB = getint("TU_PROMPT_BUILDER_MCP_CONFIG_MAX_KB", c.PromptBuilderMCPConfigMaxKB)
 	c.DockerSocket = getenv("TU_DOCKER_SOCKET", c.DockerSocket)
 	c.SFTPEnabled = getbool("TU_SFTP_ENABLED", c.SFTPEnabled)
 	c.SFTPPort = getint("TU_SFTP_PORT", c.SFTPPort)
@@ -181,6 +186,9 @@ func Load() (*Config, error) {
 	case "off", "message", "context":
 	default:
 		return nil, fmt.Errorf("TU_WS_COMPRESSION must be off|message|context, got %q", c.WSCompression)
+	}
+	if c.PromptBuilderMCPConfigMaxKB < 1 {
+		return nil, fmt.Errorf("TU_PROMPT_BUILDER_MCP_CONFIG_MAX_KB must be positive, got %d", c.PromptBuilderMCPConfigMaxKB)
 	}
 	if strings.TrimSpace(c.SessionSecret) == "" {
 		return nil, fmt.Errorf("TU_SESSION_SECRET is required")
@@ -283,6 +291,10 @@ func (c *Config) setToml(key, val string) {
 		c.AgentsEnabled = val == "true"
 	case "agents.catalog":
 		c.AgentsCatalog = val
+	case "prompt.builder_enabled":
+		c.PromptBuilderEnabled = val == "true"
+	case "prompt.builder_mcp_config_max_kb":
+		c.PromptBuilderMCPConfigMaxKB, _ = strconv.Atoi(val)
 	case "docker.socket":
 		c.DockerSocket = val
 	case "sftp.enabled":
