@@ -5,6 +5,7 @@
 	import { onDestroy, onMount } from 'svelte';
 	import { api, ApiError, type BuilderField, type BuilderPack, type BuilderSchema, type BuilderSurface, type BuilderTemplate } from '$lib/api';
 	import { me } from '$lib/stores';
+	import { copyText } from '$lib/clipboard';
 
 	let { sessionId = '', onclose }: { sessionId?: string; onclose: () => void } = $props();
 
@@ -18,6 +19,7 @@
 	let values = $state<Record<string, unknown>>({});
 	let preview = $state('');
 	let assembling = $state(false);
+	let stale = $state(false);
 	let copied = $state(false);
 	let openPacks = $state<Record<string, boolean>>({});
 	let activeField = $state('');
@@ -31,6 +33,7 @@
 	let fieldFragment = $state('{{value}}');
 	let fieldOptions = $state('');
 	let asmTimer: ReturnType<typeof setTimeout> | undefined;
+	let assembleSeq = 0;
 	let loadSeq = 0;
 
 	const pack = $derived(schema?.packs.find((p) => p.pack === packKey) ?? schema?.packs[0]);
@@ -80,30 +83,37 @@
 	}
 	function scheduleAssemble() {
 		clearTimeout(asmTimer);
-		asmTimer = setTimeout(() => void assemble(), 180);
+		stale = true;
+		copied = false;
+		const seq = ++assembleSeq;
+		asmTimer = setTimeout(() => void assemble(seq), 180);
 	}
-	async function assemble() {
+	async function assemble(seq: number) {
 		if (!template || !pack) {
 			preview = '';
+			stale = false;
 			return;
 		}
 		assembling = true;
 		err = '';
 		try {
 			const out = await api.assemblePrompt({ template_id: template.id, values });
-			preview = out.text;
+			if (seq === assembleSeq) {
+				preview = out.text;
+				stale = false;
+			}
 		} catch (e) {
 			err = e instanceof ApiError ? e.message : 'assembly failed';
 			preview = '';
 		} finally {
-			assembling = false;
+			if (seq === assembleSeq) assembling = false;
 		}
 	}
 	async function copyPreview() {
 		copied = false;
 		err = '';
 		try {
-			await navigator.clipboard.writeText(preview);
+			await copyText(preview);
 			copied = true;
 			setTimeout(() => (copied = false), 1600);
 		} catch {
@@ -281,7 +291,8 @@
 
 		<div class="previewhead">exact backend preview {assembling ? '…' : ''}</div>
 		<pre class="preview">{preview}</pre>
-		<button class="copy" disabled={!preview} onclick={() => void copyPreview()}>{copied ? 'copied' : 'copy prompt'}</button>
+		<div class="delivery">copy-only delivery — Terminu never pastes, types, or sends automatically{stale ? '; update pending' : ''}</div>
+		<button class="copy" disabled={!preview || stale || assembling} onclick={() => void copyPreview()}>{copied ? 'copied' : 'copy prompt'}</button>
 
 		{#if isAdmin && template}
 			<details class="adminbox">
@@ -310,5 +321,5 @@
 
 <style>
 	.bwrap{flex:1;min-height:0;overflow-y:auto;overscroll-behavior:contain;padding:10px 12px 18px;color:#d7e1f0;font:12px ui-monospace,monospace}
-	.bhead{display:flex;align-items:start;gap:8px}.btitle{font-size:14px;color:#e6f2ff}.bsub,.smuted,.fhelp,.tdesc{color:#7b8ca3;font-size:10px}.bx{margin-left:auto;min-width:44px;min-height:44px;border:0;background:transparent;color:#4a5568}.berr{margin:6px 0;padding:8px;border:1px solid #663;background:#241b0d;color:#ffd28a}.bnote{margin:6px 0;color:#83e0aa}.bempty{padding:28px 8px;color:#7b8ca3}.surf,.packsec,.previewhead{margin-top:10px}.slabel{font-size:10px;color:#8fa3bd;margin-bottom:5px}.chips{display:flex;flex-wrap:wrap;gap:6px}.chip,.copy,.toggle,.adminbox button,.fadmin button{min-height:44px;border:1px solid #22304a;border-radius:8px;background:#0d1622;color:#c9d7e8;padding:7px 10px;font:inherit}.chip.on,.toggle.on{border-color:#2b7fff;background:#102a4a;color:#e6f2ff}.chip.surface{border-style:dashed;color:#9bd5ff}.picker{display:grid;grid-template-columns:1fr;gap:8px;margin-top:12px}.picker label,.adminbox label{display:flex;flex-direction:column;gap:4px;color:#8fa3bd;font-size:10px}select,input,textarea{box-sizing:border-box;width:100%;min-height:44px;border:1px solid #22304a;border-radius:8px;background:#0d1117;color:#d7e1f0;padding:9px;font:inherit}textarea{resize:vertical;line-height:1.35}.sechead{width:100%;min-height:44px;text-align:left;border:0;background:transparent;color:#9fc4ff;font:inherit}.field{border-top:1px solid #172033;padding:9px 0}.field.inactive{opacity:.55}.flabel{display:flex;justify-content:space-between;gap:8px;color:#d7e1f0;margin-bottom:5px}.fadmin{display:flex;gap:3px}.fadmin button{min-height:44px;padding:2px 6px;font-size:9px}.preview{white-space:pre-wrap;word-break:break-word;min-height:130px;max-height:36vh;overflow:auto;margin:7px 0;padding:10px;border:1px solid #22304a;border-radius:8px;background:#090d13;color:#e6f2ff;line-height:1.4}.copy{width:100%;color:#e6f2ff;background:#12395f}.copy:disabled{opacity:.45}.adminbox{margin-top:12px;border-top:1px solid #172033;padding-top:10px}.adminbox summary{min-height:44px;color:#d0a24a}.adminbox>*{margin-top:8px}.disabledrow{display:flex;align-items:center;justify-content:space-between;gap:8px;color:#8fa3bd}.disabledrow button{min-height:44px}
+	.bhead{display:flex;align-items:start;gap:8px}.btitle{font-size:14px;color:#e6f2ff}.bsub,.smuted,.fhelp,.tdesc{color:#7b8ca3;font-size:10px}.bx{margin-left:auto;min-width:44px;min-height:44px;border:0;background:transparent;color:#4a5568}.berr{margin:6px 0;padding:8px;border:1px solid #663;background:#241b0d;color:#ffd28a}.bnote{margin:6px 0;color:#83e0aa}.bempty{padding:28px 8px;color:#7b8ca3}.surf,.packsec,.previewhead{margin-top:10px}.slabel{font-size:10px;color:#8fa3bd;margin-bottom:5px}.chips{display:flex;flex-wrap:wrap;gap:6px}.chip,.copy,.toggle,.adminbox button,.fadmin button{min-height:44px;border:1px solid #22304a;border-radius:8px;background:#0d1622;color:#c9d7e8;padding:7px 10px;font:inherit}.chip.on,.toggle.on{border-color:#2b7fff;background:#102a4a;color:#e6f2ff}.chip.surface{border-style:dashed;color:#9bd5ff}.picker{display:grid;grid-template-columns:1fr;gap:8px;margin-top:12px}.picker label,.adminbox label{display:flex;flex-direction:column;gap:4px;color:#8fa3bd;font-size:10px}select,input,textarea{box-sizing:border-box;width:100%;min-height:44px;border:1px solid #22304a;border-radius:8px;background:#0d1117;color:#d7e1f0;padding:9px;font:inherit}textarea{resize:vertical;line-height:1.35}.sechead{width:100%;min-height:44px;text-align:left;border:0;background:transparent;color:#9fc4ff;font:inherit}.field{border-top:1px solid #172033;padding:9px 0}.field.inactive{opacity:.55}.flabel{display:flex;justify-content:space-between;gap:8px;color:#d7e1f0;margin-bottom:5px}.fadmin{display:flex;gap:3px}.fadmin button{min-height:44px;padding:2px 6px;font-size:9px}.preview{white-space:pre-wrap;word-break:break-word;min-height:130px;max-height:36vh;overflow:auto;margin:7px 0;padding:10px;border:1px solid #22304a;border-radius:8px;background:#090d13;color:#e6f2ff;line-height:1.4}.delivery{font-size:10px;color:#7b8ca3;margin:-3px 0 6px}.copy{width:100%;color:#e6f2ff;background:#12395f}.copy:disabled{opacity:.45}.adminbox{margin-top:12px;border-top:1px solid #172033;padding-top:10px}.adminbox summary{min-height:44px;color:#d0a24a}.adminbox>*{margin-top:8px}.disabledrow{display:flex;align-items:center;justify-content:space-between;gap:8px;color:#8fa3bd}.disabledrow button{min-height:44px}
 </style>
