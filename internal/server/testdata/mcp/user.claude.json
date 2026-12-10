@@ -1,0 +1,20 @@
+{
+  "mcpServers": {
+    "global-tools": {
+      "command": "python",
+      "env": {"TOKEN": "credential-shaped-secret"}
+    }
+  },
+  "projects": {
+    "/work/project": {
+      "mcpServers": {
+        "project-tools": {"command": "node", "args": ["secret-arg"]}
+      }
+    },
+    "/work/other": {
+      "mcpServers": {
+        "other-tools": {"command": "node"}
+      }
+    }
+  }
+}

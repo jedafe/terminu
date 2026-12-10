@@ -1,0 +1,175 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/jedafe/terminu/internal/db/gen"
+)
+
+func TestParseMCPConfigDocumentRedactsAndSelectsServers(t *testing.T) {
+	body, err := os.ReadFile("testdata/mcp/project.mcp.json")
+	if err != nil {
+		t.Fatalf("read project fixture: %v", err)
+	}
+	entries, partial, err := parseMCPConfigDocument(body, "project", ".mcp.json", "")
+	if err != nil {
+		t.Fatalf("parse project fixture: %v", err)
+	}
+	if !partial {
+		t.Fatal("broken server entry did not mark partial truth")
+	}
+	if len(entries) != 2 || entries[0].Name != "filesystem" || entries[1].Name != "japa" {
+		b, _ := json.Marshal(entries)
+		t.Fatalf("project entries = %s", b)
+	}
+	b, _ := json.Marshal(entries)
+	if strings.Contains(string(b), "credential-shaped-secret") || strings.Contains(string(b), "secret-value") || strings.Contains(string(b), "server.js") {
+		t.Fatalf("redaction boundary leaked config content: %s", b)
+	}
+
+	body, err = os.ReadFile("testdata/mcp/user.claude.json")
+	if err != nil {
+		t.Fatalf("read user fixture: %v", err)
+	}
+	entries, partial, err = parseMCPConfigDocument(body, "user", "~/.claude.json", "/work/project")
+	if err != nil || partial {
+		t.Fatalf("parse user fixture partial=%v err=%v", partial, err)
+	}
+	names := []string{entries[0].Name, entries[1].Name}
+	if len(entries) != 2 || names[0] != "global-tools" || names[1] != "project-tools" {
+		b, _ := json.Marshal(entries)
+		t.Fatalf("user entries = %s", b)
+	}
+	for _, entry := range entries {
+		if entry.Name == "other-tools" {
+			t.Fatalf("wrong project scope leaked: %+v", entry)
+		}
+	}
+}
+
+func TestParseMCPConfigDocumentInvalidIsPartial(t *testing.T) {
+	body, err := os.ReadFile("testdata/mcp/invalid.claude.json")
+	if err != nil {
+		t.Fatalf("read invalid fixture: %v", err)
+	}
+	entries, partial, err := parseMCPConfigDocument(body, "user", "~/.claude.json", "")
+	if err == nil || !partial || len(entries) != 0 {
+		t.Fatalf("invalid fixture entries=%v partial=%v err=%v", entries, partial, err)
+	}
+}
+
+func TestBuilderSurfaceEndpointRedactedAndSessionScoped(t *testing.T) {
+	ctx := context.Background()
+	f := newBuilderAPIFixture(t, true)
+	defer f.close()
+	q := gen.New(f.db)
+
+	cwd := t.TempDir()
+	projectFixture, err := os.ReadFile("testdata/mcp/project.mcp.json")
+	if err != nil {
+		t.Fatalf("read project fixture: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(cwd, ".mcp.json"), projectFixture, 0o600); err != nil {
+		t.Fatalf("write project config: %v", err)
+	}
+	home := filepath.Join(t.TempDir(), "home")
+	// The fixture server owns HostHome internally but does not expose it; host
+	// placement uses the explicit path only when the directory exists. Create
+	// the conventional config in every possible temp home by setting the
+	// fixture-independent path through a second server below.
+	_ = home
+
+	// User config is intentionally scoped to this exact cwd; another project
+	// must not leak into the surface.
+	userConfig := strings.ReplaceAll(string(mustReadFile(t, "testdata/mcp/user.claude.json")), "/work/project", cwd)
+	if err := os.MkdirAll(f.home, 0o700); err != nil {
+		t.Fatalf("mkdir home: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(f.home, ".claude.json"), []byte(userConfig), 0o600); err != nil {
+		t.Fatalf("write user config: %v", err)
+	}
+	// Claude's static command surface is part of awareness even before a
+	// screen-rendered menu exists.
+	if err := os.MkdirAll(filepath.Join(f.home, ".claude", "commands"), 0o700); err != nil {
+		t.Fatalf("mkdir commands: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(f.home, ".claude", "commands", "review.md"), []byte("# review\n"), 0o600); err != nil {
+		t.Fatalf("write command: %v", err)
+	}
+
+	if err := q.CreateSession(ctx, gen.CreateSessionParams{
+		ID: "s_surface", Name: "surface", TargetKind: "local", TargetID: "local", Cwd: cwd,
+		Shell: "/bin/sh", State: "working", Cols: 80, Rows: 24, Tool: "claude", Argv: "[]",
+	}); err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	operator := f.login("operator", "operator-pass")
+	res := builderRequest(t, f, http.MethodGet, "/api/prompt-builder/surface/s_surface", operator, "")
+	if res.status != http.StatusOK {
+		t.Fatalf("surface = %d %s", res.status, res.body)
+	}
+	var out builderSurfaceOut
+	if err := json.Unmarshal(res.data, &out); err != nil {
+		t.Fatalf("decode surface: %v", err)
+	}
+	if !out.Enabled || out.SessionID != "s_surface" || !out.Partial {
+		t.Fatalf("surface envelope = %+v", out)
+	}
+	names := map[string]bool{}
+	for _, entry := range out.Entries {
+		if entry.Kind == "mcp_server" {
+			names[entry.Name] = true
+			if entry.Source == "project" && entry.Detail != ".mcp.json" {
+				t.Fatalf("bad project mcp provenance: %+v", entry)
+			}
+			if entry.Source == "user" && entry.Detail != "~/.claude.json" {
+				t.Fatalf("bad user mcp provenance: %+v", entry)
+			}
+		}
+	}
+	slash := false
+	for _, entry := range out.Entries {
+		if entry.Kind == "slash_command" && entry.Name == "/review" && entry.Source == "skills" {
+			slash = true
+		}
+	}
+	if !slash {
+		b, _ := json.Marshal(out.Entries)
+		t.Fatalf("slash surface missing in entries = %s", b)
+	}
+	if !names["japa"] || !names["filesystem"] || !names["global-tools"] || !names["project-tools"] || names["other-tools"] || names["broken"] {
+		b, _ := json.Marshal(out.Entries)
+		t.Fatalf("surface entries = %s", b)
+	}
+	if strings.Contains(res.body, "credential-shaped-secret") || strings.Contains(res.body, "secret-value") || strings.Contains(res.body, "server.js") {
+		t.Fatalf("surface leaked config content: %s", res.body)
+	}
+
+	res = builderRequest(t, f, http.MethodGet, "/api/prompt-builder/surface/missing", operator, "")
+	if res.status != http.StatusNotFound || res.code != "session_not_found" {
+		t.Fatalf("missing session = %d %s", res.status, res.body)
+	}
+
+	disabled := newBuilderAPIFixture(t, false)
+	defer disabled.close()
+	admin := disabled.login("admin", "admin-pass")
+	res = builderRequest(t, disabled, http.MethodGet, "/api/prompt-builder/surface/s_surface", admin, "")
+	if res.status != http.StatusNotFound || res.code != "not_found" {
+		t.Fatalf("disabled surface = %d %s", res.status, res.body)
+	}
+}
+
+func mustReadFile(t *testing.T, path string) []byte {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	return b
+}

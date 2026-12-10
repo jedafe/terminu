@@ -31,6 +31,7 @@ type builderAPIFixture struct {
 	login func(user, pass string) string
 	close func()
 	db    *sql.DB
+	home  string
 }
 
 func newBuilderAPIFixture(t *testing.T, enabled bool) builderAPIFixture {
@@ -51,8 +52,12 @@ func newBuilderAPIFixture(t *testing.T, enabled bool) builderAPIFixture {
 			t.Fatalf("create %s: %v", u.name, err)
 		}
 	}
+	home := filepath.Join(t.TempDir(), "home")
 	s := &Server{
-		cfg:      &config.Config{PromptBuilderEnabled: enabled},
+		cfg: &config.Config{
+			PromptBuilderEnabled: enabled, LocalTargetMode: "host",
+			HostUser: "tester", HostHome: home,
+		},
 		q:        q,
 		auth:     auth.New(q, "test-session-secret"),
 		br:       broker.New(q),
@@ -81,7 +86,7 @@ func newBuilderAPIFixture(t *testing.T, enabled bool) builderAPIFixture {
 		return ""
 	}
 	return builderAPIFixture{
-		url: srv.URL, login: login, db: d,
+		url: srv.URL, login: login, db: d, home: home,
 		close: func() { srv.Close(); _ = d.Close() },
 	}
 }

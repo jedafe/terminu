@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "japa": {
+      "command": "node",
+      "args": ["server.js", "--token", "secret-value"],
+      "env": {"JAPA_API_KEY": "credential-shaped-secret"}
+    },
+    "filesystem": {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem"]},
+    "broken": null
+  }
+}
