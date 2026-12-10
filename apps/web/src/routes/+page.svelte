@@ -36,7 +36,8 @@
 		leftView,
 		rightView,
 		openCommands,
-		openAppCommands
+		openAppCommands,
+		openBuilder
 	} from '$lib/stores';
 	import { isLive, isFinished, needsYouId, pinUnv, tabLabel } from '$lib/sessionfmt';
 	import TerminalSurface from '$lib/components/TerminalSurface.svelte';
@@ -44,6 +45,7 @@
 	import InputLine from '$lib/components/InputLine.svelte';
 	import LeftPanel from '$lib/components/LeftPanel.svelte';
 	import RightPanel from '$lib/components/RightPanel.svelte';
+	import BuilderPanel from '$lib/components/BuilderPanel.svelte';
 	import NewMenu from '$lib/components/NewMenu.svelte';
 	import AppsModal from '$lib/components/AppsModal.svelte';
 	import AgentGalleryModal from '$lib/components/AgentGalleryModal.svelte';
@@ -459,6 +461,7 @@
 	// rather than costing a full catalog scan-merge per page load.
 	let galleryOpen = $state(false);
 	let galleryEnabled = $derived($me?.agents_enabled ?? false);
+	let builderEnabled = $derived($me?.prompt_builder_enabled ?? false);
 	function toggleGallery() {
 		galleryOpen = !galleryOpen;
 	}
@@ -741,6 +744,9 @@
 		{#if galleryEnabled}
 			<button class="tb" aria-label="agent gallery" title="agent gallery" onclick={toggleGallery}>✦</button>
 		{/if}
+		{#if builderEnabled}
+			<button class="tb" aria-label="prompt builder" title="prompt builder" onclick={openBuilder}>◈</button>
+		{/if}
 		<button class="tb" aria-label="info panel" onclick={() => togglePanel('right')}>◧</button>
 	</header>
 
@@ -914,7 +920,7 @@
 			style:width={wide && $panels.right.open ? `${$panels.right.w}px` : undefined}
 		>
 			<div class="phead">
-				<span class="phtitle">{$rightView === 'commands' ? 'commands' : 'session'}</span>
+				<span class="phtitle">{$rightView === 'commands' ? 'commands' : $rightView === 'builder' ? 'builder' : 'session'}</span>
 				<button
 					class="phbtn"
 					aria-label={$panels.right.open ? 'collapse panel' : 'expand panel'}
@@ -922,7 +928,11 @@
 				>
 			</div>
 			{#if $panels.right.open}
-				<RightPanel sessionId={activeSessionId} onclose={closeRight} onsendinput={sendSessionInput} />
+				{#if $rightView === 'builder'}
+					<BuilderPanel sessionId={activeSessionId} onclose={closeRight} />
+				{:else}
+					<RightPanel sessionId={activeSessionId} onclose={closeRight} onsendinput={sendSessionInput} />
+				{/if}
 			{/if}
 		</aside>
 	</div>

@@ -32,7 +32,10 @@ export const api = {
 			body: JSON.stringify({ username, password })
 		}),
 	logout: () => req('/api/auth/logout', { method: 'POST' }),
-	me: () => req<{ user_id: number; username: string; role: string; agents_enabled?: boolean }>('/api/auth/me'),
+	me: () =>
+		req<{ user_id: number; username: string; role: string; agents_enabled?: boolean; prompt_builder_enabled?: boolean }>(
+			'/api/auth/me'
+		),
 	sessions: () => req<Session[]>('/api/sessions'),
 	spawn: (s: SpawnRequest) => req<Session>('/api/sessions', { method: 'POST', body: JSON.stringify(s) }),
 	kill: (id: string) => req(`/api/sessions/${id}`, { method: 'DELETE' }),
@@ -78,6 +81,23 @@ export const api = {
 	// attach feeding the prompts store (finished/detached panes).
 	agentPrompt: (id: string) =>
 		req<AgentPromptResp>(`/api/agents/${id}/prompt`),
+	// §14 prompt builder — schema projection, deterministic assembly,
+	// redacted session surface, and template persistence. The UI never
+	// assembles locally; preview/copy bytes come only from the backend.
+	builderSchema: () => req<BuilderSchema>('/api/prompt-builder/schema'),
+	builderFields: () => req<BuilderField[]>('/api/prompt-builder/fields'),
+	assemblePrompt: (body: { template_id?: number; pack?: string; skeleton?: string; values: Record<string, unknown> }) =>
+		req<{ text: string }>('/api/prompt-builder/assemble', { method: 'POST', body: JSON.stringify(body) }),
+	builderSurface: (sessionId: string) =>
+		req<BuilderSurface>(`/api/prompt-builder/surface/${encodeURIComponent(sessionId)}`),
+	createBuilderTemplate: (body: Record<string, unknown>) =>
+		req<BuilderTemplate>('/api/prompt-builder/templates', { method: 'POST', body: JSON.stringify(body) }),
+	createBuilderField: (body: Record<string, unknown>) =>
+		req<BuilderField>('/api/prompt-builder/fields', { method: 'POST', body: JSON.stringify(body) }),
+	patchBuilderField: (id: number, body: Record<string, unknown>) =>
+		req<BuilderField>(`/api/prompt-builder/fields/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
+	deleteBuilderField: (id: number) =>
+		req<{ status: string }>(`/api/prompt-builder/fields/${id}`, { method: 'DELETE' }),
 	// scrollback is octet-stream (no envelope) — raw tail text for the
 	// right panel's preview pane.
 	scrollback: async (id: string, tail = 49152) => {
@@ -391,4 +411,67 @@ export interface AdapterPin {
 	verified_at: string;
 	status: string; // verified | unverified | unknown
 	seen_version?: string;
+}
+
+// ---------- §14 prompt builder ----------
+
+export interface BuilderOption {
+	value: string;
+	label: string;
+	fragment?: string;
+}
+export interface BuilderField {
+	id: number;
+	pack: string;
+	key: string;
+	label: string;
+	type: 'select' | 'chips' | 'text' | 'number' | 'toggle';
+	help: string;
+	options: BuilderOption[];
+	fragment: string;
+	default: unknown;
+	sort: number;
+	enabled: boolean;
+	origin: string;
+	seed_version: number;
+	customized_at?: string | null;
+	created_at: string;
+	updated_at: string;
+}
+export interface BuilderTemplate {
+	id: number;
+	pack: string;
+	key: string;
+	name: string;
+	description: string;
+	skeleton: string;
+	values: Record<string, unknown>;
+	sort: number;
+	enabled: boolean;
+	origin: string;
+	seed_version: number;
+	customized_at?: string | null;
+	created_at: string;
+	updated_at: string;
+}
+export interface BuilderPack {
+	pack: string;
+	fields: BuilderField[];
+	templates: BuilderTemplate[];
+}
+export interface BuilderSchema {
+	enabled: boolean;
+	packs: BuilderPack[];
+}
+export interface BuilderSurfaceEntry {
+	kind: string;
+	name: string;
+	source: string;
+	detail: string;
+}
+export interface BuilderSurface {
+	session_id: string;
+	tool: string;
+	entries: BuilderSurfaceEntry[];
+	partial: boolean;
 }

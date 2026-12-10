@@ -163,3 +163,13 @@ test('occupant writes are immutable (fresh identities)', () => {
 	expect(after[0].cells[1]).toBe(cell01); // untouched slot keeps identity
 	expect(after[0].cells[0].paneId).toBe(c);
 });
+
+test('openBuilder opens the right panel on the ephemeral builder view', async () => {
+	const stores = await import('./stores');
+	stores.rightView.set('session');
+	stores.panels.set({ left: { open: true, w: 300 }, right: { open: false, w: 340 } });
+	stores.openBuilder();
+	expect(get(stores.rightView)).toBe('builder');
+	expect(get(stores.panels).right.open).toBe(true);
+	expect(get(stores.panels).left.open).toBe(false);
+});

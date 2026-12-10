@@ -4,7 +4,7 @@ import { api, type Alert, type LaunchProfile, type Session, type Workspace } fro
 import { subscribeEvents, type PromptFrame } from './ws';
 
 export const sessions = writable<Session[]>([]);
-export const me = writable<{ username: string; role: string; agents_enabled?: boolean } | null>(null);
+export const me = writable<{ username: string; role: string; agents_enabled?: boolean; prompt_builder_enabled?: boolean } | null>(null);
 
 // Detection state per session id — fed by /api/agents + agent.state
 // events. Ref: .teos/sections/05-agent-session-management.md
@@ -186,7 +186,7 @@ export function sanitizePanels(v: unknown): { left: PanelSide; right: PanelSide 
 }
 
 // Panel views are ephemeral — never persisted.
-export const rightView = writable<'session' | 'commands'>('session');
+export const rightView = writable<'session' | 'commands' | 'builder'>('session');
 export const leftView = writable<'sessions' | 'profiles'>('sessions');
 // The commands view's content mode: 'session' = live-context
 // cheat-sheet for the armed session (§04); an app name = that app's
@@ -209,6 +209,17 @@ export function openAppCommands(app: string) {
 	panelsTouched = true;
 	commandsTarget.set(app);
 	rightView.set('commands');
+	panels.update((p) => {
+		const next = { ...p, right: { ...p.right, open: true } };
+		if (!wideLayout()) next.left = { ...next.left, open: false };
+		return next;
+	});
+}
+// Prompt builder is a first-class right-panel view, opened only when
+// /api/auth/me advertises the feature bit. Ephemeral like the other views.
+export function openBuilder() {
+	panelsTouched = true;
+	rightView.set('builder');
 	panels.update((p) => {
 		const next = { ...p, right: { ...p.right, open: true } };
 		if (!wideLayout()) next.left = { ...next.left, open: false };

@@ -207,6 +207,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/commands/{id}", s.requireAuth(s.getCommand))
 	s.mux.HandleFunc("GET /api/discovered", s.requireAuth(s.discovered))
 	s.mux.HandleFunc("GET /api/apps", s.requireAuth(s.appsInventory))
+	s.mux.HandleFunc("GET /api/prompt-builder/schema", s.requireAuth(s.builderSchema))
 	s.mux.HandleFunc("POST /api/prompt-builder/assemble", s.requireAuth(s.assembleBuilder))
 	s.mux.HandleFunc("GET /api/prompt-builder/surface/{session_id}", s.requireAuth(s.builderSurface))
 	s.mux.HandleFunc("GET /api/prompt-builder/fields", s.requireAuth(s.listBuilderFields))

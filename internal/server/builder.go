@@ -640,6 +640,71 @@ func (s *Server) writeBuilderBrokerErr(w http.ResponseWriter, err error, notFoun
 	s.internalErr(w, err)
 }
 
+// Composition schema is the enabled-only projection consumed by the builder
+// UI. Rows are grouped by pack and keep backend sort order; CRUD stays the
+// administrative complete view and includes disabled rows.
+type builderSchemaOut struct {
+	Enabled bool                   `json:"enabled"`
+	Packs   []builderSchemaPackOut `json:"packs"`
+}
+
+type builderSchemaPackOut struct {
+	Pack      string               `json:"pack"`
+	Fields    []builderFieldOut    `json:"fields"`
+	Templates []builderTemplateOut `json:"templates"`
+}
+
+func (s *Server) builderSchema(w http.ResponseWriter, r *http.Request) {
+	if !s.promptBuilderEnabled() {
+		writeJSON(w, http.StatusOK, builderSchemaOut{Enabled: false, Packs: []builderSchemaPackOut{}})
+		return
+	}
+	fields, err := s.q.ListEnabledBuilderFields(r.Context())
+	if err != nil {
+		s.internalErr(w, err)
+		return
+	}
+	templates, err := s.q.ListEnabledBuilderTemplates(r.Context())
+	if err != nil {
+		s.internalErr(w, err)
+		return
+	}
+	byPack := map[string]*builderSchemaPackOut{}
+	order := []string{}
+	packOut := func(pack string) *builderSchemaPackOut {
+		if p, ok := byPack[pack]; ok {
+			return p
+		}
+		p := &builderSchemaPackOut{Pack: pack, Fields: []builderFieldOut{}, Templates: []builderTemplateOut{}}
+		byPack[pack] = p
+		order = append(order, pack)
+		return p
+	}
+	for _, row := range fields {
+		out, err := rowToBuilderField(row)
+		if err != nil {
+			s.internalErr(w, err)
+			return
+		}
+		p := packOut(out.Pack)
+		p.Fields = append(p.Fields, out)
+	}
+	for _, row := range templates {
+		out, err := rowToBuilderTemplate(row)
+		if err != nil {
+			s.internalErr(w, err)
+			return
+		}
+		p := packOut(out.Pack)
+		p.Templates = append(p.Templates, out)
+	}
+	packs := make([]builderSchemaPackOut, 0, len(order))
+	for _, pack := range order {
+		packs = append(packs, *byPack[pack])
+	}
+	writeJSON(w, http.StatusOK, builderSchemaOut{Enabled: true, Packs: packs})
+}
+
 func (s *Server) listBuilderFields(w http.ResponseWriter, r *http.Request) {
 	if !s.promptBuilderEnabled() {
 		writeBuilderDisabled(w)

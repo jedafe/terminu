@@ -391,3 +391,47 @@ func TestBuilderValidationTypeMatrix(t *testing.T) {
 		t.Fatal("options accepted on text field")
 	}
 }
+
+func TestBuilderSchemaEnabledProjection(t *testing.T) {
+	fx := newBuilderAPIFixture(t, true)
+	defer fx.close()
+	if err := SyncBuilderSeeds(context.Background(), fx.db); err != nil {
+		t.Fatalf("seed sync: %v", err)
+	}
+	rr := builderRequest(t, fx, http.MethodGet, "/api/prompt-builder/schema", fx.login("admin", "admin-pass"), "")
+	if rr.status != http.StatusOK {
+		t.Fatalf("schema status=%d body=%s", rr.status, rr.body)
+	}
+	var env struct {
+		Enabled bool `json:"enabled"`
+		Packs   []struct {
+			Pack   string `json:"pack"`
+			Fields []struct {
+				Key string `json:"key"`
+			} `json:"fields"`
+			Templates []struct {
+				Key string `json:"key"`
+			} `json:"templates"`
+		} `json:"packs"`
+	}
+	if err := json.Unmarshal(rr.data, &env); err != nil {
+		t.Fatal(err)
+	}
+	if !env.Enabled || len(env.Packs) == 0 {
+		t.Fatalf("schema = %+v", env)
+	}
+	for _, pack := range env.Packs {
+		if len(pack.Fields) == 0 || len(pack.Templates) == 0 {
+			t.Fatalf("pack %s missing rows: %+v", pack.Pack, pack)
+		}
+	}
+}
+
+func TestBuilderSchemaDisabledProjection(t *testing.T) {
+	fx := newBuilderAPIFixture(t, false)
+	defer fx.close()
+	rr := builderRequest(t, fx, http.MethodGet, "/api/prompt-builder/schema", fx.login("admin", "admin-pass"), "")
+	if rr.status != http.StatusOK || !strings.Contains(rr.body, `"enabled":false`) {
+		t.Fatalf("disabled schema status=%d body=%s", rr.status, rr.body)
+	}
+}
