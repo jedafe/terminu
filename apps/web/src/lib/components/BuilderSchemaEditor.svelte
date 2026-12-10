@@ -160,6 +160,7 @@
 		</label>
 		<label>help shown to users<textarea rows="2" bind:value={help}></textarea></label>
 		<label>output fragment<textarea rows="2" bind:value={fragment}></textarea></label>
+		<div class="sehint">Use the value placeholder where this field’s input belongs; surrounding text is copied exactly.</div>
 		{#if fieldType === 'select' || fieldType === 'chips'}
 			<div class="selabel">choices</div>
 			<div class="sehint">Values are stable internal keys; labels are what users see.</div>
@@ -206,6 +207,7 @@
 		<label>template name<input bind:value={templateName} /></label>
 		<label>description<textarea rows="2" bind:value={templateDescription}></textarea></label>
 		<label>prompt skeleton<textarea rows="7" bind:value={templateSkeleton}></textarea></label>
+		<div class="sehint">Placeholders reference fields in this pack. The backend validates them and assembles the exact final bytes.</div>
 		<div class="selabel">preset values</div>
 		<div class="sehint">Turn on only the values this template should preset. Leave others off so field defaults or user input apply.</div>
 		{#each sortedPackFields as f}
