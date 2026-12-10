@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -172,10 +173,15 @@ func TestBuilderFieldCRUDAccessValidationAndAudit(t *testing.T) {
 		t.Fatalf("created shape: %#v", created)
 	}
 
-	// Reads are authenticated schema reads, not admin-only mutations.
+	// Administrative CRUD projections expose disabled rows and complete saved
+	// schema values, so reads are admin-only even though they are not brokered.
 	res = builderRequest(t, f, http.MethodGet, "/api/prompt-builder/fields", operator, "")
-	if res.status != http.StatusOK || !strings.Contains(string(res.data), `"key":"task"`) {
+	if res.status != http.StatusForbidden || res.code != "action_restricted" {
 		t.Fatalf("operator list = %d %s", res.status, res.body)
+	}
+	res = builderRequest(t, f, http.MethodGet, "/api/prompt-builder/fields", admin, "")
+	if res.status != http.StatusOK || !strings.Contains(string(res.data), `"key":"task"`) {
+		t.Fatalf("admin list = %d %s", res.status, res.body)
 	}
 	res = builderRequest(t, f, http.MethodPost, "/api/prompt-builder/fields", operator, createBody)
 	if res.status != http.StatusForbidden || res.code != "action_restricted" {
@@ -206,9 +212,17 @@ func TestBuilderFieldCRUDAccessValidationAndAudit(t *testing.T) {
 		t.Fatalf("immutable field key patch = %d %s", res.status, res.body)
 	}
 
+	// A missing mutation version is a conflict, not a silent lost-update
+	// permission slip.
+	res = builderRequest(t, f, http.MethodPatch, "/api/prompt-builder/fields/1", admin,
+		`{"label":"missing version"}`)
+	if res.status != http.StatusConflict || res.code != "builder_schema_conflict" {
+		t.Fatalf("missing-version field patch = %d %s", res.status, res.body)
+	}
+
 	// Explicit null clears the default; omitted values preserve the rest.
 	res = builderRequest(t, f, http.MethodPatch, "/api/prompt-builder/fields/1", admin,
-		`{"label":"Task v2","default":null,"enabled":false}`)
+		fmt.Sprintf(`{"label":"Task v2","default":null,"enabled":false,"expected_version":%d}`, created.Version))
 	if res.status != http.StatusOK {
 		t.Fatalf("patch status = %d body=%s", res.status, res.body)
 	}
@@ -219,13 +233,26 @@ func TestBuilderFieldCRUDAccessValidationAndAudit(t *testing.T) {
 	if patched.Label != "Task v2" || patched.Default != nil || patched.Enabled || len(patched.Options) != 2 {
 		t.Fatalf("patched shape: %#v", patched)
 	}
+	res = builderRequest(t, f, http.MethodPatch, "/api/prompt-builder/fields/1", admin,
+		fmt.Sprintf(`{"label":"stale write","expected_version":%d}`, created.Version))
+	if res.status != http.StatusConflict || res.code != "builder_schema_conflict" {
+		t.Fatalf("stale field patch = %d %s", res.status, res.body)
+	}
 
 	res = builderRequest(t, f, http.MethodGet, "/api/prompt-builder/fields/1", operator, "")
+	if res.status != http.StatusForbidden || res.code != "action_restricted" {
+		t.Fatalf("operator detail = %d %s", res.status, res.body)
+	}
+	res = builderRequest(t, f, http.MethodGet, "/api/prompt-builder/fields/1", admin, "")
 	if res.status != http.StatusOK || !strings.Contains(string(res.data), `"enabled":false`) {
-		t.Fatalf("detail = %d %s", res.status, res.body)
+		t.Fatalf("admin detail = %d %s", res.status, res.body)
 	}
 
 	res = builderRequest(t, f, http.MethodDelete, "/api/prompt-builder/fields/1", admin, "")
+	if res.status != http.StatusConflict || res.code != "builder_schema_conflict" {
+		t.Fatalf("missing-version field delete = %d %s", res.status, res.body)
+	}
+	res = builderRequest(t, f, http.MethodDelete, fmt.Sprintf("/api/prompt-builder/fields/1?expected_version=%d", patched.Version), admin, "")
 	if res.status != http.StatusOK {
 		t.Fatalf("delete = %d %s", res.status, res.body)
 	}
@@ -276,6 +303,7 @@ func TestBuilderTemplateCRUDValidationAndAudit(t *testing.T) {
 	f := newBuilderAPIFixture(t, true)
 	defer f.close()
 	admin := f.login("admin", "admin-pass")
+	operator := f.login("operator", "operator-pass")
 
 	bad := `{"pack":"ops","key":"bad","name":"Bad","skeleton":"Task {{field:task}"}`
 	res := builderRequest(t, f, http.MethodPost, "/api/prompt-builder/templates", admin, bad)
@@ -308,16 +336,25 @@ func TestBuilderTemplateCRUDValidationAndAudit(t *testing.T) {
 		t.Fatalf("template shape: %#v", created)
 	}
 
+	res = builderRequest(t, f, http.MethodGet, "/api/prompt-builder/templates", operator, "")
+	if res.status != http.StatusForbidden || res.code != "action_restricted" {
+		t.Fatalf("operator template list = %d %s", res.status, res.body)
+	}
+
 	res = builderRequest(t, f, http.MethodPatch, "/api/prompt-builder/templates/1", admin, `{"pack":"other"}`)
 	if res.status != http.StatusBadRequest || res.code != "invalid_builder_schema" {
 		t.Fatalf("immutable template pack patch = %d %s", res.status, res.body)
 	}
 	res = builderRequest(t, f, http.MethodPatch, "/api/prompt-builder/templates/1", admin,
-		`{"values":{"summary":"Latency resolved"},"enabled":false}`)
+		fmt.Sprintf(`{"values":{"summary":"Latency resolved"},"enabled":false,"expected_version":%d}`, created.Version))
 	if res.status != http.StatusOK || !strings.Contains(string(res.data), `"enabled":false`) {
 		t.Fatalf("patch template = %d %s", res.status, res.body)
 	}
-	res = builderRequest(t, f, http.MethodDelete, "/api/prompt-builder/templates/1", admin, "")
+	var patchedTemplate builderTemplateOut
+	if err := json.Unmarshal(res.data, &patchedTemplate); err != nil {
+		t.Fatalf("decode patched template: %v", err)
+	}
+	res = builderRequest(t, f, http.MethodDelete, fmt.Sprintf("/api/prompt-builder/templates/1?expected_version=%d", patchedTemplate.Version), admin, "")
 	if res.status != http.StatusOK {
 		t.Fatalf("delete template = %d %s", res.status, res.body)
 	}

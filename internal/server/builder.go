@@ -22,6 +22,7 @@ const (
 	builderMaxNameChars      = 128
 	builderMaxHelpChars      = 1024
 	builderMaxTemplateBytes  = 8192
+	builderMaxOutputBytes    = 64 * 1024
 	builderMaxJSONBytes      = 16384
 	builderMaxOptions        = 64
 	builderMaxBodyBytes      = 64 * 1024
@@ -37,6 +38,7 @@ var (
 	builderKeyRe        = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
 	builderSkeletonRe   = regexp.MustCompile(`^\{\{field:[a-z0-9][a-z0-9_-]{0,63}\}\}$`)
 	errBuilderDuplicate = errors.New("duplicate builder key")
+	errBuilderConflict  = errors.New("builder schema row changed concurrently")
 )
 
 type builderOption struct {
@@ -59,27 +61,29 @@ func (o *optionalJSON) UnmarshalJSON(b []byte) error {
 }
 
 type builderFieldIn struct {
-	Pack     *string      `json:"pack"`
-	Key      *string      `json:"key"`
-	Label    *string      `json:"label"`
-	Type     *string      `json:"type"`
-	Help     *string      `json:"help"`
-	Options  optionalJSON `json:"options"`
-	Fragment *string      `json:"fragment"`
-	Default  optionalJSON `json:"default"`
-	Sort     *int64       `json:"sort"`
-	Enabled  *bool        `json:"enabled"`
+	Pack            *string      `json:"pack"`
+	Key             *string      `json:"key"`
+	Label           *string      `json:"label"`
+	Type            *string      `json:"type"`
+	Help            *string      `json:"help"`
+	Options         optionalJSON `json:"options"`
+	Fragment        *string      `json:"fragment"`
+	Default         optionalJSON `json:"default"`
+	Sort            *int64       `json:"sort"`
+	Enabled         *bool        `json:"enabled"`
+	ExpectedVersion *int64       `json:"expected_version"`
 }
 
 type builderTemplateIn struct {
-	Pack        *string      `json:"pack"`
-	Key         *string      `json:"key"`
-	Name        *string      `json:"name"`
-	Description *string      `json:"description"`
-	Skeleton    *string      `json:"skeleton"`
-	Values      optionalJSON `json:"values"`
-	Sort        *int64       `json:"sort"`
-	Enabled     *bool        `json:"enabled"`
+	Pack            *string      `json:"pack"`
+	Key             *string      `json:"key"`
+	Name            *string      `json:"name"`
+	Description     *string      `json:"description"`
+	Skeleton        *string      `json:"skeleton"`
+	Values          optionalJSON `json:"values"`
+	Sort            *int64       `json:"sort"`
+	Enabled         *bool        `json:"enabled"`
+	ExpectedVersion *int64       `json:"expected_version"`
 }
 
 type builderFieldData struct {
@@ -123,6 +127,7 @@ type builderFieldOut struct {
 	CustomizedAt *string         `json:"customized_at"`
 	CreatedAt    string          `json:"created_at"`
 	UpdatedAt    string          `json:"updated_at"`
+	Version      int64           `json:"version"`
 }
 
 type builderTemplateOut struct {
@@ -140,6 +145,7 @@ type builderTemplateOut struct {
 	CustomizedAt *string        `json:"customized_at"`
 	CreatedAt    string         `json:"created_at"`
 	UpdatedAt    string         `json:"updated_at"`
+	Version      int64          `json:"version"`
 }
 
 func (s *Server) promptBuilderEnabled() bool {
@@ -589,7 +595,7 @@ func rowToBuilderField(row gen.BuilderField) (builderFieldOut, error) {
 		Help: row.Help, Options: opts, Fragment: row.Fragment, Default: def,
 		Sort: row.Sort, Enabled: row.Enabled != 0, Origin: row.Origin,
 		SeedVersion: row.SeedVersion, CustomizedAt: nullStringPtr(row.CustomizedAt),
-		CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt,
+		CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt, Version: row.Version,
 	}, nil
 }
 
@@ -603,12 +609,23 @@ func rowToBuilderTemplate(row gen.BuilderTemplate) (builderTemplateOut, error) {
 		Description: row.Description, Skeleton: row.Skeleton, Values: values,
 		Sort: row.Sort, Enabled: row.Enabled != 0, Origin: row.Origin,
 		SeedVersion: row.SeedVersion, CustomizedAt: nullStringPtr(row.CustomizedAt),
-		CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt,
+		CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt, Version: row.Version,
 	}, nil
 }
 
 func writeBuilderSchemaErr(w http.ResponseWriter, err error) {
 	writeErr(w, http.StatusBadRequest, "invalid_builder_schema", err.Error())
+}
+
+// Administrative CRUD projections include disabled rows and complete saved
+// schema values. They are therefore operator-facing data, unlike the enabled
+// composition schema used by every authenticated builder user.
+func checkBuilderAdminRead(w http.ResponseWriter, r *http.Request) bool {
+	if principal(r).Role == "admin" {
+		return true
+	}
+	writeErr(w, http.StatusForbidden, "action_restricted", "role may not read builder schema administration")
+	return false
 }
 
 // checkBuilderMutation authorizes before body validation or existence
@@ -624,6 +641,15 @@ func (s *Server) checkBuilderMutation(w http.ResponseWriter, r *http.Request, ac
 	return false
 }
 
+func writeBuilderConflict(w http.ResponseWriter) {
+	writeErr(w, http.StatusConflict, "builder_schema_conflict", "schema row changed concurrently — reload and retry")
+}
+
+func deleteExpectedVersion(r *http.Request) (int64, bool) {
+	v, err := strconv.ParseInt(r.URL.Query().Get("expected_version"), 10, 64)
+	return v, err == nil && v > 0
+}
+
 func (s *Server) writeBuilderBrokerErr(w http.ResponseWriter, err error, notFoundCode, notFoundMsg string) {
 	if broker.IsAuditError(err) {
 		writeAuditErr(w)
@@ -635,6 +661,10 @@ func (s *Server) writeBuilderBrokerErr(w http.ResponseWriter, err error, notFoun
 	}
 	if errors.Is(err, sql.ErrNoRows) {
 		writeErr(w, http.StatusNotFound, notFoundCode, notFoundMsg)
+		return
+	}
+	if errors.Is(err, errBuilderConflict) {
+		writeBuilderConflict(w)
 		return
 	}
 	if errors.Is(err, errBuilderDuplicate) || strings.Contains(err.Error(), "UNIQUE constraint failed") {
@@ -714,6 +744,9 @@ func (s *Server) listBuilderFields(w http.ResponseWriter, r *http.Request) {
 		writeBuilderDisabled(w)
 		return
 	}
+	if !checkBuilderAdminRead(w, r) {
+		return
+	}
 	rows, err := s.q.ListBuilderFields(r.Context())
 	if err != nil {
 		s.internalErr(w, err)
@@ -734,6 +767,9 @@ func (s *Server) listBuilderFields(w http.ResponseWriter, r *http.Request) {
 func (s *Server) getBuilderField(w http.ResponseWriter, r *http.Request) {
 	if !s.promptBuilderEnabled() {
 		writeBuilderDisabled(w)
+		return
+	}
+	if !checkBuilderAdminRead(w, r) {
 		return
 	}
 	id, err := parseID(r.PathValue("id"))
@@ -845,6 +881,10 @@ func (s *Server) patchBuilderField(w http.ResponseWriter, r *http.Request) {
 		writeBuilderSchemaErr(w, errors.New("pack/key are immutable — delete and recreate to rename"))
 		return
 	}
+	if in.ExpectedVersion == nil || *in.ExpectedVersion != cur.Version {
+		writeBuilderConflict(w)
+		return
+	}
 	base, err := fieldDataFromRow(cur)
 	if err != nil {
 		s.internalErr(w, err)
@@ -869,8 +909,11 @@ func (s *Server) patchBuilderField(w http.ResponseWriter, r *http.Request) {
 		row, uerr = s.q.UpdateBuilderField(r.Context(), gen.UpdateBuilderFieldParams{
 			Label: data.Label, Type: data.Type, Help: data.Help, OptionsJson: optionsJSON,
 			Fragment: data.Fragment, DefaultJson: defaultJSON, Sort: data.Sort,
-			Enabled: boolInt(data.Enabled), ID: id,
+			Enabled: boolInt(data.Enabled), ID: id, Version: cur.Version,
 		})
+		if errors.Is(uerr, sql.ErrNoRows) {
+			return errBuilderConflict
+		}
 		return uerr
 	})
 	if err != nil {
@@ -911,11 +954,18 @@ func (s *Server) deleteBuilderField(w http.ResponseWriter, r *http.Request) {
 		writeBuilderSchemaErr(w, errors.New("seed rows are disabled, not physically deleted"))
 		return
 	}
+	if expected, ok := deleteExpectedVersion(r); !ok || expected != cur.Version {
+		writeBuilderConflict(w)
+		return
+	}
 	target := "field:" + cur.Pack + "/" + cur.Key
 	err = s.br.Execute(r.Context(), broker.Op{
 		Actor: principal(r), Action: "builder.field.delete", Target: target, Risk: broker.RiskControlled,
 	}, func() error {
-		_, derr := s.q.DeleteBuilderField(r.Context(), id)
+		_, derr := s.q.DeleteBuilderField(r.Context(), gen.DeleteBuilderFieldParams{ID: id, Version: cur.Version})
+		if errors.Is(derr, sql.ErrNoRows) {
+			return errBuilderConflict
+		}
 		return derr
 	})
 	if err != nil {
@@ -928,6 +978,9 @@ func (s *Server) deleteBuilderField(w http.ResponseWriter, r *http.Request) {
 func (s *Server) listBuilderTemplates(w http.ResponseWriter, r *http.Request) {
 	if !s.promptBuilderEnabled() {
 		writeBuilderDisabled(w)
+		return
+	}
+	if !checkBuilderAdminRead(w, r) {
 		return
 	}
 	rows, err := s.q.ListBuilderTemplates(r.Context())
@@ -950,6 +1003,9 @@ func (s *Server) listBuilderTemplates(w http.ResponseWriter, r *http.Request) {
 func (s *Server) getBuilderTemplate(w http.ResponseWriter, r *http.Request) {
 	if !s.promptBuilderEnabled() {
 		writeBuilderDisabled(w)
+		return
+	}
+	if !checkBuilderAdminRead(w, r) {
 		return
 	}
 	id, err := parseID(r.PathValue("id"))
@@ -1060,6 +1116,10 @@ func (s *Server) patchBuilderTemplate(w http.ResponseWriter, r *http.Request) {
 		writeBuilderSchemaErr(w, errors.New("pack/key are immutable — delete and recreate to rename"))
 		return
 	}
+	if in.ExpectedVersion == nil || *in.ExpectedVersion != cur.Version {
+		writeBuilderConflict(w)
+		return
+	}
 	base, err := templateDataFromRow(cur)
 	if err != nil {
 		s.internalErr(w, err)
@@ -1083,8 +1143,11 @@ func (s *Server) patchBuilderTemplate(w http.ResponseWriter, r *http.Request) {
 		var uerr error
 		row, uerr = s.q.UpdateBuilderTemplate(r.Context(), gen.UpdateBuilderTemplateParams{
 			Name: data.Name, Description: data.Description, Skeleton: data.Skeleton,
-			ValuesJson: valuesJSON, Sort: data.Sort, Enabled: boolInt(data.Enabled), ID: id,
+			ValuesJson: valuesJSON, Sort: data.Sort, Enabled: boolInt(data.Enabled), ID: id, Version: cur.Version,
 		})
+		if errors.Is(uerr, sql.ErrNoRows) {
+			return errBuilderConflict
+		}
 		return uerr
 	})
 	if err != nil {
@@ -1125,11 +1188,18 @@ func (s *Server) deleteBuilderTemplate(w http.ResponseWriter, r *http.Request) {
 		writeBuilderSchemaErr(w, errors.New("seed rows are disabled, not physically deleted"))
 		return
 	}
+	if expected, ok := deleteExpectedVersion(r); !ok || expected != cur.Version {
+		writeBuilderConflict(w)
+		return
+	}
 	target := "template:" + cur.Pack + "/" + cur.Key
 	err = s.br.Execute(r.Context(), broker.Op{
 		Actor: principal(r), Action: "builder.template.delete", Target: target, Risk: broker.RiskControlled,
 	}, func() error {
-		_, derr := s.q.DeleteBuilderTemplate(r.Context(), id)
+		_, derr := s.q.DeleteBuilderTemplate(r.Context(), gen.DeleteBuilderTemplateParams{ID: id, Version: cur.Version})
+		if errors.Is(derr, sql.ErrNoRows) {
+			return errBuilderConflict
+		}
 		return derr
 	})
 	if err != nil {

@@ -81,7 +81,7 @@ func TestSyncBuilderSeedsInstallsIdempotentlyAndPreservesDivergence(t *testing.T
 	if _, err := q.UpdateBuilderField(ctx, gen.UpdateBuilderFieldParams{
 		Label: "Operator task", Type: task.Type, Help: task.Help, OptionsJson: task.OptionsJson,
 		Fragment: "CUSTOM {{value}}", DefaultJson: task.DefaultJson, Sort: task.Sort,
-		Enabled: 0, ID: task.ID,
+		Enabled: 0, ID: task.ID, Version: task.Version,
 	}); err != nil {
 		t.Fatalf("customize seed field: %v", err)
 	}
@@ -241,7 +241,7 @@ func TestProjectOSBootstrapSeedCustomizeCycle(t *testing.T) {
 	if _, err := q.UpdateBuilderField(ctx, gen.UpdateBuilderFieldParams{
 		Label: "Operator handoff notes", Type: row.Type, Help: row.Help, OptionsJson: row.OptionsJson,
 		Fragment: "\n## Operator notes\n{{value}}\n", DefaultJson: row.DefaultJson,
-		Sort: row.Sort, Enabled: 0, ID: row.ID,
+		Sort: row.Sort, Enabled: 0, ID: row.ID, Version: row.Version,
 	}); err != nil {
 		t.Fatalf("customize project-os seed: %v", err)
 	}

@@ -97,12 +97,12 @@ export const api = {
 		req<BuilderField>('/api/prompt-builder/fields', { method: 'POST', body: JSON.stringify(body) }),
 	patchBuilderField: (id: number, body: Record<string, unknown>) =>
 		req<BuilderField>(`/api/prompt-builder/fields/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
-	deleteBuilderField: (id: number) =>
-		req<{ status: string }>(`/api/prompt-builder/fields/${id}`, { method: 'DELETE' }),
+	deleteBuilderField: (id: number, version: number) =>
+		req<{ status: string }>(`/api/prompt-builder/fields/${id}?expected_version=${version}`, { method: 'DELETE' }),
 	patchBuilderTemplate: (id: number, body: Record<string, unknown>) =>
 		req<BuilderTemplate>(`/api/prompt-builder/templates/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
-	deleteBuilderTemplate: (id: number) =>
-		req<{ status: string }>(`/api/prompt-builder/templates/${id}`, { method: 'DELETE' }),
+	deleteBuilderTemplate: (id: number, version: number) =>
+		req<{ status: string }>(`/api/prompt-builder/templates/${id}?expected_version=${version}`, { method: 'DELETE' }),
 	// scrollback is octet-stream (no envelope) — raw tail text for the
 	// right panel's preview pane.
 	scrollback: async (id: string, tail = 49152) => {
@@ -442,6 +442,7 @@ export interface BuilderField {
 	customized_at?: string | null;
 	created_at: string;
 	updated_at: string;
+	version: number;
 }
 export interface BuilderTemplate {
 	id: number;
@@ -458,6 +459,7 @@ export interface BuilderTemplate {
 	customized_at?: string | null;
 	created_at: string;
 	updated_at: string;
+	version: number;
 }
 export interface BuilderPack {
 	pack: string;
@@ -472,11 +474,12 @@ export interface BuilderSurfaceEntry {
 	kind: string;
 	name: string;
 	source: string;
-	detail: string;
+	detail?: string;
 	transport?: string;
 	executable?: string;
 }
 export interface BuilderSurface {
+	enabled?: boolean;
 	session_id: string;
 	tool: string;
 	entries: BuilderSurfaceEntry[];

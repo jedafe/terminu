@@ -66,6 +66,7 @@ type BuilderField struct {
 	CustomizedAt sql.NullString `json:"customized_at"`
 	CreatedAt    string         `json:"created_at"`
 	UpdatedAt    string         `json:"updated_at"`
+	Version      int64          `json:"version"`
 }
 
 type BuilderTemplate struct {
@@ -83,6 +84,7 @@ type BuilderTemplate struct {
 	CustomizedAt sql.NullString `json:"customized_at"`
 	CreatedAt    string         `json:"created_at"`
 	UpdatedAt    string         `json:"updated_at"`
+	Version      int64          `json:"version"`
 }
 
 type CommandManifest struct {

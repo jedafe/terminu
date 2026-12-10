@@ -51,17 +51,52 @@ func validSurfaceName(name string) bool {
 	return true
 }
 
-func mcpServerShape(raw json.RawMessage) (transport, executable string, ok bool) {
+// Transport and executable metadata are typed redactions, not echoed config
+// strings: malformed values are omitted and make the enclosing entry partial
+// rather than becoming a covert channel for raw config content.
+func validTransportName(v string) bool {
+	// MCP transport names are a small typed vocabulary. Unknown/custom strings
+	// are omitted and marked partial instead of being reflected verbatim.
+	switch v {
+	case "stdio", "sse", "http", "streamable-http", "streamable_http", "websocket", "ws":
+		return true
+	default:
+		return false
+	}
+}
+
+func executableBasename(command string) (string, bool) {
+	if command == "" || len(command) > 256 || strings.ContainsAny(command, " \t\r\n\\") {
+		return "", false
+	}
+	base := filepath.Base(command)
+	if base == "." || base == ".." || base == string(filepath.Separator) || len(base) > 128 {
+		return "", false
+	}
+	for _, r := range base {
+		if (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && (r < '0' || r > '9') && r != '.' && r != '_' && r != '+' && r != '-' {
+			return "", false
+		}
+	}
+	return base, utf8.ValidString(base)
+}
+
+func mcpServerShape(raw json.RawMessage) (transport, executable string, ok, partial bool) {
 	var obj map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &obj); err != nil || obj == nil {
-		return "", "", false
+		return "", "", false, true
 	}
 	for _, key := range []string{"type", "transport"} {
+		rawValue, exists := obj[key]
+		if !exists {
+			continue
+		}
 		var v string
-		if raw, exists := obj[key]; exists && json.Unmarshal(raw, &v) == nil && validSurfaceName(v) {
+		if json.Unmarshal(rawValue, &v) == nil && validTransportName(v) {
 			transport = v
 			break
 		}
+		partial = true
 	}
 	if transport == "" {
 		if _, exists := obj["url"]; exists {
@@ -70,11 +105,17 @@ func mcpServerShape(raw json.RawMessage) (transport, executable string, ok bool)
 			transport = "stdio"
 		}
 	}
-	var command string
-	if raw, exists := obj["command"]; exists && json.Unmarshal(raw, &command) == nil && validSurfaceName(command) {
-		executable = filepath.Base(command)
+	if rawValue, exists := obj["command"]; exists {
+		var command string
+		if json.Unmarshal(rawValue, &command) != nil {
+			partial = true
+		} else if base, valid := executableBasename(command); valid {
+			executable = base
+		} else {
+			partial = true
+		}
 	}
-	return transport, executable, true
+	return transport, executable, true, partial
 }
 
 func mcpEntriesFromServers(servers map[string]json.RawMessage, source, detail string) ([]builderSurfaceEntry, bool) {
@@ -86,19 +127,21 @@ func mcpEntriesFromServers(servers map[string]json.RawMessage, source, detail st
 	}
 	sort.Strings(names)
 	for _, name := range names {
-		transport, executable, valid := mcpServerShape(servers[name])
+		transport, executable, valid, shapePartial := mcpServerShape(servers[name])
 		if !validSurfaceName(name) || !valid {
 			partial = true
 			continue
 		}
+		partial = partial || shapePartial
 		entries = append(entries, builderSurfaceEntry{Kind: "mcp_server", Name: name, Source: source, Detail: detail, Transport: transport, Executable: executable})
 	}
 	return entries, partial
 }
 
-// parseMCPConfigDocument extracts only server names and source classes. It
-// deliberately never returns command argv, env values, credentials, raw file
-// bytes, or unknown nested documents.
+// parseMCPConfigDocument extracts server names, conservative typed transport
+// metadata, executable basenames, and source classes. It deliberately never
+// returns command argv, env values, credentials, raw file bytes, or unknown
+// nested documents.
 func parseMCPConfigDocument(body []byte, source, detail, cwd string) ([]builderSurfaceEntry, bool, error) {
 	var doc mcpServerDocument
 	dec := json.NewDecoder(bytes.NewReader(body))
@@ -123,7 +166,7 @@ func parseMCPConfigDocument(body []byte, source, detail, cwd string) ([]builderS
 func readMCPSurfaceConfig(path, source, detail, cwd string, maxBytes int64) ([]builderSurfaceEntry, bool) {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, false
+		return nil, !os.IsNotExist(err)
 	}
 	defer f.Close()
 	body, err := io.ReadAll(io.LimitReader(f, maxBytes+1))

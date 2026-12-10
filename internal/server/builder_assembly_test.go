@@ -98,6 +98,29 @@ func TestAssembleBuilderDataPrecedenceAndEmptyValues(t *testing.T) {
 	}
 }
 
+func TestAssembleBuilderDataBoundsRenderedOutput(t *testing.T) {
+	fields := []builderFieldData{{
+		Pack: "coding", Key: "x", Label: "Large", Type: builderFieldTypeText,
+		Fragment: "{{value}}", Enabled: true,
+	}}
+	value := strings.Repeat("x", 1024)
+	skeleton := strings.Repeat("{{field:x}}", 64)
+	if len(skeleton) > builderMaxTemplateBytes {
+		t.Fatalf("test skeleton unexpectedly too large: %d", len(skeleton))
+	}
+	text, err := assembleBuilderData("coding", skeleton, nil, map[string]any{"x": value}, fields)
+	if err != nil {
+		t.Fatalf("64KiB boundary assembly: %v", err)
+	}
+	if len(text) != builderMaxOutputBytes {
+		t.Fatalf("boundary output len = %d", len(text))
+	}
+	_, err = assembleBuilderData("coding", skeleton+"{{field:x}}", nil, map[string]any{"x": value}, fields)
+	if err == nil || !strings.Contains(err.Error(), "rendered assembly too large") {
+		t.Fatalf("oversize assembly error = %v", err)
+	}
+}
+
 func TestAssembleBuilderDataRejectsInvalidReferencesAndValues(t *testing.T) {
 	fields := assemblyTestFields()
 	cases := []struct {

@@ -15,7 +15,7 @@ const createBuilderField = `-- name: CreateBuilderField :one
 INSERT INTO builder_fields (pack, "key", label, type, help, options_json,
     fragment, default_json, sort, enabled, origin, seed_version)
 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-RETURNING id, pack, "key", label, type, help, options_json, fragment, default_json, sort, enabled, origin, seed_version, customized_at, created_at, updated_at
+RETURNING id, pack, "key", label, type, help, options_json, fragment, default_json, sort, enabled, origin, seed_version, customized_at, created_at, updated_at, version
 `
 
 type CreateBuilderFieldParams struct {
@@ -67,6 +67,7 @@ func (q *Queries) CreateBuilderField(ctx context.Context, arg CreateBuilderField
 		&i.CustomizedAt,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.Version,
 	)
 	return i, err
 }
@@ -75,7 +76,7 @@ const createBuilderTemplate = `-- name: CreateBuilderTemplate :one
 INSERT INTO builder_templates (pack, "key", name, description, skeleton,
     values_json, sort, enabled, origin, seed_version)
 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-RETURNING id, pack, "key", name, description, skeleton, values_json, sort, enabled, origin, seed_version, customized_at, created_at, updated_at
+RETURNING id, pack, "key", name, description, skeleton, values_json, sort, enabled, origin, seed_version, customized_at, created_at, updated_at, version
 `
 
 type CreateBuilderTemplateParams struct {
@@ -120,17 +121,23 @@ func (q *Queries) CreateBuilderTemplate(ctx context.Context, arg CreateBuilderTe
 		&i.CustomizedAt,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.Version,
 	)
 	return i, err
 }
 
 const deleteBuilderField = `-- name: DeleteBuilderField :one
-DELETE FROM builder_fields WHERE id = ?
-RETURNING id, pack, "key", label, type, help, options_json, fragment, default_json, sort, enabled, origin, seed_version, customized_at, created_at, updated_at
+DELETE FROM builder_fields WHERE id = ? AND version = ?
+RETURNING id, pack, "key", label, type, help, options_json, fragment, default_json, sort, enabled, origin, seed_version, customized_at, created_at, updated_at, version
 `
 
-func (q *Queries) DeleteBuilderField(ctx context.Context, id int64) (BuilderField, error) {
-	row := q.db.QueryRowContext(ctx, deleteBuilderField, id)
+type DeleteBuilderFieldParams struct {
+	ID      int64 `json:"id"`
+	Version int64 `json:"version"`
+}
+
+func (q *Queries) DeleteBuilderField(ctx context.Context, arg DeleteBuilderFieldParams) (BuilderField, error) {
+	row := q.db.QueryRowContext(ctx, deleteBuilderField, arg.ID, arg.Version)
 	var i BuilderField
 	err := row.Scan(
 		&i.ID,
@@ -149,17 +156,23 @@ func (q *Queries) DeleteBuilderField(ctx context.Context, id int64) (BuilderFiel
 		&i.CustomizedAt,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.Version,
 	)
 	return i, err
 }
 
 const deleteBuilderTemplate = `-- name: DeleteBuilderTemplate :one
-DELETE FROM builder_templates WHERE id = ?
-RETURNING id, pack, "key", name, description, skeleton, values_json, sort, enabled, origin, seed_version, customized_at, created_at, updated_at
+DELETE FROM builder_templates WHERE id = ? AND version = ?
+RETURNING id, pack, "key", name, description, skeleton, values_json, sort, enabled, origin, seed_version, customized_at, created_at, updated_at, version
 `
 
-func (q *Queries) DeleteBuilderTemplate(ctx context.Context, id int64) (BuilderTemplate, error) {
-	row := q.db.QueryRowContext(ctx, deleteBuilderTemplate, id)
+type DeleteBuilderTemplateParams struct {
+	ID      int64 `json:"id"`
+	Version int64 `json:"version"`
+}
+
+func (q *Queries) DeleteBuilderTemplate(ctx context.Context, arg DeleteBuilderTemplateParams) (BuilderTemplate, error) {
+	row := q.db.QueryRowContext(ctx, deleteBuilderTemplate, arg.ID, arg.Version)
 	var i BuilderTemplate
 	err := row.Scan(
 		&i.ID,
@@ -176,13 +189,15 @@ func (q *Queries) DeleteBuilderTemplate(ctx context.Context, id int64) (BuilderT
 		&i.CustomizedAt,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.Version,
 	)
 	return i, err
 }
 
 const disableUncustomizedSeedBuilderFields = `-- name: DisableUncustomizedSeedBuilderFields :exec
 UPDATE builder_fields SET enabled = 0,
-    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now'),
+    version = version + 1
 WHERE origin = 'seed' AND customized_at IS NULL
 `
 
@@ -196,7 +211,8 @@ func (q *Queries) DisableUncustomizedSeedBuilderFields(ctx context.Context) erro
 
 const disableUncustomizedSeedBuilderTemplates = `-- name: DisableUncustomizedSeedBuilderTemplates :exec
 UPDATE builder_templates SET enabled = 0,
-    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now'),
+    version = version + 1
 WHERE origin = 'seed' AND customized_at IS NULL
 `
 
@@ -206,7 +222,7 @@ func (q *Queries) DisableUncustomizedSeedBuilderTemplates(ctx context.Context) e
 }
 
 const getBuilderField = `-- name: GetBuilderField :one
-SELECT id, pack, "key", label, type, help, options_json, fragment, default_json, sort, enabled, origin, seed_version, customized_at, created_at, updated_at FROM builder_fields WHERE id = ?
+SELECT id, pack, "key", label, type, help, options_json, fragment, default_json, sort, enabled, origin, seed_version, customized_at, created_at, updated_at, version FROM builder_fields WHERE id = ?
 `
 
 func (q *Queries) GetBuilderField(ctx context.Context, id int64) (BuilderField, error) {
@@ -229,12 +245,13 @@ func (q *Queries) GetBuilderField(ctx context.Context, id int64) (BuilderField, 
 		&i.CustomizedAt,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.Version,
 	)
 	return i, err
 }
 
 const getBuilderFieldByKey = `-- name: GetBuilderFieldByKey :one
-SELECT id, pack, "key", label, type, help, options_json, fragment, default_json, sort, enabled, origin, seed_version, customized_at, created_at, updated_at FROM builder_fields WHERE pack = ? AND "key" = ?
+SELECT id, pack, "key", label, type, help, options_json, fragment, default_json, sort, enabled, origin, seed_version, customized_at, created_at, updated_at, version FROM builder_fields WHERE pack = ? AND "key" = ?
 `
 
 type GetBuilderFieldByKeyParams struct {
@@ -262,12 +279,13 @@ func (q *Queries) GetBuilderFieldByKey(ctx context.Context, arg GetBuilderFieldB
 		&i.CustomizedAt,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.Version,
 	)
 	return i, err
 }
 
 const getBuilderTemplate = `-- name: GetBuilderTemplate :one
-SELECT id, pack, "key", name, description, skeleton, values_json, sort, enabled, origin, seed_version, customized_at, created_at, updated_at FROM builder_templates WHERE id = ?
+SELECT id, pack, "key", name, description, skeleton, values_json, sort, enabled, origin, seed_version, customized_at, created_at, updated_at, version FROM builder_templates WHERE id = ?
 `
 
 func (q *Queries) GetBuilderTemplate(ctx context.Context, id int64) (BuilderTemplate, error) {
@@ -288,12 +306,13 @@ func (q *Queries) GetBuilderTemplate(ctx context.Context, id int64) (BuilderTemp
 		&i.CustomizedAt,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.Version,
 	)
 	return i, err
 }
 
 const getBuilderTemplateByKey = `-- name: GetBuilderTemplateByKey :one
-SELECT id, pack, "key", name, description, skeleton, values_json, sort, enabled, origin, seed_version, customized_at, created_at, updated_at FROM builder_templates WHERE pack = ? AND "key" = ?
+SELECT id, pack, "key", name, description, skeleton, values_json, sort, enabled, origin, seed_version, customized_at, created_at, updated_at, version FROM builder_templates WHERE pack = ? AND "key" = ?
 `
 
 type GetBuilderTemplateByKeyParams struct {
@@ -319,12 +338,13 @@ func (q *Queries) GetBuilderTemplateByKey(ctx context.Context, arg GetBuilderTem
 		&i.CustomizedAt,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.Version,
 	)
 	return i, err
 }
 
 const listBuilderFields = `-- name: ListBuilderFields :many
-SELECT id, pack, "key", label, type, help, options_json, fragment, default_json, sort, enabled, origin, seed_version, customized_at, created_at, updated_at FROM builder_fields ORDER BY pack, sort, "key"
+SELECT id, pack, "key", label, type, help, options_json, fragment, default_json, sort, enabled, origin, seed_version, customized_at, created_at, updated_at, version FROM builder_fields ORDER BY pack, sort, "key"
 `
 
 func (q *Queries) ListBuilderFields(ctx context.Context) ([]BuilderField, error) {
@@ -353,6 +373,7 @@ func (q *Queries) ListBuilderFields(ctx context.Context) ([]BuilderField, error)
 			&i.CustomizedAt,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+			&i.Version,
 		); err != nil {
 			return nil, err
 		}
@@ -368,7 +389,7 @@ func (q *Queries) ListBuilderFields(ctx context.Context) ([]BuilderField, error)
 }
 
 const listBuilderFieldsByPack = `-- name: ListBuilderFieldsByPack :many
-SELECT id, pack, "key", label, type, help, options_json, fragment, default_json, sort, enabled, origin, seed_version, customized_at, created_at, updated_at FROM builder_fields WHERE pack = ? ORDER BY sort, "key"
+SELECT id, pack, "key", label, type, help, options_json, fragment, default_json, sort, enabled, origin, seed_version, customized_at, created_at, updated_at, version FROM builder_fields WHERE pack = ? ORDER BY sort, "key"
 `
 
 func (q *Queries) ListBuilderFieldsByPack(ctx context.Context, pack string) ([]BuilderField, error) {
@@ -397,6 +418,7 @@ func (q *Queries) ListBuilderFieldsByPack(ctx context.Context, pack string) ([]B
 			&i.CustomizedAt,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+			&i.Version,
 		); err != nil {
 			return nil, err
 		}
@@ -412,7 +434,7 @@ func (q *Queries) ListBuilderFieldsByPack(ctx context.Context, pack string) ([]B
 }
 
 const listBuilderTemplates = `-- name: ListBuilderTemplates :many
-SELECT id, pack, "key", name, description, skeleton, values_json, sort, enabled, origin, seed_version, customized_at, created_at, updated_at FROM builder_templates ORDER BY pack, sort, "key"
+SELECT id, pack, "key", name, description, skeleton, values_json, sort, enabled, origin, seed_version, customized_at, created_at, updated_at, version FROM builder_templates ORDER BY pack, sort, "key"
 `
 
 func (q *Queries) ListBuilderTemplates(ctx context.Context) ([]BuilderTemplate, error) {
@@ -439,6 +461,7 @@ func (q *Queries) ListBuilderTemplates(ctx context.Context) ([]BuilderTemplate, 
 			&i.CustomizedAt,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+			&i.Version,
 		); err != nil {
 			return nil, err
 		}
@@ -454,7 +477,7 @@ func (q *Queries) ListBuilderTemplates(ctx context.Context) ([]BuilderTemplate, 
 }
 
 const listBuilderTemplatesByPack = `-- name: ListBuilderTemplatesByPack :many
-SELECT id, pack, "key", name, description, skeleton, values_json, sort, enabled, origin, seed_version, customized_at, created_at, updated_at FROM builder_templates WHERE pack = ? ORDER BY sort, "key"
+SELECT id, pack, "key", name, description, skeleton, values_json, sort, enabled, origin, seed_version, customized_at, created_at, updated_at, version FROM builder_templates WHERE pack = ? ORDER BY sort, "key"
 `
 
 func (q *Queries) ListBuilderTemplatesByPack(ctx context.Context, pack string) ([]BuilderTemplate, error) {
@@ -481,6 +504,7 @@ func (q *Queries) ListBuilderTemplatesByPack(ctx context.Context, pack string) (
 			&i.CustomizedAt,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+			&i.Version,
 		); err != nil {
 			return nil, err
 		}
@@ -496,7 +520,7 @@ func (q *Queries) ListBuilderTemplatesByPack(ctx context.Context, pack string) (
 }
 
 const listEnabledBuilderFields = `-- name: ListEnabledBuilderFields :many
-SELECT id, pack, "key", label, type, help, options_json, fragment, default_json, sort, enabled, origin, seed_version, customized_at, created_at, updated_at FROM builder_fields WHERE enabled = 1 ORDER BY pack, sort, "key"
+SELECT id, pack, "key", label, type, help, options_json, fragment, default_json, sort, enabled, origin, seed_version, customized_at, created_at, updated_at, version FROM builder_fields WHERE enabled = 1 ORDER BY pack, sort, "key"
 `
 
 func (q *Queries) ListEnabledBuilderFields(ctx context.Context) ([]BuilderField, error) {
@@ -525,6 +549,7 @@ func (q *Queries) ListEnabledBuilderFields(ctx context.Context) ([]BuilderField,
 			&i.CustomizedAt,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+			&i.Version,
 		); err != nil {
 			return nil, err
 		}
@@ -540,7 +565,7 @@ func (q *Queries) ListEnabledBuilderFields(ctx context.Context) ([]BuilderField,
 }
 
 const listEnabledBuilderTemplates = `-- name: ListEnabledBuilderTemplates :many
-SELECT id, pack, "key", name, description, skeleton, values_json, sort, enabled, origin, seed_version, customized_at, created_at, updated_at FROM builder_templates WHERE enabled = 1 ORDER BY pack, sort, "key"
+SELECT id, pack, "key", name, description, skeleton, values_json, sort, enabled, origin, seed_version, customized_at, created_at, updated_at, version FROM builder_templates WHERE enabled = 1 ORDER BY pack, sort, "key"
 `
 
 func (q *Queries) ListEnabledBuilderTemplates(ctx context.Context) ([]BuilderTemplate, error) {
@@ -567,6 +592,7 @@ func (q *Queries) ListEnabledBuilderTemplates(ctx context.Context) ([]BuilderTem
 			&i.CustomizedAt,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+			&i.Version,
 		); err != nil {
 			return nil, err
 		}
@@ -586,9 +612,10 @@ UPDATE builder_fields SET label = ?, type = ?, help = ?, options_json = ?,
     fragment = ?, default_json = ?, sort = ?, enabled = ?,
     customized_at = CASE WHEN origin = 'seed'
         THEN strftime('%Y-%m-%dT%H:%M:%fZ','now') ELSE customized_at END,
-    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
-WHERE id = ?
-RETURNING id, pack, "key", label, type, help, options_json, fragment, default_json, sort, enabled, origin, seed_version, customized_at, created_at, updated_at
+    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now'),
+    version = version + 1
+WHERE id = ? AND version = ?
+RETURNING id, pack, "key", label, type, help, options_json, fragment, default_json, sort, enabled, origin, seed_version, customized_at, created_at, updated_at, version
 `
 
 type UpdateBuilderFieldParams struct {
@@ -601,6 +628,7 @@ type UpdateBuilderFieldParams struct {
 	Sort        int64          `json:"sort"`
 	Enabled     int64          `json:"enabled"`
 	ID          int64          `json:"id"`
+	Version     int64          `json:"version"`
 }
 
 // Admin mutation freezes seed rows against later seed overwrite.
@@ -615,6 +643,7 @@ func (q *Queries) UpdateBuilderField(ctx context.Context, arg UpdateBuilderField
 		arg.Sort,
 		arg.Enabled,
 		arg.ID,
+		arg.Version,
 	)
 	var i BuilderField
 	err := row.Scan(
@@ -634,6 +663,7 @@ func (q *Queries) UpdateBuilderField(ctx context.Context, arg UpdateBuilderField
 		&i.CustomizedAt,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.Version,
 	)
 	return i, err
 }
@@ -643,9 +673,10 @@ UPDATE builder_templates SET name = ?, description = ?, skeleton = ?,
     values_json = ?, sort = ?, enabled = ?,
     customized_at = CASE WHEN origin = 'seed'
         THEN strftime('%Y-%m-%dT%H:%M:%fZ','now') ELSE customized_at END,
-    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
-WHERE id = ?
-RETURNING id, pack, "key", name, description, skeleton, values_json, sort, enabled, origin, seed_version, customized_at, created_at, updated_at
+    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now'),
+    version = version + 1
+WHERE id = ? AND version = ?
+RETURNING id, pack, "key", name, description, skeleton, values_json, sort, enabled, origin, seed_version, customized_at, created_at, updated_at, version
 `
 
 type UpdateBuilderTemplateParams struct {
@@ -656,6 +687,7 @@ type UpdateBuilderTemplateParams struct {
 	Sort        int64  `json:"sort"`
 	Enabled     int64  `json:"enabled"`
 	ID          int64  `json:"id"`
+	Version     int64  `json:"version"`
 }
 
 // Admin mutation freezes seed rows against later seed overwrite.
@@ -668,6 +700,7 @@ func (q *Queries) UpdateBuilderTemplate(ctx context.Context, arg UpdateBuilderTe
 		arg.Sort,
 		arg.Enabled,
 		arg.ID,
+		arg.Version,
 	)
 	var i BuilderTemplate
 	err := row.Scan(
@@ -685,6 +718,7 @@ func (q *Queries) UpdateBuilderTemplate(ctx context.Context, arg UpdateBuilderTe
 		&i.CustomizedAt,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.Version,
 	)
 	return i, err
 }
@@ -703,7 +737,8 @@ ON CONFLICT(pack, "key") DO UPDATE SET
     sort = excluded.sort,
     enabled = excluded.enabled,
     seed_version = excluded.seed_version,
-    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now'),
+    version = builder_fields.version + 1
 WHERE builder_fields.origin = 'seed' AND builder_fields.customized_at IS NULL
 `
 
@@ -752,7 +787,8 @@ ON CONFLICT(pack, "key") DO UPDATE SET
     sort = excluded.sort,
     enabled = excluded.enabled,
     seed_version = excluded.seed_version,
-    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now'),
+    version = builder_templates.version + 1
 WHERE builder_templates.origin = 'seed' AND builder_templates.customized_at IS NULL
 `
 

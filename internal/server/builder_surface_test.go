@@ -273,3 +273,36 @@ func TestParseMCPConfigDocumentExtractsRedactedTransportShape(t *testing.T) {
 		t.Fatalf("shape leaked argv/env: %s", b)
 	}
 }
+
+func TestMCPShapeMetadataDoesNotBecomeCovertConfigChannel(t *testing.T) {
+	body := []byte(`{"mcpServers":{"bad":{"type":"credential-shaped-secret","command":"TOKEN=secret-value","env":{"TOKEN":"secret-value"}}}}`)
+	entries, partial, err := parseMCPConfigDocument(body, "project", ".mcp.json", "")
+	if err != nil {
+		t.Fatalf("parse malicious metadata shape: %v", err)
+	}
+	if !partial || len(entries) != 1 {
+		t.Fatalf("malicious metadata entries=%+v partial=%v", entries, partial)
+	}
+	if entries[0].Executable != "" {
+		t.Fatalf("argument-shaped command leaked executable metadata: %+v", entries[0])
+	}
+	encoded, _ := json.Marshal(entries)
+	for _, forbidden := range []string{"credential-shaped-secret", "secret-value", "--token", "TOKEN"} {
+		if strings.Contains(string(encoded), forbidden) {
+			t.Fatalf("surface metadata leaked %q: %s", forbidden, encoded)
+		}
+	}
+}
+
+func TestReadMCPSurfaceConfigDistinguishesMissingFromUnreadable(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "missing.json")
+	entries, partial := readMCPSurfaceConfig(missing, "project", ".mcp.json", "", 1024)
+	if partial || len(entries) != 0 {
+		t.Fatalf("missing config entries=%v partial=%v", entries, partial)
+	}
+	tooLong := filepath.Join(t.TempDir(), strings.Repeat("x", 300))
+	entries, partial = readMCPSurfaceConfig(tooLong, "project", ".mcp.json", "", 1024)
+	if !partial || len(entries) != 0 {
+		t.Fatalf("unreadable config entries=%v partial=%v", entries, partial)
+	}
+}

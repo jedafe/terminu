@@ -275,15 +275,26 @@ func assembleBuilderData(pack, skeleton string, savedValues, inputValues map[str
 		return "", err
 	}
 	var out strings.Builder
+	writeBounded := func(part string) error {
+		if out.Len()+len(part) > builderMaxOutputBytes {
+			return errors.New("rendered assembly too large")
+		}
+		out.WriteString(part)
+		return nil
+	}
 	pos := 0
 	for pos < len(skeleton) {
 		i := strings.Index(skeleton[pos:], "{{")
 		if i < 0 {
-			out.WriteString(skeleton[pos:])
+			if err := writeBounded(skeleton[pos:]); err != nil {
+				return "", err
+			}
 			break
 		}
 		i += pos
-		out.WriteString(skeleton[pos:i])
+		if err := writeBounded(skeleton[pos:i]); err != nil {
+			return "", err
+		}
 		j := strings.Index(skeleton[i+2:], "}}")
 		if j < 0 {
 			return "", errors.New("unclosed template placeholder")
@@ -306,7 +317,9 @@ func assembleBuilderData(pack, skeleton string, savedValues, inputValues map[str
 		if err != nil {
 			return "", err
 		}
-		out.WriteString(rendered)
+		if err := writeBounded(rendered); err != nil {
+			return "", err
+		}
 		pos = end
 	}
 	return out.String(), nil

@@ -39,17 +39,27 @@ func TestBuilderFieldMigrationAndSeedSyncSemantics(t *testing.T) {
 	if err != nil {
 		t.Fatalf("get seed field: %v", err)
 	}
-	if row.Origin != "seed" || row.CustomizedAt.Valid || row.Label != "Task" {
+	if row.Origin != "seed" || row.CustomizedAt.Valid || row.Label != "Task" || row.Version != 1 {
 		t.Fatalf("seed row = %+v", row)
 	}
 
 	// Admin mutation freezes the seed row: later seed sync must preserve both
 	// its content and its disabled state.
-	if _, err := q.UpdateBuilderField(ctx, gen.UpdateBuilderFieldParams{
+	updated, err := q.UpdateBuilderField(ctx, gen.UpdateBuilderFieldParams{
 		Label: "Operator task", Type: row.Type, Help: row.Help, OptionsJson: row.OptionsJson,
-		Fragment: row.Fragment, DefaultJson: row.DefaultJson, Sort: row.Sort, Enabled: 0, ID: row.ID,
-	}); err != nil {
+		Fragment: row.Fragment, DefaultJson: row.DefaultJson, Sort: row.Sort, Enabled: 0, ID: row.ID, Version: row.Version,
+	})
+	if err != nil {
 		t.Fatalf("admin update seed field: %v", err)
+	}
+	if updated.Version != 2 {
+		t.Fatalf("field version after mutation = %d", updated.Version)
+	}
+	if _, err := q.UpdateBuilderField(ctx, gen.UpdateBuilderFieldParams{
+		Label: "Stale task", Type: row.Type, Help: row.Help, OptionsJson: row.OptionsJson,
+		Fragment: row.Fragment, DefaultJson: row.DefaultJson, Sort: row.Sort, Enabled: 0, ID: row.ID, Version: row.Version,
+	}); err == nil {
+		t.Fatal("stale field version update unexpectedly succeeded")
 	}
 	if err := q.UpsertSeedBuilderField(ctx, seedField("coding", "task", "Upstream task", 1, 2)); err != nil {
 		t.Fatalf("upsert frozen seed field: %v", err)
@@ -125,7 +135,7 @@ func TestBuilderTemplateMigrationAndSeedSyncSemantics(t *testing.T) {
 	}
 	if _, err := q.UpdateBuilderTemplate(ctx, gen.UpdateBuilderTemplateParams{
 		Name: "Operator implementation", Description: row.Description, Skeleton: row.Skeleton,
-		ValuesJson: row.ValuesJson, Sort: row.Sort, Enabled: 0, ID: row.ID,
+		ValuesJson: row.ValuesJson, Sort: row.Sort, Enabled: 0, ID: row.ID, Version: row.Version,
 	}); err != nil {
 		t.Fatalf("admin update seed template: %v", err)
 	}
