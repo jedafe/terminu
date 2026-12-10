@@ -225,3 +225,45 @@ func TestBuilderAssembleAPIValidationAndGate(t *testing.T) {
 		t.Fatalf("disabled assemble = %d %s", res.status, res.body)
 	}
 }
+
+func TestProjectOSBootstrapSeedCustomizeCycle(t *testing.T) {
+	ctx := context.Background()
+	f := newBuilderAPIFixture(t, true)
+	defer f.close()
+	if err := SyncBuilderSeeds(ctx, f.db); err != nil {
+		t.Fatalf("initial sync: %v", err)
+	}
+	q := gen.New(f.db)
+	row, err := q.GetBuilderFieldByKey(ctx, gen.GetBuilderFieldByKeyParams{Pack: "project-os-bootstrap", Key: "handoff_notes"})
+	if err != nil {
+		t.Fatalf("project-os seed field missing: %v", err)
+	}
+	if _, err := q.UpdateBuilderField(ctx, gen.UpdateBuilderFieldParams{
+		Label: "Operator handoff notes", Type: row.Type, Help: row.Help, OptionsJson: row.OptionsJson,
+		Fragment: "\n## Operator notes\n{{value}}\n", DefaultJson: row.DefaultJson,
+		Sort: row.Sort, Enabled: 0, ID: row.ID,
+	}); err != nil {
+		t.Fatalf("customize project-os seed: %v", err)
+	}
+	// Simulate repeated restarts: seed sync must treat the Project OS override
+	// as deliberate divergence and preserve both content and disabled state.
+	for i := 0; i < 2; i++ {
+		if err := SyncBuilderSeeds(ctx, f.db); err != nil {
+			t.Fatalf("restart sync %d: %v", i+1, err)
+		}
+	}
+	got, err := q.GetBuilderFieldByKey(ctx, gen.GetBuilderFieldByKeyParams{Pack: "project-os-bootstrap", Key: "handoff_notes"})
+	if err != nil {
+		t.Fatalf("reload customized project-os seed: %v", err)
+	}
+	if got.Label != "Operator handoff notes" || got.Fragment != "\n## Operator notes\n{{value}}\n" || got.Enabled != 0 || !got.CustomizedAt.Valid {
+		t.Fatalf("project-os customization did not survive restart cycles: %+v", got)
+	}
+	tmpl, err := q.GetBuilderTemplateByKey(ctx, gen.GetBuilderTemplateByKeyParams{Pack: "project-os-bootstrap", Key: "bootstrap-project-os"})
+	if err != nil {
+		t.Fatalf("project-os template missing: %v", err)
+	}
+	if tmpl.Enabled != 1 || tmpl.Origin != "seed" || tmpl.CustomizedAt.Valid {
+		t.Fatalf("uncustomized project-os template disturbed: %+v", tmpl)
+	}
+}

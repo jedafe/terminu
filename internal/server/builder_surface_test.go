@@ -173,3 +173,41 @@ func mustReadFile(t *testing.T, path string) []byte {
 	}
 	return b
 }
+
+func TestBuilderSurfaceAwarenessAgentConventions(t *testing.T) {
+	home := t.TempDir()
+	cases := []struct {
+		tool string
+		rel  string
+		body string
+		want string
+	}{
+		{"claude", ".claude/commands/review.md", "# review\n", "review"},
+		{"gemini", ".gemini/commands/review.md", "# review\n", "review"},
+		{"codex", ".codex/prompts/review.md", "review the diff\n", "review"},
+		{"opencode", ".opencode/command/review.md", "review the diff\n", "review"},
+		{"devin", ".devin/skills/review/SKILL.md", "---\nname: review\ndescription: Review carefully\n---\n", "review"},
+	}
+	for _, tc := range cases {
+		cwd := t.TempDir()
+		path := filepath.Join(cwd, tc.rel)
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatalf("%s mkdir: %v", tc.tool, err)
+		}
+		if err := os.WriteFile(path, []byte(tc.body), 0o600); err != nil {
+			t.Fatalf("%s write: %v", tc.tool, err)
+		}
+		got := slashEvidence(tc.tool, cwd, home, nil)
+		// Commands without frontmatter may carry an empty description;
+		// presence is the per-agent accuracy assertion.
+		if _, ok := got[tc.want]; !ok {
+			t.Fatalf("%s missing %q: %+v", tc.tool, tc.want, got)
+		}
+	}
+	// Unsupported/unknown tools honestly produce an empty surface rather than
+	// guessing commands from incidental text.
+	cwd := t.TempDir()
+	if got := slashEvidence("unknown-agent", cwd, home, []string{"not a command menu"}); len(got) != 0 {
+		t.Fatalf("unknown agent invented surface entries: %+v", got)
+	}
+}
