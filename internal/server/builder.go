@@ -24,6 +24,7 @@ const (
 	builderMaxTemplateBytes  = 8192
 	builderMaxJSONBytes      = 16384
 	builderMaxOptions        = 64
+	builderMaxBodyBytes      = 64 * 1024
 	builderOptionTypeSelect  = "select"
 	builderOptionTypeChips   = "chips"
 	builderFieldTypeText     = "text"
@@ -150,7 +151,10 @@ func writeBuilderDisabled(w http.ResponseWriter) {
 }
 
 func decodeStrictBody(r *http.Request, dst any) error {
-	dec := json.NewDecoder(r.Body)
+	if r.ContentLength > builderMaxBodyBytes {
+		return errors.New("request body too large")
+	}
+	dec := json.NewDecoder(io.LimitReader(r.Body, builderMaxBodyBytes+1))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(dst); err != nil {
 		return err
@@ -903,6 +907,10 @@ func (s *Server) deleteBuilderField(w http.ResponseWriter, r *http.Request) {
 		s.internalErr(w, err)
 		return
 	}
+	if cur.Origin == "seed" {
+		writeBuilderSchemaErr(w, errors.New("seed rows are disabled, not physically deleted"))
+		return
+	}
 	target := "field:" + cur.Pack + "/" + cur.Key
 	err = s.br.Execute(r.Context(), broker.Op{
 		Actor: principal(r), Action: "builder.field.delete", Target: target, Risk: broker.RiskControlled,
@@ -1111,6 +1119,10 @@ func (s *Server) deleteBuilderTemplate(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.internalErr(w, err)
+		return
+	}
+	if cur.Origin == "seed" {
+		writeBuilderSchemaErr(w, errors.New("seed rows are disabled, not physically deleted"))
 		return
 	}
 	target := "template:" + cur.Pack + "/" + cur.Key

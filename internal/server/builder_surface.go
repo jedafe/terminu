@@ -186,15 +186,14 @@ func (s *Server) builderSurface(w http.ResponseWriter, r *http.Request) {
 		partial = partial || projectPartial
 	}
 	home := s.sessionHome()
-	if home != "" {
+	// ~/.claude.json is Claude-specific. Other agents must not inherit
+	// Claude's surface merely because the same operator account uses both tools.
+	if home != "" && tool == "claude" {
 		userEntries, userPartial := readMCPSurfaceConfig(filepath.Join(home, ".claude.json"), "user", "~/.claude.json", cwd, maxBytes)
 		entries = append(entries, userEntries...)
 		partial = partial || userPartial
 	}
 	entries = dedupeSurfaceEntries(entries)
-	if len(entries) == 0 {
-		partial = true
-	}
 	writeJSON(w, http.StatusOK, builderSurfaceOut{
 		Enabled: true, SessionID: id, Tool: tool, Entries: entries, Partial: partial,
 	})

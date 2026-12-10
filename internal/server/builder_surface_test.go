@@ -211,3 +211,47 @@ func TestBuilderSurfaceAwarenessAgentConventions(t *testing.T) {
 		t.Fatalf("unknown agent invented surface entries: %+v", got)
 	}
 }
+
+func TestBuilderSurfaceClaudeConfigIsToolScopedAndEmptyIsNotPartial(t *testing.T) {
+	ctx := context.Background()
+	f := newBuilderAPIFixture(t, true)
+	defer f.close()
+	q := gen.New(f.db)
+	cwd := t.TempDir()
+	userConfig := strings.ReplaceAll(string(mustReadFile(t, "testdata/mcp/user.claude.json")), "/work/project", cwd)
+	if err := os.MkdirAll(f.home, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(f.home, ".claude.json"), []byte(userConfig), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ id, tool string }{{"s_codex", "codex"}, {"s_shell", "sh"}} {
+		if err := q.CreateSession(ctx, gen.CreateSessionParams{
+			ID: tc.id, Name: tc.id, TargetKind: "local", TargetID: "local", Cwd: cwd,
+			Shell: "/bin/sh", State: "working", Cols: 80, Rows: 24, Tool: tc.tool, Argv: "[]",
+		}); err != nil {
+			t.Fatalf("create %s: %v", tc.id, err)
+		}
+	}
+	operator := f.login("operator", "operator-pass")
+	res := builderRequest(t, f, http.MethodGet, "/api/prompt-builder/surface/s_codex", operator, "")
+	if res.status != http.StatusOK {
+		t.Fatalf("codex surface status %d %s", res.status, res.body)
+	}
+	var out builderSurfaceOut
+	if err := json.Unmarshal(res.data, &out); err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range out.Entries {
+		if entry.Kind == "mcp_server" && entry.Source == "user" {
+			t.Fatalf("codex inherited Claude user config: %+v", entry)
+		}
+	}
+	res = builderRequest(t, f, http.MethodGet, "/api/prompt-builder/surface/s_shell", operator, "")
+	if err := json.Unmarshal(res.data, &out); err != nil {
+		t.Fatal(err)
+	}
+	if out.Partial {
+		t.Fatalf("empty shell surface marked partial: %+v", out)
+	}
+}

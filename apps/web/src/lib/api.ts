@@ -98,6 +98,10 @@ export const api = {
 		req<BuilderField>(`/api/prompt-builder/fields/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
 	deleteBuilderField: (id: number) =>
 		req<{ status: string }>(`/api/prompt-builder/fields/${id}`, { method: 'DELETE' }),
+	patchBuilderTemplate: (id: number, body: Record<string, unknown>) =>
+		req<BuilderTemplate>(`/api/prompt-builder/templates/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
+	deleteBuilderTemplate: (id: number) =>
+		req<{ status: string }>(`/api/prompt-builder/templates/${id}`, { method: 'DELETE' }),
 	// scrollback is octet-stream (no envelope) — raw tail text for the
 	// right panel's preview pane.
 	scrollback: async (id: string, tail = 49152) => {

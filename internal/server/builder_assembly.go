@@ -135,6 +135,11 @@ func normalizeBuilderValue(f builderFieldData, v any) (builderNormalizedValue, e
 		}
 		return builderNormalizedValue{empty: s == "", scalar: s}, nil
 	case builderFieldTypeNumber:
+		// Empty string is the explicit empty input for number controls. A
+		// missing key still falls back to template/default; null remains invalid.
+		if s, ok := v.(string); ok && s == "" {
+			return builderNormalizedValue{empty: true}, nil
+		}
 		n, ok := builderCanonicalNumber(v)
 		if !ok {
 			return fail()
@@ -346,6 +351,10 @@ func (s *Server) assembleBuilder(w http.ResponseWriter, r *http.Request) {
 	}
 	values := map[string]any{}
 	if in.Values.Set {
+		if len(in.Values.Raw) > builderMaxJSONBytes {
+			writeBuilderAssemblyInvalid(w, errors.New("values JSON too large"))
+			return
+		}
 		parsed, err := parseValuesRaw(in.Values.Raw)
 		if err != nil {
 			writeBuilderAssemblyInvalid(w, err)

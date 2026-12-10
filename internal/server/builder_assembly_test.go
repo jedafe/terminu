@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"net/http"
 	"strings"
 	"testing"
 )
@@ -165,5 +166,41 @@ func TestAssembleBuilderDataFragmentEdges(t *testing.T) {
 	disabled := builderTemplateData{Pack: "coding", Key: "off", Name: "Off", Skeleton: "{{field:mode}}", Enabled: false}
 	if _, err := assembleBuilderTemplateData(disabled, map[string]any{}, fields); err == nil {
 		t.Fatal("disabled template assembled")
+	}
+}
+
+func TestAssembleBuilderExplicitEmptyOverridesDefaults(t *testing.T) {
+	def := json.RawMessage(`"implement"`)
+	numDef := json.RawMessage(`3`)
+	toggleDef := json.RawMessage(`true`)
+	fields := []builderFieldData{
+		{Pack: "coding", Key: "mode", Label: "Mode", Type: "select", Options: []builderOption{{Value: "implement", Label: "Implement"}}, Fragment: "mode", Default: def, Enabled: true},
+		{Pack: "coding", Key: "count", Label: "Count", Type: "number", Fragment: "count", Default: numDef, Enabled: true},
+		{Pack: "coding", Key: "strict", Label: "Strict", Type: "toggle", Fragment: "strict", Default: toggleDef, Enabled: true},
+	}
+	text, err := assembleBuilderData("coding", "{{field:mode}}|{{field:count}}|{{field:strict}}", map[string]any{}, map[string]any{
+		"mode": "", "count": "", "strict": false,
+	}, fields)
+	if err != nil {
+		t.Fatalf("explicit empty assembly: %v", err)
+	}
+	if text != "||" {
+		t.Fatalf("explicit empty output %q, want empty fragments", text)
+	}
+}
+
+func TestBuilderAssemblyRejectsOversizeInput(t *testing.T) {
+	f := newBuilderAPIFixture(t, true)
+	defer f.close()
+	admin := f.login("admin", "admin-pass")
+	long := strings.Repeat("x", builderMaxJSONBytes)
+	res := builderRequest(t, f, http.MethodPost, "/api/prompt-builder/assemble", admin, `{"pack":"coding","skeleton":"x","values":{"task":"`+long+`"}}`)
+	if res.status != http.StatusBadRequest || res.code != "builder_assembly_invalid" {
+		t.Fatalf("oversize values = %d %s", res.status, res.body[:min(len(res.body), 200)])
+	}
+	huge := `{"pack":"coding","skeleton":"x","values":{}}` + strings.Repeat(" ", builderMaxBodyBytes)
+	res = builderRequest(t, f, http.MethodPost, "/api/prompt-builder/assemble", admin, huge)
+	if res.status != http.StatusBadRequest || res.code != "bad_request" {
+		t.Fatalf("oversize body = %d %s", res.status, res.body[:min(len(res.body), 200)])
 	}
 }

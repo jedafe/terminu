@@ -198,6 +198,24 @@
 			err = e instanceof ApiError ? e.message : 'field delete failed';
 		}
 	}
+
+	async function toggleTemplate(t: BuilderTemplate) {
+		try {
+			await api.patchBuilderTemplate(t.id, { enabled: !t.enabled });
+			await load();
+		} catch (e) {
+			err = e instanceof ApiError ? e.message : 'template update failed';
+		}
+	}
+	async function removeTemplate(t: BuilderTemplate) {
+		if (!confirm(`delete custom template ${t.key}?`)) return;
+		try {
+			await api.deleteBuilderTemplate(t.id);
+			await load();
+		} catch (e) {
+			err = e instanceof ApiError ? e.message : 'template delete failed';
+		}
+	}
 	let surfaceFor = '';
 	$effect(() => {
 		if (!sessionId || surfaceFor === sessionId) return;
@@ -250,7 +268,7 @@
 				</select>
 			</label>
 			<label>template
-				<select value={templateId} onchange={(e) => chooseTemplate(pack?.templates.find((t) => t.id === Number(e.currentTarget.value)))}>
+				<select value={templateId} onchange={(e) => chooseTemplate(pack?.templates.find((t) => t.id === Number(e.currentTarget.value)), pack)}>
 					{#each pack?.templates ?? [] as t}<option value={t.id}>{t.name}</option>{/each}
 				</select>
 			</label>
@@ -269,7 +287,7 @@
 							{#if p.pack === packKey}
 								{#if f.type === 'select'}
 									<div class="chips">
-										{#each f.options as o}<button class="chip" class:on={values[f.key] === o.value} onclick={() => setVal(f, values[f.key] === o.value ? undefined : o.value)}>{o.label}</button>{/each}
+										{#each f.options as o}<button class="chip" class:on={values[f.key] === o.value} onclick={() => setVal(f, values[f.key] === o.value ? '' : o.value)}>{o.label}</button>{/each}
 									</div>
 								{:else if f.type === 'chips'}
 									<div class="chips">
@@ -278,9 +296,9 @@
 								{:else if f.type === 'text'}
 									<textarea rows={/(long|detail|context|notes|prompt)/i.test(`${f.label} ${f.help}`) ? 4 : 2} onfocus={() => (activeField = f.key)} value={typeof values[f.key] === 'string' ? (values[f.key] as string) : ''} oninput={(e) => setVal(f, e.currentTarget.value)}></textarea>
 								{:else if f.type === 'number'}
-									<input inputmode="decimal" type="number" onfocus={() => (activeField = f.key)} value={typeof values[f.key] === 'number' ? (values[f.key] as number) : ''} oninput={(e) => setVal(f, e.currentTarget.value === '' ? undefined : Number(e.currentTarget.value))} />
+									<input inputmode="decimal" type="number" onfocus={() => (activeField = f.key)} value={typeof values[f.key] === 'number' ? (values[f.key] as number) : ''} oninput={(e) => setVal(f, e.currentTarget.value === '' ? '' : Number(e.currentTarget.value))} />
 								{:else if f.type === 'toggle'}
-									<button class="toggle" class:on={values[f.key] === true} onclick={() => setVal(f, values[f.key] === true ? undefined : true)}>{values[f.key] === true ? 'on' : 'off'}</button>
+									<button class="toggle" class:on={values[f.key] === true} onclick={() => setVal(f, values[f.key] === true ? false : true)}>{values[f.key] === true ? 'on' : 'off'}</button>
 								{/if}
 							{/if}
 						</div>
@@ -302,6 +320,10 @@
 				<button onclick={() => void saveTemplate()}>save current values as template</button>
 				<button onclick={() => (addOpen = !addOpen)}>{addOpen ? 'hide' : 'add'} field</button>
 
+
+				{#each pack?.templates ?? [] as t}
+					<div class="disabledrow"><span>template {t.key}</span><span><button onclick={() => void toggleTemplate(t)}>{t.enabled ? 'disable' : 'enable'}</button>{#if t.origin === 'custom'}<button onclick={() => void removeTemplate(t)}>delete</button>{/if}</span></div>
+				{/each}
 				{#each allFields.filter((f) => !f.enabled) as f}
 					<div class="disabledrow"><span>{f.pack}/{f.key} disabled</span><button onclick={() => void toggleField(f)}>enable</button></div>
 				{/each}

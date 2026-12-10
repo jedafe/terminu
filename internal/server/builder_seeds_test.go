@@ -267,3 +267,30 @@ func TestProjectOSBootstrapSeedCustomizeCycle(t *testing.T) {
 		t.Fatalf("uncustomized project-os template disturbed: %+v", tmpl)
 	}
 }
+
+func TestBuilderSeedRowsRejectPhysicalDelete(t *testing.T) {
+	ctx := context.Background()
+	f := newBuilderAPIFixture(t, true)
+	defer f.close()
+	if err := SyncBuilderSeeds(ctx, f.db); err != nil {
+		t.Fatalf("sync: %v", err)
+	}
+	q := gen.New(f.db)
+	field, err := q.GetBuilderFieldByKey(ctx, gen.GetBuilderFieldByKeyParams{Pack: "coding", Key: "task"})
+	if err != nil {
+		t.Fatalf("seed field: %v", err)
+	}
+	tmpl, err := q.GetBuilderTemplateByKey(ctx, gen.GetBuilderTemplateByKeyParams{Pack: "coding", Key: "implement-task"})
+	if err != nil {
+		t.Fatalf("seed template: %v", err)
+	}
+	admin := f.login("admin", "admin-pass")
+	res := builderRequest(t, f, http.MethodDelete, "/api/prompt-builder/fields/"+strconv.FormatInt(field.ID, 10), admin, "")
+	if res.status != http.StatusBadRequest || res.code != "invalid_builder_schema" {
+		t.Fatalf("seed field delete = %d %s", res.status, res.body)
+	}
+	res = builderRequest(t, f, http.MethodDelete, "/api/prompt-builder/templates/"+strconv.FormatInt(tmpl.ID, 10), admin, "")
+	if res.status != http.StatusBadRequest || res.code != "invalid_builder_schema" {
+		t.Fatalf("seed template delete = %d %s", res.status, res.body)
+	}
+}
