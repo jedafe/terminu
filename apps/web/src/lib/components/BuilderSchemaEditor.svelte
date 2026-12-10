@@ -79,12 +79,26 @@
 		if (fieldType === 'text') return textDefault;
 		if (fieldType === 'number') {
 			if (numberDefault.trim() === '') throw new Error('enter a numeric default or turn off the default');
-			return Number(numberDefault);
+			const n = Number(numberDefault);
+			if (!Number.isFinite(n)) throw new Error('default must be a finite number');
+			return n;
 		}
 		return toggleDefault;
 	}
 	function setPreset(f: BuilderField, value: unknown) {
 		presetValues = { ...presetValues, [f.key]: value };
+	}
+	function presetSelectValue(f: BuilderField): string {
+		return typeof presetValues[f.key] === 'string' ? (presetValues[f.key] as string) : '';
+	}
+	function presetChipValues(f: BuilderField): string[] {
+		return Array.isArray(presetValues[f.key]) ? (presetValues[f.key] as string[]) : [];
+	}
+	function missingPresetChips(f: BuilderField): string[] {
+		return presetChipValues(f).filter((v) => !f.options.some((o) => o.value === v));
+	}
+	function clearMissingPresetChips(f: BuilderField) {
+		setPreset(f, presetChipValues(f).filter((v) => f.options.some((o) => o.value === v)));
 	}
 	function togglePresetChip(f: BuilderField, value: string) {
 		const cur = Array.isArray(presetValues[f.key]) ? [...(presetValues[f.key] as string[])] : [];
@@ -115,8 +129,11 @@
 					if (!presetOn[f.key]) continue;
 					const v = presetValues[f.key];
 					if (f.type === 'number' && typeof v === 'string') {
-						if (v.trim() !== '') values[f.key] = Number(v);
-						else values[f.key] = '';
+						if (v.trim() !== '') {
+							const n = Number(v);
+							if (!Number.isFinite(n)) throw new Error(`${f.label} must be a finite number`);
+							values[f.key] = n;
+						} else values[f.key] = '';
 					} else values[f.key] = v ?? (f.type === 'chips' ? [] : f.type === 'toggle' ? false : '');
 				}
 				await api.patchBuilderTemplate(row.id, {
@@ -215,16 +232,21 @@
 				<label class="check"><input type="checkbox" checked={presetOn[f.key] === true} onchange={(e) => (presetOn[f.key] = e.currentTarget.checked)} /> {f.label}</label>
 				{#if presetOn[f.key]}
 					{#if f.type === 'select'}
-						<select value={typeof presetValues[f.key] === 'string' ? (presetValues[f.key] as string) : ''} onchange={(e) => setPreset(f, e.currentTarget.value)}>
+						<select value={presetSelectValue(f)} onchange={(e) => setPreset(f, e.currentTarget.value)}>
 							<option value="">none / empty</option>
 							{#each f.options as o}<option value={o.value}>{o.label}</option>{/each}
+							{#if presetSelectValue(f) !== '' && !f.options.some((o) => o.value === presetSelectValue(f))}<option value={presetSelectValue(f)}>unavailable: {presetSelectValue(f)}</option>{/if}
 						</select>
 					{:else if f.type === 'chips'}
 						<div class="chips">
 							{#each f.options as o}
-								<button class="chip" class:on={Array.isArray(presetValues[f.key]) && (presetValues[f.key] as string[]).includes(o.value)} onclick={() => togglePresetChip(f, o.value)}>{o.label}</button>
+								<button class="chip" class:on={presetChipValues(f).includes(o.value)} onclick={() => togglePresetChip(f, o.value)}>{o.label}</button>
 							{/each}
 						</div>
+						{#if missingPresetChips(f).length > 0}
+							<div class="sehint">unavailable saved choices: {missingPresetChips(f).join(', ')}</div>
+							<button class="clearbad" onclick={() => clearMissingPresetChips(f)}>clear unavailable choices</button>
+						{/if}
 					{:else if f.type === 'text'}
 						<textarea rows="2" value={typeof presetValues[f.key] === 'string' ? (presetValues[f.key] as string) : ''} oninput={(e) => setPreset(f, e.currentTarget.value)}></textarea>
 					{:else if f.type === 'number'}
@@ -248,5 +270,5 @@
 </div>
 
 <style>
-	.seditor{margin-top:10px;padding:10px;border:1px solid #30486b;border-radius:10px;background:#0b1220}.sehead{display:flex;justify-content:space-between;gap:8px;margin-bottom:8px}.setitle{color:#e6f2ff}.semeta,.sehint{color:#7b8ca3;font-size:10px}.sehead button,.seactions button,.chip,.toggle{min-height:44px;border:1px solid #22304a;border-radius:8px;background:#0d1622;color:#c9d7e8;padding:7px 10px;font:inherit}.seditor label{display:flex;flex-direction:column;gap:4px;margin-top:8px;color:#8fa3bd;font-size:10px}.seditor input,.seditor textarea,.seditor select{box-sizing:border-box;width:100%;min-height:44px;border:1px solid #22304a;border-radius:8px;background:#0d1117;color:#d7e1f0;padding:9px;font:inherit}.seditor textarea{resize:vertical;line-height:1.35}.check{flex-direction:row !important;align-items:center;min-height:44px}.check input{width:20px !important;min-height:20px !important}.defaultbox,.presetrow{margin-top:8px;padding:8px;border:1px solid #172033;border-radius:8px}.selabel{margin-top:9px;color:#9fc4ff;font-size:11px}.chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}.chip.on,.toggle.on{border-color:#2b7fff;background:#102a4a;color:#e6f2ff}.grid2{display:grid;grid-template-columns:1fr 1fr;gap:8px}.optrow{display:grid;grid-template-columns:1fr 1fr 44px;gap:6px;margin-top:6px}.optrow button,.addopt{min-height:44px;border:1px solid #22304a;border-radius:8px;background:#0d1622;color:#c9d7e8;font:inherit}.addopt{width:100%;margin-top:6px}.seactions{display:flex;gap:8px;margin-top:10px}.seactions .primary{flex:1;background:#12395f;color:#e6f2ff}.seerr{margin-top:8px;padding:8px;border:1px solid #663;background:#241b0d;color:#ffd28a}
+	.seditor{margin-top:10px;padding:10px;border:1px solid #30486b;border-radius:10px;background:#0b1220}.sehead{display:flex;justify-content:space-between;gap:8px;margin-bottom:8px}.setitle{color:#e6f2ff}.semeta,.sehint{color:#7b8ca3;font-size:10px}.sehead button,.seactions button,.chip,.toggle{min-height:44px;border:1px solid #22304a;border-radius:8px;background:#0d1622;color:#c9d7e8;padding:7px 10px;font:inherit}.seditor label{display:flex;flex-direction:column;gap:4px;margin-top:8px;color:#8fa3bd;font-size:10px}.seditor input,.seditor textarea,.seditor select{box-sizing:border-box;width:100%;min-height:44px;border:1px solid #22304a;border-radius:8px;background:#0d1117;color:#d7e1f0;padding:9px;font:inherit}.seditor textarea{resize:vertical;line-height:1.35}.check{flex-direction:row !important;align-items:center;min-height:44px}.check input{width:20px !important;min-height:20px !important}.defaultbox,.presetrow{margin-top:8px;padding:8px;border:1px solid #172033;border-radius:8px}.selabel{margin-top:9px;color:#9fc4ff;font-size:11px}.chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}.chip.on,.toggle.on{border-color:#2b7fff;background:#102a4a;color:#e6f2ff}.grid2{display:grid;grid-template-columns:1fr 1fr;gap:8px}.optrow{display:grid;grid-template-columns:1fr 1fr 44px;gap:6px;margin-top:6px}.optrow button,.addopt{min-height:44px;border:1px solid #22304a;border-radius:8px;background:#0d1622;color:#c9d7e8;font:inherit}.addopt{width:100%;margin-top:6px}.clearbad{min-height:44px;margin-top:6px;border:1px solid #664422;border-radius:8px;background:#241b0d;color:#ffd28a;font:inherit}.seactions{display:flex;gap:8px;margin-top:10px}.seactions .primary{flex:1;background:#12395f;color:#e6f2ff}.seerr{margin-top:8px;padding:8px;border:1px solid #663;background:#241b0d;color:#ffd28a}
 </style>
