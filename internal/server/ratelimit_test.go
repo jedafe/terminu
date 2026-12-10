@@ -3,6 +3,8 @@ package server
 import (
 	"net/http"
 	"testing"
+
+	"github.com/jedafe/terminu/internal/config"
 )
 
 func req(remote, xff string) *http.Request {
@@ -57,3 +59,33 @@ func TestParseProxyTrust(t *testing.T) {
 		}
 	}
 }
+
+func TestPromptBuilderAssembleUsesReadTierDespitePost(t *testing.T) {
+	s := &Server{cfg: &config.Config{RateReadPerMin: 2, RateMutatePerMin: 1}}
+	calls := 0
+	h := s.rateLimitMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.WriteHeader(http.StatusOK)
+	}))
+	for i := 0; i < 2; i++ {
+		r, _ := http.NewRequest(http.MethodPost, "/api/prompt-builder/assemble", nil)
+		r.RemoteAddr = "127.0.0.1:1234"
+		w := &statusRecorder{header: http.Header{}, status: http.StatusOK}
+		h.ServeHTTP(w, r)
+		if w.status != http.StatusOK {
+			t.Fatalf("assemble request %d status = %d", i+1, w.status)
+		}
+	}
+	if calls != 2 {
+		t.Fatalf("handler calls = %d", calls)
+	}
+}
+
+type statusRecorder struct {
+	header http.Header
+	status int
+}
+
+func (r *statusRecorder) Header() http.Header         { return r.header }
+func (r *statusRecorder) Write(b []byte) (int, error) { return len(b), nil }
+func (r *statusRecorder) WriteHeader(status int)      { r.status = status }

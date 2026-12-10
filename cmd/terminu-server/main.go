@@ -82,6 +82,13 @@ func run() error {
 	}
 	replayFixtures(ctx, q)
 
+	// §14: workload packs are backend-owned data. Sync even while the
+	// feature gate is off so a later operator enablement sees the current
+	// seed document without another code deployment.
+	if err := server.SyncBuilderSeeds(ctx, d); err != nil {
+		return fmt.Errorf("builder seed sync: %w", err)
+	}
+
 	srv := server.New(cfg, q, authSvc, br, mgr, bus, reg)
 
 	addr := cfg.Bind + ":" + strconv.Itoa(cfg.Port)

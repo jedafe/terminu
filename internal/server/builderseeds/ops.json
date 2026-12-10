@@ -1,0 +1,195 @@
+{
+  "pack": "ops",
+  "seed_version": 1,
+  "fields": [
+    {
+      "key": "objective",
+      "label": "Objective",
+      "type": "text",
+      "help": "Operational outcome wanted and the system affected.",
+      "fragment": "\n## Objective\n{{value}}\n",
+      "sort": 10,
+      "enabled": true,
+      "options": []
+    },
+    {
+      "key": "environment",
+      "label": "Environment",
+      "type": "select",
+      "help": "Target environment criticality.",
+      "fragment": "",
+      "sort": 20,
+      "enabled": true,
+      "options": [
+        {
+          "value": "dev",
+          "label": "Development",
+          "fragment": "\n## Environment\nDevelopment or disposable infrastructure; still preserve evidence and avoid unnecessary damage.\n"
+        },
+        {
+          "value": "staging",
+          "label": "Staging",
+          "fragment": "\n## Environment\nStaging infrastructure; treat shared state carefully and record exact actions.\n"
+        },
+        {
+          "value": "prod",
+          "label": "Production",
+          "fragment": "\n## Environment\nProduction infrastructure. Be conservative, explicit, and evidence-driven.\n"
+        }
+      ],
+      "default": "dev"
+    },
+    {
+      "key": "risk",
+      "label": "Risk level",
+      "type": "select",
+      "help": "Operator-assessed change risk.",
+      "fragment": "",
+      "sort": 30,
+      "enabled": true,
+      "options": [
+        {
+          "value": "low",
+          "label": "Low",
+          "fragment": "Risk is low; continue carefully."
+        },
+        {
+          "value": "medium",
+          "label": "Medium",
+          "fragment": "Risk is medium; verify assumptions before each irreversible step."
+        },
+        {
+          "value": "high",
+          "label": "High",
+          "fragment": "Risk is high; stop before destructive or irreversible action and require explicit operator direction."
+        }
+      ],
+      "default": "medium"
+    },
+    {
+      "key": "precautions",
+      "label": "Precautions",
+      "type": "chips",
+      "help": "Required operational safeguards.",
+      "fragment": "\n## Required precautions\n{{items}}.\n",
+      "sort": 40,
+      "enabled": true,
+      "options": [
+        {
+          "value": "backup",
+          "label": "Backup",
+          "fragment": "confirm backup or recovery posture before mutation"
+        },
+        {
+          "value": "confirm",
+          "label": "Confirm destructive steps",
+          "fragment": "identify destructive steps before executing them"
+        },
+        {
+          "value": "window",
+          "label": "Maintenance window",
+          "fragment": "respect the maintenance window or freeze constraints"
+        },
+        {
+          "value": "rollback",
+          "label": "Rollback plan",
+          "fragment": "state the rollback path before mutation"
+        },
+        {
+          "value": "monitor",
+          "label": "Monitoring",
+          "fragment": "watch health and error signals after the change"
+        }
+      ],
+      "default": [
+        "confirm",
+        "rollback",
+        "monitor"
+      ]
+    },
+    {
+      "key": "evidence",
+      "label": "Evidence",
+      "type": "chips",
+      "help": "Evidence that must accompany the final report.",
+      "fragment": "\n## Evidence to collect\n{{items}}.\n",
+      "sort": 50,
+      "enabled": true,
+      "options": [
+        {
+          "value": "logs",
+          "label": "Logs",
+          "fragment": "relevant log excerpts"
+        },
+        {
+          "value": "metrics",
+          "label": "Metrics",
+          "fragment": "before/after metric observations"
+        },
+        {
+          "value": "commands",
+          "label": "Commands",
+          "fragment": "exact commands or API actions performed"
+        },
+        {
+          "value": "diff",
+          "label": "Diff/config",
+          "fragment": "configuration or code differences"
+        }
+      ],
+      "default": [
+        "logs",
+        "commands"
+      ]
+    },
+    {
+      "key": "rollback",
+      "label": "Rollback notes",
+      "type": "text",
+      "help": "Concrete rollback or recovery details.",
+      "fragment": "\n## Rollback notes\n{{value}}\n",
+      "sort": 60,
+      "enabled": true,
+      "options": []
+    }
+  ],
+  "templates": [
+    {
+      "key": "cautious-change",
+      "name": "Cautious operational change",
+      "description": "Operational change request with risk, rollback, and evidence requirements.",
+      "skeleton": "Assist with this operational change.\n{{field:environment}}{{field:objective}}\n## Risk posture\n{{field:risk}}\n{{field:precautions}}{{field:rollback}}{{field:evidence}}\nNever hide uncertainty. Before any destructive or irreversible step, stop and ask for explicit operator confirmation.",
+      "values": {
+        "environment": "prod",
+        "risk": "high",
+        "precautions": [
+          "confirm",
+          "rollback",
+          "monitor"
+        ],
+        "evidence": [
+          "logs",
+          "commands"
+        ]
+      },
+      "sort": 10,
+      "enabled": true
+    },
+    {
+      "key": "incident-review",
+      "name": "Incident review",
+      "description": "Structured operational review with evidence and follow-up.",
+      "skeleton": "Review this operational incident or near-miss.\n{{field:environment}}{{field:objective}}\n{{field:evidence}}{{field:rollback}}\nProduce a factual timeline, contributing causes, what is known versus unknown, immediate mitigations, and follow-up prevention work. Do not speculate beyond the evidence.",
+      "values": {
+        "environment": "prod",
+        "evidence": [
+          "logs",
+          "metrics",
+          "commands"
+        ]
+      },
+      "sort": 20,
+      "enabled": true
+    }
+  ]
+}

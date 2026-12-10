@@ -1,0 +1,162 @@
+{
+  "pack": "project-os-bootstrap",
+  "seed_version": 1,
+  "fields": [
+    {
+      "key": "project_name",
+      "label": "Project name",
+      "type": "text",
+      "help": "Human project or repository name.",
+      "fragment": "\n## Project\n{{value}}\n",
+      "sort": 10,
+      "enabled": true,
+      "options": []
+    },
+    {
+      "key": "project_goal",
+      "label": "Project goal",
+      "type": "text",
+      "help": "Concise outcome the project operating corpus must support.",
+      "fragment": "\n## Goal\n{{value}}\n",
+      "sort": 20,
+      "enabled": true,
+      "options": []
+    },
+    {
+      "key": "repo_state",
+      "label": "Repository state",
+      "type": "select",
+      "help": "Current repository/corpus state.",
+      "fragment": "",
+      "sort": 30,
+      "enabled": true,
+      "options": [
+        {
+          "value": "greenfield",
+          "label": "Greenfield",
+          "fragment": "\n## Repository state\nGreenfield or nearly empty repository; create the smallest honest operating structure.\n"
+        },
+        {
+          "value": "existing",
+          "label": "Existing project",
+          "fragment": "\n## Repository state\nExisting project with real code and history; preserve conventions and inspect before proposing structure.\n"
+        },
+        {
+          "value": "damaged",
+          "label": "Damaged/drifted corpus",
+          "fragment": "\n## Repository state\nA project operating corpus exists but is incomplete, stale, or drifted; repair conservatively.\n"
+        },
+        {
+          "value": "uncertain",
+          "label": "Uncertain",
+          "fragment": "\n## Repository state\nRepository state is uncertain; inspect first and report what exists before changing anything.\n"
+        }
+      ],
+      "default": "uncertain"
+    },
+    {
+      "key": "principles",
+      "label": "Operating principles",
+      "type": "chips",
+      "help": "Project OS principles to preserve.",
+      "fragment": "\n## Operating principles\n{{items}}.\n",
+      "sort": 40,
+      "enabled": true,
+      "options": [
+        {
+          "value": "committed-corpus",
+          "label": "Committed corpus",
+          "fragment": "keep project truth committed in the repository"
+        },
+        {
+          "value": "agent-agnostic",
+          "label": "Agent-agnostic",
+          "fragment": "keep instructions usable by multiple agent tools"
+        },
+        {
+          "value": "human-gated",
+          "label": "Human-gated",
+          "fragment": "preserve human approval for consequential action"
+        },
+        {
+          "value": "no-orchestration",
+          "label": "No orchestration",
+          "fragment": "do not turn the corpus into an agent orchestration runtime"
+        },
+        {
+          "value": "small-first",
+          "label": "Small first",
+          "fragment": "prefer the smallest useful structure over bureaucracy"
+        }
+      ],
+      "default": [
+        "committed-corpus",
+        "agent-agnostic",
+        "human-gated",
+        "small-first"
+      ]
+    },
+    {
+      "key": "handoff_notes",
+      "label": "Handoff notes",
+      "type": "text",
+      "help": "Exact current state, blockers, and next actions for handoff or repair.",
+      "fragment": "\n## Current notes\n{{value}}\n",
+      "sort": 50,
+      "enabled": true,
+      "options": []
+    }
+  ],
+  "templates": [
+    {
+      "key": "bootstrap-project-os",
+      "name": "Bootstrap Project OS",
+      "description": "Copy-only starter prompt for creating a small project operating corpus.",
+      "skeleton": "Bootstrap a lightweight Project OS for this repository.\n{{field:project_name}}{{field:project_goal}}{{field:repo_state}}{{field:principles}}{{field:handoff_notes}}\nInspect the repository first. Propose the smallest committed corpus that lets independent agents share project truth: current state, architecture, conventions, verification commands, roadmap/status, and handoff notes. Do not create an orchestration system and do not write files unless the human separately asks you to after reviewing this prompt.",
+      "values": {
+        "repo_state": "uncertain",
+        "principles": [
+          "committed-corpus",
+          "agent-agnostic",
+          "human-gated",
+          "small-first"
+        ]
+      },
+      "sort": 10,
+      "enabled": true
+    },
+    {
+      "key": "repair-project-os",
+      "name": "Repair Project OS",
+      "description": "Copy-only repair prompt for a stale or drifted project corpus.",
+      "skeleton": "Repair the Project OS corpus in this repository.\n{{field:project_name}}{{field:project_goal}}{{field:repo_state}}{{field:principles}}{{field:handoff_notes}}\nCompare committed project truth with the actual repository. Identify stale, missing, contradictory, or overbuilt corpus pieces; preserve useful operator intent; propose conservative repairs with exact files. Do not rewrite history or hide uncertainty.",
+      "values": {
+        "repo_state": "damaged",
+        "principles": [
+          "committed-corpus",
+          "agent-agnostic",
+          "human-gated",
+          "small-first"
+        ]
+      },
+      "sort": 20,
+      "enabled": true
+    },
+    {
+      "key": "agent-handoff",
+      "name": "Agent handoff",
+      "description": "Copy-only handoff prompt using project operating truth.",
+      "skeleton": "Prepare a precise handoff for the next agent working on this project.\n{{field:project_name}}{{field:project_goal}}{{field:repo_state}}{{field:principles}}{{field:handoff_notes}}\nThe handoff must state what is implemented, what is verified, what is unverified, exact next actions, relevant files, and hazards. Prefer committed repository truth over memory and clearly label unknowns.",
+      "values": {
+        "repo_state": "existing",
+        "principles": [
+          "committed-corpus",
+          "agent-agnostic",
+          "small-first"
+        ]
+      },
+      "sort": 30,
+      "enabled": true
+    }
+  ]
+}

@@ -321,6 +321,9 @@ func validateBuilderField(d *builderFieldData) (optionsJSON string, defaultJSON 
 	if d.Type != builderOptionTypeSelect && d.Type != builderOptionTypeChips && len(d.Options) != 0 {
 		return fail("options are only valid for select/chips fields")
 	}
+	if d.Options == nil {
+		d.Options = []builderOption{}
+	}
 	options, err := json.Marshal(d.Options)
 	if err != nil {
 		return fail("options invalid")

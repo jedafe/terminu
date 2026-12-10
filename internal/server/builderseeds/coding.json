@@ -1,0 +1,154 @@
+{
+  "pack": "coding",
+  "seed_version": 1,
+  "fields": [
+    {
+      "key": "task",
+      "label": "Task",
+      "type": "text",
+      "help": "Exact implementation, review, debug, or handoff task.",
+      "fragment": "\n## Task\n{{value}}\n",
+      "sort": 10,
+      "enabled": true,
+      "options": []
+    },
+    {
+      "key": "mode",
+      "label": "Mode",
+      "type": "select",
+      "help": "Primary working mode for the agent.",
+      "fragment": "",
+      "sort": 20,
+      "enabled": true,
+      "options": [
+        {
+          "value": "implement",
+          "label": "Implement",
+          "fragment": "\n## Mode\nImplement the change end-to-end; do not stop at analysis.\n"
+        },
+        {
+          "value": "review",
+          "label": "Review",
+          "fragment": "\n## Mode\nReview critically for correctness, regressions, security, and fit with existing conventions.\n"
+        },
+        {
+          "value": "debug",
+          "label": "Debug",
+          "fragment": "\n## Mode\nReproduce or isolate the failure, identify the root cause, then fix the cause rather than the symptom.\n"
+        },
+        {
+          "value": "handoff",
+          "label": "Handoff",
+          "fragment": "\n## Mode\nProduce a repository-aware handoff with exact current state, evidence, and next steps.\n"
+        }
+      ],
+      "default": "implement"
+    },
+    {
+      "key": "constraints",
+      "label": "Constraints",
+      "type": "chips",
+      "help": "Implementation constraints the agent must preserve.",
+      "fragment": "\n## Constraints\n{{items}}.\n",
+      "sort": 30,
+      "enabled": true,
+      "options": [
+        {
+          "value": "tests",
+          "label": "Tests",
+          "fragment": "write or update regression tests"
+        },
+        {
+          "value": "conventions",
+          "label": "Conventions",
+          "fragment": "follow existing project conventions"
+        },
+        {
+          "value": "security",
+          "label": "Security",
+          "fragment": "preserve security and authorization boundaries"
+        },
+        {
+          "value": "compatibility",
+          "label": "Compatibility",
+          "fragment": "avoid breaking existing API or data contracts"
+        },
+        {
+          "value": "performance",
+          "label": "Performance",
+          "fragment": "respect performance and resource budgets"
+        }
+      ],
+      "default": [
+        "tests",
+        "conventions"
+      ]
+    },
+    {
+      "key": "verification",
+      "label": "Verification",
+      "type": "text",
+      "help": "Commands, tests, or evidence required before completion.",
+      "fragment": "\n## Verification\n{{value}}\n",
+      "sort": 40,
+      "enabled": true,
+      "options": []
+    },
+    {
+      "key": "context",
+      "label": "Repository context",
+      "type": "text",
+      "help": "Relevant files, architecture, current diff, or constraints the agent must know.",
+      "fragment": "\n## Repository context\n{{value}}\n",
+      "sort": 50,
+      "enabled": true,
+      "options": []
+    }
+  ],
+  "templates": [
+    {
+      "key": "implement-task",
+      "name": "Implement task",
+      "description": "End-to-end implementation request with explicit constraints and verification.",
+      "skeleton": "Implement this change in the current repository.\n{{field:mode}}{{field:task}}{{field:context}}{{field:constraints}}{{field:verification}}\nBefore finishing, inspect the final diff, run the relevant verification, and report exact results.",
+      "values": {
+        "mode": "implement",
+        "constraints": [
+          "tests",
+          "conventions"
+        ]
+      },
+      "sort": 10,
+      "enabled": true
+    },
+    {
+      "key": "review-change",
+      "name": "Review change",
+      "description": "Critical review request focused on regressions and evidence.",
+      "skeleton": "Review the current change as a senior engineer.\n{{field:mode}}{{field:task}}{{field:context}}{{field:constraints}}\nPrioritize concrete correctness, security, data-loss, and regression findings. Cite exact files or behavior; do not invent issues.",
+      "values": {
+        "mode": "review",
+        "constraints": [
+          "security",
+          "compatibility"
+        ]
+      },
+      "sort": 20,
+      "enabled": true
+    },
+    {
+      "key": "debug-failure",
+      "name": "Debug failure",
+      "description": "Root-cause debugging request with reproduction evidence.",
+      "skeleton": "Debug this failure in the current repository.\n{{field:mode}}{{field:task}}{{field:context}}{{field:constraints}}{{field:verification}}\nFirst establish the failure mode and trace the actual code path. Fix the root cause, then prove it with a failing-then-passing regression check where practical.",
+      "values": {
+        "mode": "debug",
+        "constraints": [
+          "tests"
+        ]
+      },
+      "sort": 30,
+      "enabled": true
+    }
+  ]
+}

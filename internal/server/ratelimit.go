@@ -136,6 +136,12 @@ func (s *Server) rateLimitMiddleware(next http.Handler) http.Handler {
 		case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
 			lim = mutate
 		}
+		// §14: assemble is POST only because it carries a JSON document; it
+		// executes nothing and mutates nothing, so the catalog classifies it
+		// as read-tier despite the method.
+		if r.Method == http.MethodPost && r.URL.Path == "/api/prompt-builder/assemble" {
+			lim = read
+		}
 		if !lim.allow(clientIP(r, s.proxyTrust())) {
 			writeErr(w, 429, "rate_limited", "tier limit exceeded — try again shortly")
 			return

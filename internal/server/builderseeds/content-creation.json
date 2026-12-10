@@ -1,0 +1,199 @@
+{
+  "pack": "content-creation",
+  "seed_version": 1,
+  "fields": [
+    {
+      "key": "topic",
+      "label": "Topic",
+      "type": "text",
+      "help": "Subject, working title, or content goal.",
+      "fragment": "\n## Topic\n{{value}}\n",
+      "sort": 10,
+      "enabled": true,
+      "options": []
+    },
+    {
+      "key": "content_type",
+      "label": "Content type",
+      "type": "select",
+      "help": "Editorial artifact to produce.",
+      "fragment": "",
+      "sort": 20,
+      "enabled": true,
+      "options": [
+        {
+          "value": "guide",
+          "label": "Guide",
+          "fragment": "\n## Content type\nProduce a practical guide with clear sections and actionable detail.\n"
+        },
+        {
+          "value": "review",
+          "label": "Review",
+          "fragment": "\n## Content type\nProduce a balanced review with concrete evidence, trade-offs, and a clear recommendation.\n"
+        },
+        {
+          "value": "comparison",
+          "label": "Comparison",
+          "fragment": "\n## Content type\nCompare the options directly across criteria that matter to the audience.\n"
+        },
+        {
+          "value": "newsletter",
+          "label": "Newsletter",
+          "fragment": "\n## Content type\nProduce a concise newsletter item with a strong opening and useful links or next steps.\n"
+        }
+      ],
+      "default": "guide"
+    },
+    {
+      "key": "audience",
+      "label": "Audience",
+      "type": "text",
+      "help": "Reader expertise, context, needs, and constraints.",
+      "fragment": "\n## Audience\n{{value}}\n",
+      "sort": 30,
+      "enabled": true,
+      "options": []
+    },
+    {
+      "key": "tone",
+      "label": "Tone",
+      "type": "select",
+      "help": "Editorial tone.",
+      "fragment": "",
+      "sort": 40,
+      "enabled": true,
+      "options": [
+        {
+          "value": "warm",
+          "label": "Warm",
+          "fragment": "Write in a warm, approachable tone."
+        },
+        {
+          "value": "direct",
+          "label": "Direct",
+          "fragment": "Write in a direct, concise tone."
+        },
+        {
+          "value": "expert",
+          "label": "Expert",
+          "fragment": "Write with expert precision and concrete detail."
+        },
+        {
+          "value": "conversational",
+          "label": "Conversational",
+          "fragment": "Write naturally, as an experienced practitioner explaining the subject."
+        }
+      ],
+      "default": "conversational"
+    },
+    {
+      "key": "humanize",
+      "label": "Humanize",
+      "type": "select",
+      "help": "Degree of anti-generic, human-sounding editing.",
+      "fragment": "",
+      "sort": 50,
+      "enabled": true,
+      "options": [
+        {
+          "value": "off",
+          "label": "Off",
+          "fragment": ""
+        },
+        {
+          "value": "light",
+          "label": "Light",
+          "fragment": "Avoid obvious AI phrasing, generic filler, and repetitive transitions."
+        },
+        {
+          "value": "heavy",
+          "label": "Heavy",
+          "fragment": "Make the writing sound distinctly human: vary rhythm, use specific detail, and remove generic AI-sounding filler aggressively."
+        }
+      ],
+      "default": "light"
+    },
+    {
+      "key": "structure",
+      "label": "Structure",
+      "type": "chips",
+      "help": "Required structural elements.",
+      "fragment": "\n## Structure\n{{items}}.\n",
+      "sort": 60,
+      "enabled": true,
+      "options": [
+        {
+          "value": "hook",
+          "label": "Hook",
+          "fragment": "open with a specific hook"
+        },
+        {
+          "value": "faq",
+          "label": "FAQ",
+          "fragment": "include a concise FAQ"
+        },
+        {
+          "value": "takeaways",
+          "label": "Key takeaways",
+          "fragment": "include key takeaways"
+        },
+        {
+          "value": "internal-links",
+          "label": "Internal links",
+          "fragment": "include natural internal-link opportunities"
+        },
+        {
+          "value": "sources",
+          "label": "Sources",
+          "fragment": "cite credible sources where claims need support"
+        }
+      ],
+      "default": [
+        "hook",
+        "takeaways"
+      ]
+    },
+    {
+      "key": "length",
+      "label": "Target length",
+      "type": "number",
+      "help": "Approximate word count; omit when flexible.",
+      "fragment": "\n## Target length\nApproximately {{value}} words.\n",
+      "sort": 70,
+      "enabled": true,
+      "options": []
+    }
+  ],
+  "templates": [
+    {
+      "key": "article-brief",
+      "name": "Article brief",
+      "description": "Editorial brief for a complete article or guide.",
+      "skeleton": "Create the following content for Japa-style publishing.\n{{field:content_type}}{{field:topic}}{{field:audience}}{{field:structure}}{{field:length}}\n## Editorial direction\n{{field:tone}} {{field:humanize}}\nUse concrete detail and useful structure. Do not invent facts, sources, quotes, or links.",
+      "values": {
+        "content_type": "guide",
+        "tone": "conversational",
+        "humanize": "light",
+        "structure": [
+          "hook",
+          "takeaways"
+        ]
+      },
+      "sort": 10,
+      "enabled": true
+    },
+    {
+      "key": "repurpose-content",
+      "name": "Repurpose content",
+      "description": "Adapt source material into a new editorial format.",
+      "skeleton": "Repurpose the supplied source material into a new piece of content.\n{{field:content_type}}{{field:topic}}{{field:audience}}{{field:structure}}{{field:length}}\n## Editorial direction\n{{field:tone}} {{field:humanize}}\nPreserve factual meaning, remove duplication, and make the result useful on its own rather than a shallow rewrite.",
+      "values": {
+        "content_type": "newsletter",
+        "tone": "direct",
+        "humanize": "light"
+      },
+      "sort": 20,
+      "enabled": true
+    }
+  ]
+}

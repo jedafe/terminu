@@ -1,0 +1,227 @@
+package server
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"net/http"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/jedafe/terminu/internal/db/gen"
+)
+
+func TestBuilderSeedDocumentsValidate(t *testing.T) {
+	docs, err := loadBuilderSeedDocuments()
+	if err != nil {
+		t.Fatalf("load embedded seeds: %v", err)
+	}
+	if len(docs) != 4 {
+		t.Fatalf("seed pack count = %d", len(docs))
+	}
+	packs := map[string]bool{}
+	for _, doc := range docs {
+		packs[doc.Pack] = true
+		if doc.SeedVersion != 1 {
+			t.Fatalf("%s seed_version = %d", doc.Pack, doc.SeedVersion)
+		}
+		if len(doc.Fields) == 0 || len(doc.Templates) == 0 {
+			t.Fatalf("%s has %d fields/%d templates", doc.Pack, len(doc.Fields), len(doc.Templates))
+		}
+	}
+	for _, pack := range []string{"coding", "content-creation", "ops", "project-os-bootstrap"} {
+		if !packs[pack] {
+			t.Fatalf("missing seed pack %s", pack)
+		}
+	}
+}
+
+func TestSyncBuilderSeedsInstallsIdempotentlyAndPreservesDivergence(t *testing.T) {
+	ctx := context.Background()
+	f := newBuilderAPIFixture(t, true)
+	defer f.close()
+	if err := SyncBuilderSeeds(ctx, f.db); err != nil {
+		t.Fatalf("first sync: %v", err)
+	}
+	q := gen.New(f.db)
+	fields, err := q.ListBuilderFields(ctx)
+	if err != nil {
+		t.Fatalf("list fields: %v", err)
+	}
+	templates, err := q.ListBuilderTemplates(ctx)
+	if err != nil {
+		t.Fatalf("list templates: %v", err)
+	}
+	if len(fields) != 23 || len(templates) != 10 {
+		t.Fatalf("seed counts fields/templates = %d/%d", len(fields), len(templates))
+	}
+	for _, row := range fields {
+		if row.Origin != "seed" || row.SeedVersion != 1 || row.Enabled != 1 {
+			t.Fatalf("bad seeded field row: %+v", row)
+		}
+	}
+	if err := SyncBuilderSeeds(ctx, f.db); err != nil {
+		t.Fatalf("second sync: %v", err)
+	}
+	again, err := q.ListBuilderFields(ctx)
+	if err != nil {
+		t.Fatalf("list fields after second sync: %v", err)
+	}
+	if len(again) != len(fields) {
+		t.Fatalf("sync duplicated fields: %d then %d", len(fields), len(again))
+	}
+
+	// Admin mutation freezes a seed row; the next sync must not overwrite or
+	// re-enable it.
+	task, err := q.GetBuilderFieldByKey(ctx, gen.GetBuilderFieldByKeyParams{Pack: "coding", Key: "task"})
+	if err != nil {
+		t.Fatalf("get coding/task: %v", err)
+	}
+	if _, err := q.UpdateBuilderField(ctx, gen.UpdateBuilderFieldParams{
+		Label: "Operator task", Type: task.Type, Help: task.Help, OptionsJson: task.OptionsJson,
+		Fragment: "CUSTOM {{value}}", DefaultJson: task.DefaultJson, Sort: task.Sort,
+		Enabled: 0, ID: task.ID,
+	}); err != nil {
+		t.Fatalf("customize seed field: %v", err)
+	}
+	// An uncustomized seed row absent from the embedded document is disabled,
+	// not physically deleted.
+	if err := q.UpsertSeedBuilderField(ctx, gen.UpsertSeedBuilderFieldParams{
+		Pack: "retired", Key: "old", Label: "Old", Type: "text", Help: "", OptionsJson: "[]",
+		Fragment: "", DefaultJson: sql.NullString{}, Sort: 0, Enabled: 1, SeedVersion: 1,
+	}); err != nil {
+		t.Fatalf("insert retired seed row: %v", err)
+	}
+	if err := SyncBuilderSeeds(ctx, f.db); err != nil {
+		t.Fatalf("third sync: %v", err)
+	}
+	frozen, err := q.GetBuilderFieldByKey(ctx, gen.GetBuilderFieldByKeyParams{Pack: "coding", Key: "task"})
+	if err != nil {
+		t.Fatalf("get frozen field: %v", err)
+	}
+	if frozen.Label != "Operator task" || frozen.Fragment != "CUSTOM {{value}}" || frozen.Enabled != 0 || !frozen.CustomizedAt.Valid {
+		t.Fatalf("customized seed overwritten: %+v", frozen)
+	}
+	retired, err := q.GetBuilderFieldByKey(ctx, gen.GetBuilderFieldByKeyParams{Pack: "retired", Key: "old"})
+	if err != nil {
+		t.Fatalf("get retired row: %v", err)
+	}
+	if retired.Enabled != 0 || retired.CustomizedAt.Valid {
+		t.Fatalf("retired uncustomized row not disabled: %+v", retired)
+	}
+}
+
+func TestSyncBuilderSeedsDoesNotOverwriteCustomKeyOwner(t *testing.T) {
+	ctx := context.Background()
+	f := newBuilderAPIFixture(t, true)
+	defer f.close()
+	q := gen.New(f.db)
+	if _, err := q.CreateBuilderField(ctx, gen.CreateBuilderFieldParams{
+		Pack: "coding", Key: "task", Label: "Custom task", Type: "text", Help: "",
+		OptionsJson: "[]", Fragment: "custom {{value}}", DefaultJson: sql.NullString{},
+		Sort: 0, Enabled: 1, Origin: "custom", SeedVersion: 0,
+	}); err != nil {
+		t.Fatalf("create custom key owner: %v", err)
+	}
+	if err := SyncBuilderSeeds(ctx, f.db); err != nil {
+		t.Fatalf("sync: %v", err)
+	}
+	row, err := q.GetBuilderFieldByKey(ctx, gen.GetBuilderFieldByKeyParams{Pack: "coding", Key: "task"})
+	if err != nil {
+		t.Fatalf("get key owner: %v", err)
+	}
+	if row.Origin != "custom" || row.Label != "Custom task" || row.Fragment != "custom {{value}}" {
+		t.Fatalf("custom key owner overwritten: %+v", row)
+	}
+}
+
+func TestBuilderAssembleAPIExactDirectAndTemplateModes(t *testing.T) {
+	ctx := context.Background()
+	f := newBuilderAPIFixture(t, true)
+	defer f.close()
+	if err := SyncBuilderSeeds(ctx, f.db); err != nil {
+		t.Fatalf("sync seeds: %v", err)
+	}
+	operator := f.login("operator", "operator-pass")
+
+	res := builderRequest(t, f, http.MethodPost, "/api/prompt-builder/assemble", operator, `{
+		"pack":"coding",
+		"skeleton":"Do this.\n{{field:task}}{{field:constraints}}",
+		"values":{"task":"Fix the exact bug","constraints":["conventions","tests"]}
+	}`)
+	if res.status != http.StatusOK {
+		t.Fatalf("direct assemble = %d %s", res.status, res.body)
+	}
+	var direct struct {
+		Text string `json:"text"`
+	}
+	if err := json.Unmarshal(res.data, &direct); err != nil {
+		t.Fatalf("decode direct response: %v", err)
+	}
+	want := "Do this.\n\n## Task\nFix the exact bug\n\n## Constraints\nwrite or update regression tests, follow existing project conventions.\n"
+	if direct.Text != want {
+		t.Fatalf("direct text mismatch\nwant %q\n got %q", want, direct.Text)
+	}
+
+	q := gen.New(f.db)
+	tmpl, err := q.GetBuilderTemplateByKey(ctx, gen.GetBuilderTemplateByKeyParams{Pack: "coding", Key: "implement-task"})
+	if err != nil {
+		t.Fatalf("get seed template: %v", err)
+	}
+	res = builderRequest(t, f, http.MethodPost, "/api/prompt-builder/assemble", operator,
+		`{"template_id":`+strconv.FormatInt(tmpl.ID, 10)+`,"values":{"task":"Write the implementation","verification":"go test ./..."}}`)
+	if res.status != http.StatusOK {
+		t.Fatalf("template assemble = %d %s", res.status, res.body)
+	}
+	var out struct {
+		Text string `json:"text"`
+	}
+	if err := json.Unmarshal(res.data, &out); err != nil {
+		t.Fatalf("decode template response: %v", err)
+	}
+	if !strings.Contains(out.Text, "Write the implementation") || !strings.Contains(out.Text, "go test ./...") || !strings.Contains(out.Text, "Implement the change end-to-end") {
+		t.Fatalf("template output missing expected content: %q", out.Text)
+	}
+
+	var auditCount int
+	if err := f.db.QueryRow(`SELECT COUNT(1) FROM audit_log`).Scan(&auditCount); err != nil {
+		t.Fatalf("count audit rows: %v", err)
+	}
+	if auditCount != 0 {
+		t.Fatalf("non-executing assembly wrote %d audit rows", auditCount)
+	}
+}
+
+func TestBuilderAssembleAPIValidationAndGate(t *testing.T) {
+	enabled := newBuilderAPIFixture(t, true)
+	defer enabled.close()
+	if err := SyncBuilderSeeds(context.Background(), enabled.db); err != nil {
+		t.Fatalf("sync seeds: %v", err)
+	}
+	admin := enabled.login("admin", "admin-pass")
+	res := builderRequest(t, enabled, http.MethodPost, "/api/prompt-builder/assemble", admin,
+		`{"pack":"coding","skeleton":"{{field:missing}}","values":{}}`)
+	if res.status != http.StatusBadRequest || res.code != "builder_assembly_invalid" {
+		t.Fatalf("unknown reference = %d %s", res.status, res.body)
+	}
+	res = builderRequest(t, enabled, http.MethodPost, "/api/prompt-builder/assemble", admin,
+		`{"template_id":99999,"values":{}}`)
+	if res.status != http.StatusNotFound || res.code != "builder_template_not_found" {
+		t.Fatalf("unknown template = %d %s", res.status, res.body)
+	}
+	res = builderRequest(t, enabled, http.MethodPost, "/api/prompt-builder/assemble", admin,
+		`{"pack":"coding","skeleton":"{{field:task}}","values":{"task":null}}`)
+	if res.status != http.StatusBadRequest || res.code != "builder_assembly_invalid" {
+		t.Fatalf("null value = %d %s", res.status, res.body)
+	}
+
+	disabled := newBuilderAPIFixture(t, false)
+	defer disabled.close()
+	admin = disabled.login("admin", "admin-pass")
+	res = builderRequest(t, disabled, http.MethodPost, "/api/prompt-builder/assemble", admin,
+		`{"pack":"coding","skeleton":"{{field:task}}","values":{"task":"x"}}`)
+	if res.status != http.StatusNotFound || res.code != "not_found" {
+		t.Fatalf("disabled assemble = %d %s", res.status, res.body)
+	}
+}
