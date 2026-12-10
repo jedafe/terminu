@@ -42,7 +42,7 @@ func TestParseMCPConfigDocumentRedactsAndSelectsServers(t *testing.T) {
 		t.Fatalf("parse user fixture partial=%v err=%v", partial, err)
 	}
 	names := []string{entries[0].Name, entries[1].Name}
-	if len(entries) != 2 || names[0] != "global-tools" || names[1] != "project-tools" {
+	if len(entries) != 2 || names[0] != "project-tools" || names[1] != "global-tools" {
 		b, _ := json.Marshal(entries)
 		t.Fatalf("user entries = %s", b)
 	}

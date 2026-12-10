@@ -113,7 +113,7 @@ func parseMCPConfigDocument(body []byte, source, detail, cwd string) ([]builderS
 	if source == "user" && cwd != "" {
 		if project, ok := doc.Projects[cwd]; ok {
 			projectEntries, projectPartial := mcpEntriesFromServers(project.MCPServers, source, detail)
-			entries = append(entries, projectEntries...)
+			entries = append(projectEntries, entries...)
 			partial = partial || projectPartial
 		}
 	}
@@ -203,7 +203,7 @@ func (s *Server) builderSurface(w http.ResponseWriter, r *http.Request) {
 	}
 	if cwd != "" {
 		projectEntries, projectPartial := readMCPSurfaceConfig(filepath.Join(cwd, ".mcp.json"), "project", ".mcp.json", cwd, maxBytes)
-		entries = append(entries, projectEntries...)
+		entries = append(projectEntries, entries...)
 		partial = partial || projectPartial
 	}
 	home := s.sessionHome()
