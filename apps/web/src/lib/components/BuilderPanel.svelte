@@ -11,6 +11,7 @@
 
 	let schema = $state<BuilderSchema | null>(null);
 	let allFields = $state<BuilderField[]>([]);
+	let allTemplates = $state<BuilderTemplate[]>([]);
 	let surface = $state<BuilderSurface | null>(null);
 	let err = $state('');
 	let notice = $state('');
@@ -48,6 +49,7 @@
 			if (seq !== loadSeq) return;
 			schema = next;
 			void api.builderFields().then((rows) => (allFields = rows)).catch(() => {});
+			void api.builderTemplates().then((rows) => (allTemplates = rows)).catch(() => {});
 			const first = next.packs[0]?.pack ?? '';
 			if (!next.packs.some((p) => p.pack === packKey)) packKey = first;
 			for (const p of next.packs) if (openPacks[p.pack] === undefined) openPacks[p.pack] = true;
@@ -321,7 +323,7 @@
 				<button onclick={() => (addOpen = !addOpen)}>{addOpen ? 'hide' : 'add'} field</button>
 
 
-				{#each pack?.templates ?? [] as t}
+				{#each allTemplates.filter((t) => t.pack === pack?.pack) as t}
 					<div class="disabledrow"><span>template {t.key}</span><span><button onclick={() => void toggleTemplate(t)}>{t.enabled ? 'disable' : 'enable'}</button>{#if t.origin === 'custom'}<button onclick={() => void removeTemplate(t)}>delete</button>{/if}</span></div>
 				{/each}
 				{#each allFields.filter((f) => !f.enabled) as f}

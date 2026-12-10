@@ -86,6 +86,7 @@ export const api = {
 	// assembles locally; preview/copy bytes come only from the backend.
 	builderSchema: () => req<BuilderSchema>('/api/prompt-builder/schema'),
 	builderFields: () => req<BuilderField[]>('/api/prompt-builder/fields'),
+	builderTemplates: () => req<BuilderTemplate[]>('/api/prompt-builder/templates'),
 	assemblePrompt: (body: { template_id?: number; pack?: string; skeleton?: string; values: Record<string, unknown> }) =>
 		req<{ text: string }>('/api/prompt-builder/assemble', { method: 'POST', body: JSON.stringify(body) }),
 	builderSurface: (sessionId: string) =>
