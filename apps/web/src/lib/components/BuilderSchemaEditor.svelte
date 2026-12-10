@@ -190,7 +190,7 @@
 			{/each}
 			<button class="addopt" onclick={addOption}>add choice</button>
 		{/if}
-		<label class="check"><input type="checkbox" bind:checked={hasDefault} /> set a default value</label>
+		<div class="switchrow"><span>set a default value</span><button class="toggle" class:on={hasDefault} onclick={() => (hasDefault = !hasDefault)}>{hasDefault ? 'on' : 'off'}</button></div>
 		{#if hasDefault}
 			<div class="defaultbox">
 				{#if fieldType === 'select'}
@@ -212,13 +212,13 @@
 				{:else if fieldType === 'number'}
 					<label>default number<input type="number" inputmode="decimal" value={numberDefault} oninput={(e) => (numberDefault = e.currentTarget.value)} /></label>
 				{:else}
-					<label class="check"><input type="checkbox" bind:checked={toggleDefault} /> default is on</label>
+					<div class="switchrow"><span>default value</span><button class="toggle" class:on={toggleDefault} onclick={() => (toggleDefault = !toggleDefault)}>{toggleDefault ? 'on' : 'off'}</button></div>
 				{/if}
 			</div>
 		{/if}
 		<div class="grid2">
 			<label>display order<input type="number" bind:value={fieldSort} /></label>
-			<label class="check"><input type="checkbox" bind:checked={fieldEnabled} /> enabled</label>
+			<div class="switchrow"><span>enabled</span><button class="toggle" class:on={fieldEnabled} onclick={() => (fieldEnabled = !fieldEnabled)}>{fieldEnabled ? 'on' : 'off'}</button></div>
 		</div>
 	{:else}
 		<label>template name<input bind:value={templateName} /></label>
@@ -229,7 +229,7 @@
 		<div class="sehint">Turn on only the values this template should preset. Leave others off so field defaults or user input apply.</div>
 		{#each sortedPackFields as f}
 			<div class="presetrow">
-				<label class="check"><input type="checkbox" checked={presetOn[f.key] === true} onchange={(e) => (presetOn[f.key] = e.currentTarget.checked)} /> {f.label}</label>
+				<div class="presethead"><span>{f.label}</span><button class="toggle" class:on={presetOn[f.key] === true} onclick={() => (presetOn[f.key] = presetOn[f.key] !== true)}>{presetOn[f.key] === true ? 'included' : 'off'}</button></div>
 				{#if presetOn[f.key]}
 					{#if f.type === 'select'}
 						<select value={presetSelectValue(f)} onchange={(e) => setPreset(f, e.currentTarget.value)}>
@@ -259,7 +259,7 @@
 		{/each}
 		<div class="grid2">
 			<label>display order<input type="number" bind:value={templateSort} /></label>
-			<label class="check"><input type="checkbox" bind:checked={templateEnabled} /> enabled</label>
+			<div class="switchrow"><span>enabled</span><button class="toggle" class:on={templateEnabled} onclick={() => (templateEnabled = !templateEnabled)}>{templateEnabled ? 'on' : 'off'}</button></div>
 		</div>
 	{/if}
 
@@ -270,5 +270,5 @@
 </div>
 
 <style>
-	.seditor{margin-top:10px;padding:10px;border:1px solid #30486b;border-radius:10px;background:#0b1220}.sehead{display:flex;justify-content:space-between;gap:8px;margin-bottom:8px}.setitle{color:#e6f2ff}.semeta,.sehint{color:#7b8ca3;font-size:10px}.sehead button,.seactions button,.chip,.toggle{min-height:44px;border:1px solid #22304a;border-radius:8px;background:#0d1622;color:#c9d7e8;padding:7px 10px;font:inherit}.seditor label{display:flex;flex-direction:column;gap:4px;margin-top:8px;color:#8fa3bd;font-size:10px}.seditor input,.seditor textarea,.seditor select{box-sizing:border-box;width:100%;min-height:44px;border:1px solid #22304a;border-radius:8px;background:#0d1117;color:#d7e1f0;padding:9px;font:inherit}.seditor textarea{resize:vertical;line-height:1.35}.check{flex-direction:row !important;align-items:center;min-height:44px}.check input{width:20px !important;min-height:20px !important}.defaultbox,.presetrow{margin-top:8px;padding:8px;border:1px solid #172033;border-radius:8px}.selabel{margin-top:9px;color:#9fc4ff;font-size:11px}.chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}.chip.on,.toggle.on{border-color:#2b7fff;background:#102a4a;color:#e6f2ff}.grid2{display:grid;grid-template-columns:1fr 1fr;gap:8px}.optrow{display:grid;grid-template-columns:1fr 1fr 44px;gap:6px;margin-top:6px}.optrow button,.addopt{min-height:44px;border:1px solid #22304a;border-radius:8px;background:#0d1622;color:#c9d7e8;font:inherit}.addopt{width:100%;margin-top:6px}.clearbad{min-height:44px;margin-top:6px;border:1px solid #664422;border-radius:8px;background:#241b0d;color:#ffd28a;font:inherit}.seactions{display:flex;gap:8px;margin-top:10px}.seactions .primary{flex:1;background:#12395f;color:#e6f2ff}.seerr{margin-top:8px;padding:8px;border:1px solid #663;background:#241b0d;color:#ffd28a}
+	.seditor{margin-top:10px;padding:10px;border:1px solid #30486b;border-radius:10px;background:#0b1220}.sehead{display:flex;justify-content:space-between;gap:8px;margin-bottom:8px}.setitle{color:#e6f2ff}.semeta,.sehint{color:#7b8ca3;font-size:10px}.sehead button,.seactions button,.chip,.toggle{min-width:44px;min-height:44px;border:1px solid #22304a;border-radius:8px;background:#0d1622;color:#c9d7e8;padding:7px 10px;font:inherit}.seditor label{display:flex;flex-direction:column;gap:4px;margin-top:8px;color:#8fa3bd;font-size:10px}.seditor input,.seditor textarea,.seditor select{box-sizing:border-box;width:100%;min-height:44px;border:1px solid #22304a;border-radius:8px;background:#0d1117;color:#d7e1f0;padding:9px;font:inherit}.seditor textarea{resize:vertical;line-height:1.35}.switchrow,.presethead{display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:44px;margin-top:8px;color:#8fa3bd;font-size:10px}.presethead{margin-top:0}.presethead span{color:#d7e1f0;font-size:12px}.defaultbox,.presetrow{margin-top:8px;padding:8px;border:1px solid #172033;border-radius:8px}.selabel{margin-top:9px;color:#9fc4ff;font-size:11px}.chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}.chip.on,.toggle.on{border-color:#2b7fff;background:#102a4a;color:#e6f2ff}.grid2{display:grid;grid-template-columns:1fr 1fr;gap:8px}.optrow{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) 44px;gap:6px;margin-top:6px}.optrow button,.addopt{min-width:44px;min-height:44px;border:1px solid #22304a;border-radius:8px;background:#0d1622;color:#c9d7e8;font:inherit}.addopt{width:100%;margin-top:6px}.clearbad{min-width:44px;min-height:44px;margin-top:6px;border:1px solid #664422;border-radius:8px;background:#241b0d;color:#ffd28a;font:inherit}.seactions{display:flex;gap:8px;margin-top:10px}.seactions .primary{flex:1;background:#12395f;color:#e6f2ff}.seerr{margin-top:8px;padding:8px;border:1px solid #663;background:#241b0d;color:#ffd28a}
 </style>
