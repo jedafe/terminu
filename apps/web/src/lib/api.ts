@@ -473,6 +473,8 @@ export interface BuilderSurfaceEntry {
 	name: string;
 	source: string;
 	detail: string;
+	transport?: string;
+	executable?: string;
 }
 export interface BuilderSurface {
 	session_id: string;

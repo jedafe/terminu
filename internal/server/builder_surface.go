@@ -16,10 +16,12 @@ import (
 )
 
 type builderSurfaceEntry struct {
-	Kind   string `json:"kind"`
-	Name   string `json:"name"`
-	Source string `json:"source"`
-	Detail string `json:"detail,omitempty"`
+	Kind       string `json:"kind"`
+	Name       string `json:"name"`
+	Source     string `json:"source"`
+	Detail     string `json:"detail,omitempty"`
+	Transport  string `json:"transport,omitempty"`
+	Executable string `json:"executable,omitempty"`
 }
 
 type builderSurfaceOut struct {
@@ -49,12 +51,30 @@ func validSurfaceName(name string) bool {
 	return true
 }
 
-func validMCPServerObject(raw json.RawMessage) bool {
+func mcpServerShape(raw json.RawMessage) (transport, executable string, ok bool) {
 	var obj map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &obj); err != nil || obj == nil {
-		return false
+		return "", "", false
 	}
-	return true
+	for _, key := range []string{"type", "transport"} {
+		var v string
+		if raw, exists := obj[key]; exists && json.Unmarshal(raw, &v) == nil && validSurfaceName(v) {
+			transport = v
+			break
+		}
+	}
+	if transport == "" {
+		if _, exists := obj["url"]; exists {
+			transport = "http"
+		} else if _, exists := obj["command"]; exists {
+			transport = "stdio"
+		}
+	}
+	var command string
+	if raw, exists := obj["command"]; exists && json.Unmarshal(raw, &command) == nil && validSurfaceName(command) {
+		executable = filepath.Base(command)
+	}
+	return transport, executable, true
 }
 
 func mcpEntriesFromServers(servers map[string]json.RawMessage, source, detail string) ([]builderSurfaceEntry, bool) {
@@ -66,11 +86,12 @@ func mcpEntriesFromServers(servers map[string]json.RawMessage, source, detail st
 	}
 	sort.Strings(names)
 	for _, name := range names {
-		if !validSurfaceName(name) || !validMCPServerObject(servers[name]) {
+		transport, executable, valid := mcpServerShape(servers[name])
+		if !validSurfaceName(name) || !valid {
 			partial = true
 			continue
 		}
-		entries = append(entries, builderSurfaceEntry{Kind: "mcp_server", Name: name, Source: source, Detail: detail})
+		entries = append(entries, builderSurfaceEntry{Kind: "mcp_server", Name: name, Source: source, Detail: detail, Transport: transport, Executable: executable})
 	}
 	return entries, partial
 }

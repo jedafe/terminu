@@ -33,6 +33,9 @@
 	let fieldHelp = $state('');
 	let fieldFragment = $state('{{value}}');
 	let fieldOptions = $state('');
+	let editKind = $state<'field'|'template'|''>('');
+	let editID = $state(0);
+	let editText = $state('');
 	let asmTimer: ReturnType<typeof setTimeout> | undefined;
 	let assembleSeq = 0;
 	let loadSeq = 0;
@@ -218,6 +221,33 @@
 			err = e instanceof ApiError ? e.message : 'template delete failed';
 		}
 	}
+
+	function openEditor(kind: 'field' | 'template', row: BuilderField | BuilderTemplate) {
+		editKind = kind;
+		editID = row.id;
+		const src = row as unknown as Record<string, unknown>;
+		const keys = kind === 'field'
+			? ['label','type','help','options','fragment','default','sort','enabled']
+			: ['name','description','skeleton','values','sort','enabled'];
+		const editable: Record<string, unknown> = {};
+		for (const k of keys) editable[k] = src[k];
+		editText = JSON.stringify(editable, null, 2);
+	}
+	async function saveEditor() {
+		if (!editKind || !editID) return;
+		err = '';
+		try {
+			const body = JSON.parse(editText) as Record<string, unknown>;
+			if (editKind === 'field') await api.patchBuilderField(editID, body);
+			else await api.patchBuilderTemplate(editID, body);
+			editKind = '';
+			editID = 0;
+			notice = 'schema row updated';
+			await load();
+		} catch (e) {
+			err = e instanceof SyntaxError ? 'invalid JSON editor document' : e instanceof ApiError ? e.message : 'schema update failed';
+		}
+	}
 	let surfaceFor = '';
 	$effect(() => {
 		if (!sessionId || surfaceFor === sessionId) return;
@@ -257,7 +287,7 @@
 			{:else}
 				<div class="chips">
 					{#each surface.entries as e}
-						<button class="chip surface" title={`${e.kind} · ${e.source} · ${e.detail}`} onclick={() => insertSurface(e.name)}>{e.name}</button>
+						<button class="chip surface" title={`${e.kind} · ${e.source} · ${e.detail}${e.transport ? ` · ${e.transport}` : ``}${e.executable ? ` · ${e.executable}` : ``}`} onclick={() => insertSurface(e.name)}>{e.name}</button>
 					{/each}
 				</div>
 			{/if}
@@ -284,7 +314,7 @@
 					{#if p.pack !== packKey}<div class="smuted">composition uses the selected pack</div>{/if}
 					{#each p.fields as f}
 						<div class="field" class:inactive={p.pack !== packKey}>
-							<div class="flabel"><span>{f.label}</span>{#if isAdmin}<span class="fadmin"><button onclick={(e) => {e.stopPropagation(); void toggleField(f)}}>{f.enabled ? 'disable' : 'enable'}</button>{#if f.origin === 'custom'}<button onclick={(e) => {e.stopPropagation(); void removeField(f)}}>delete</button>{/if}</span>{/if}</div>
+							<div class="flabel"><span>{f.label}</span>{#if isAdmin}<span class="fadmin"><button onclick={(e) => {e.stopPropagation(); void toggleField(f)}}>{f.enabled ? 'disable' : 'enable'}</button>{#if f.origin === 'custom'}<button onclick={(e) => {e.stopPropagation(); void removeField(f)}}>delete</button>{/if}<button onclick={(e) => {e.stopPropagation(); openEditor('field', f)}}>edit</button></span>{/if}</div>
 							{#if f.help}<div class="fhelp">{f.help}</div>{/if}
 							{#if p.pack === packKey}
 								{#if f.type === 'select'}
@@ -323,8 +353,17 @@
 				<button onclick={() => (addOpen = !addOpen)}>{addOpen ? 'hide' : 'add'} field</button>
 
 
+
+				{#if editKind}
+					<div class="editorbox">
+						<div class="slabel">editing {editKind} #{editID} — JSON uses the backend CRUD representation</div>
+						<textarea rows="10" bind:value={editText}></textarea>
+						<button onclick={() => void saveEditor()}>save schema row</button>
+						<button onclick={() => (editKind = '')}>cancel</button>
+					</div>
+				{/if}
 				{#each allTemplates.filter((t) => t.pack === pack?.pack) as t}
-					<div class="disabledrow"><span>template {t.key}</span><span><button onclick={() => void toggleTemplate(t)}>{t.enabled ? 'disable' : 'enable'}</button>{#if t.origin === 'custom'}<button onclick={() => void removeTemplate(t)}>delete</button>{/if}</span></div>
+					<div class="disabledrow"><span>template {t.key}</span><span><button onclick={() => void toggleTemplate(t)}>{t.enabled ? 'disable' : 'enable'}</button>{#if t.origin === 'custom'}<button onclick={() => void removeTemplate(t)}>delete</button>{/if}<button onclick={() => openEditor('template', t)}>edit</button></span></div>
 				{/each}
 				{#each allFields.filter((f) => !f.enabled) as f}
 					<div class="disabledrow"><span>{f.pack}/{f.key} disabled</span><button onclick={() => void toggleField(f)}>enable</button></div>

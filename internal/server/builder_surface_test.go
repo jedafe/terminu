@@ -255,3 +255,21 @@ func TestBuilderSurfaceClaudeConfigIsToolScopedAndEmptyIsNotPartial(t *testing.T
 		t.Fatalf("empty shell surface marked partial: %+v", out)
 	}
 }
+
+func TestParseMCPConfigDocumentExtractsRedactedTransportShape(t *testing.T) {
+	entries, partial, err := parseMCPConfigDocument(mustReadFile(t, "testdata/mcp/project.mcp.json"), "project", ".mcp.json", t.TempDir())
+	if err != nil || !partial {
+		t.Fatalf("parse partial/err = %v/%v", partial, err)
+	}
+	byName := map[string]builderSurfaceEntry{}
+	for _, e := range entries {
+		byName[e.Name] = e
+	}
+	if byName["japa"].Transport != "stdio" || byName["japa"].Executable != "node" {
+		t.Fatalf("japa shape redaction/extraction: %+v", byName["japa"])
+	}
+	b, _ := json.Marshal(entries)
+	if strings.Contains(string(b), "server.js") || strings.Contains(string(b), "secret") || strings.Contains(string(b), "credential") {
+		t.Fatalf("shape leaked argv/env: %s", b)
+	}
+}
