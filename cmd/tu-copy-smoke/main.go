@@ -30,12 +30,14 @@ import (
 )
 
 type options struct {
-	baseURL  string
-	user     string
-	pass     string
-	chrome   string
-	timeout  time.Duration
-	viewport struct {
+	baseURL    string
+	user       string
+	pass       string
+	chrome     string
+	claudeBin  string
+	sessionCwd string
+	timeout    time.Duration
+	viewport   struct {
 		width  int
 		height int
 	}
@@ -54,12 +56,17 @@ func run() error {
 	flag.StringVar(&o.user, "user", "", "admin username")
 	flag.StringVar(&o.pass, "pass", "", "admin password")
 	flag.StringVar(&o.chrome, "chrome", "", "chrome/chromium binary (default: search PATH)")
+	flag.StringVar(&o.claudeBin, "claude-bin", "", "path of the fixture claude executable (tool binding is its basename)")
+	flag.StringVar(&o.sessionCwd, "session-cwd", "", "cwd for the fixture agent session (carries the project .mcp.json fixture)")
 	flag.DurationVar(&o.timeout, "timeout", 45*time.Second, "overall harness timeout")
 	flag.IntVar(&o.viewport.width, "width", 390, "emulated viewport width")
 	flag.IntVar(&o.viewport.height, "height", 844, "emulated viewport height")
 	flag.Parse()
 	if o.baseURL == "" || o.user == "" || o.pass == "" {
 		return errors.New("-url, -user, and -pass are required")
+	}
+	if o.claudeBin == "" || o.sessionCwd == "" {
+		return errors.New("-claude-bin and -session-cwd are required — the smoke drives a scoped agent session")
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), o.timeout)
@@ -116,7 +123,13 @@ func run() error {
 	// Multiline exactness probe: unicode, a blank line, shell-hostile bytes.
 	// No CR — textarea values normalize CRLF to LF per the HTML standard.
 	typed := "smoke task ünïcode ✓ — `backticks` \"quotes\"\n\nsecond paragraph ends here"
-	values[targetKey] = typed
+	// The surface chip insertion is part of the composition under test: the
+	// panel appends "\n" + chip name to the active text field, so the exact
+	// final value is deterministic and the backend assembly over it is the
+	// byte expectation for preview, clipboard, and paste alike.
+	chipName := "/smokeprobe"
+	fieldAfterInsert := typed + "\n" + chipName
+	values[targetKey] = fieldAfterInsert
 
 	expected, err := assemble(ctx, hc, base, cookie, tmpl.ID, values)
 	if err != nil {
@@ -124,6 +137,46 @@ func run() error {
 	}
 	if expected == "" {
 		return errors.New("backend assembly returned empty text; nothing meaningful to compare")
+	}
+	// Second-pack expectation for the pack-switch leg: fresh draft = field
+	// defaults merged under the first template's values, exactly the panel's
+	// own initialization.
+	if len(schema.Packs) < 2 {
+		return fmt.Errorf("schema has %d pack(s); pack switching needs at least two", len(schema.Packs))
+	}
+	pack2 := schema.Packs[1]
+	if len(pack2.Templates) == 0 || len(pack2.Fields) == 0 {
+		return fmt.Errorf("second pack %q is empty — cannot verify pack switching", pack2.Pack)
+	}
+	tmpl2 := pack2.Templates[0]
+	values2 := map[string]any{}
+	for _, f := range pack2.Fields {
+		if f.Default != nil {
+			values2[f.Key] = f.Default
+		}
+	}
+	for k, v := range tmpl2.Values {
+		values2[k] = v
+	}
+	expected2, err := assemble(ctx, hc, base, cookie, tmpl2.ID, values2)
+	if err != nil {
+		return fmt.Errorf("assemble second pack: %w", err)
+	}
+	if expected2 == expected {
+		return errors.New("both packs assemble to identical bytes — the pack-switch leg would be vacuous")
+	}
+
+	// Scoped-agent leg: bind a live fixture agent session so the builder
+	// opens with real surface awareness. The profile/launch round trips are
+	// the product's own brokered routes — nothing here seeds state behind
+	// the server's back.
+	profileID, err := createProfile(ctx, hc, base, cookie, "smoke-claude", []string{o.claudeBin})
+	if err != nil {
+		return fmt.Errorf("create fixture profile: %w", err)
+	}
+	agentSession, err := launchProfile(ctx, hc, base, cookie, profileID, o.sessionCwd)
+	if err != nil {
+		return fmt.Errorf("launch fixture agent: %w", err)
 	}
 
 	// --- browser: launch + CDP ------------------------------------------
@@ -221,6 +274,46 @@ func run() error {
 		return err
 	}
 
+	// Surface awareness leg: the scoped fixture agent must surface the seeded
+	// slash command and both MCP scopes, and credential-shaped config content
+	// must never reach the page. This is the end-to-end proof of the redaction
+	// boundary — the fixtures carry those values only in args/env/headers.
+	var awareness struct {
+		Slash     bool `json:"slash"`
+		MCPUser   bool `json:"mcpUser"`
+		MCPProj   bool `json:"mcpProj"`
+		Leak      bool `json:"leak"`
+		ChipCount int  `json:"chipCount"`
+	}
+	awarenessExpr := `(() => {
+		const t = document.body.textContent || '';
+		return {
+			slash: t.includes('/smokeprobe'),
+			mcpUser: t.includes('smoke-mcp'),
+			mcpProj: t.includes('smoke-project-mcp'),
+			leak: (document.documentElement.innerHTML || '').includes('credential-shaped-smoke-secret'),
+			chipCount: document.querySelectorAll('.bwrap .chip.surface').length
+		};
+	})()`
+	chipsReady := false
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if err := sess.evalJSON(ctx, awarenessExpr, false, &awareness); err == nil && awareness.ChipCount >= 3 {
+			chipsReady = true
+			break
+		}
+		time.Sleep(75 * time.Millisecond)
+	}
+	if !chipsReady {
+		return fmt.Errorf("surface chips never rendered for the scoped fixture agent session %s: %+v", agentSession, awareness)
+	}
+	if !awareness.Slash || !awareness.MCPUser || !awareness.MCPProj {
+		return fmt.Errorf("surface awareness incomplete — slash:%v user-mcp:%v project-mcp:%v", awareness.Slash, awareness.MCPUser, awareness.MCPProj)
+	}
+	if awareness.Leak {
+		return errors.New("credential-shaped fixture config content reached the page — redaction boundary broken end-to-end")
+	}
+
 	// Type into the target textarea with trusted input, then confirm the
 	// DOM value landed exactly before trusting the downstream comparison.
 	textareas := `.bwrap .packsec textarea`
@@ -241,6 +334,20 @@ func run() error {
 	valueExpr := fmt.Sprintf(`document.querySelectorAll(%s)[%d].value`, jsonString(textareas), targetIndex)
 	var got string
 	if err := sess.waitValue(ctx, valueExpr, typed, &got, "textarea value"); err != nil {
+		return err
+	}
+
+	// Insert the slash surface chip with a trusted click — the mobile
+	// composition flow under test includes chip insertion into the active
+	// text field, so the final field value must reflect it exactly.
+	chipExpr := fmt.Sprintf(`Array.from(document.querySelectorAll('.bwrap .chip.surface')).find(b => {
+		const s = b.querySelector('span');
+		return s && s.textContent === %s;
+	})`, jsonString(chipName))
+	if err := sess.clickElement(ctx, chipExpr, chipName+" chip"); err != nil {
+		return fmt.Errorf("insert surface chip: %w", err)
+	}
+	if err := sess.waitValue(ctx, valueExpr, fieldAfterInsert, &got, "textarea value after chip insert"); err != nil {
 		return err
 	}
 
@@ -279,8 +386,73 @@ func run() error {
 		return fmt.Errorf("clipboard bytes differ from preview bytes\npreview (%d bytes): %q\nclipboard (%d bytes): %q", len(preview), preview, len(clipboard), clipboard)
 	}
 
-	// Phone-width layout gates ride along: no horizontal overflow and the
-	// copy target meets the 44px touch line from the acceptance criteria.
+	// Paste round-trip: the operator's real flow continues past the clipboard
+	// into a local paste target. A probe textarea receives trusted Ctrl+V
+	// key events; the pasted bytes must be exact too.
+	var probeFocused bool
+	if err := sess.evalJSON(ctx, `(() => {
+		const old = document.getElementById('paste-probe');
+		if (old) old.remove();
+		const ta = document.createElement('textarea');
+		ta.id = 'paste-probe';
+		ta.style.cssText = 'position:fixed;left:-9999px;top:0';
+		document.body.appendChild(ta);
+		ta.focus();
+		return document.activeElement === ta;
+	})()`, false, &probeFocused); err != nil {
+		return fmt.Errorf("paste probe setup: %w", err)
+	}
+	if !probeFocused {
+		return errors.New("paste probe never received focus")
+	}
+	if err := sess.pasteKeys(ctx); err != nil {
+		return fmt.Errorf("paste keystrokes: %w", err)
+	}
+	var pasted string
+	if err := sess.waitValue(ctx, `document.getElementById('paste-probe').value`, expected, &pasted, "pasted bytes"); err != nil {
+		return err
+	}
+	if err := sess.evalJSON(ctx, `(() => { document.getElementById('paste-probe').remove(); return true; })()`, false, new(bool)); err != nil {
+		return fmt.Errorf("paste probe cleanup: %w", err)
+	}
+
+	// Control sweep: every visible interactive control in the panel must meet
+	// the 44px touch line and stay inside the phone-width viewport — the
+	// acceptance pass measured this by hand; it is now a hard regression.
+	type control struct {
+		Tag   string  `json:"tag"`
+		Cls   string  `json:"cls"`
+		Text  string  `json:"text"`
+		H     float64 `json:"h"`
+		Right float64 `json:"right"`
+	}
+	var controls []control
+	if err := sess.evalJSON(ctx, `(() => {
+		const out = [];
+		for (const el of document.querySelectorAll('.bwrap button, .bwrap select, .bwrap textarea, .bwrap input')) {
+			const r = el.getBoundingClientRect();
+			if (r.width === 0 || r.height === 0) continue;
+			const st = getComputedStyle(el);
+			if (st.display === 'none' || st.visibility === 'hidden') continue;
+			out.push({tag: el.tagName.toLowerCase(), cls: typeof el.className === 'string' ? el.className : '', text: (el.textContent || '').trim().slice(0, 24), h: r.height, right: r.right});
+		}
+		return out;
+	})()`, false, &controls); err != nil {
+		return fmt.Errorf("control sweep: %w", err)
+	}
+	if len(controls) < 10 {
+		return fmt.Errorf("control sweep found only %d controls — panel incompletely rendered", len(controls))
+	}
+	for _, c := range controls {
+		if c.H < 44 {
+			return fmt.Errorf("control %s.%s %q height %.1fpx is below the 44px touch line", c.Tag, c.Cls, c.Text, c.H)
+		}
+		if c.Right > float64(o.viewport.width)+0.5 {
+			return fmt.Errorf("control %s.%s %q overflows viewport: right edge %.1f > %d", c.Tag, c.Cls, c.Text, c.Right, o.viewport.width)
+		}
+	}
+
+	// Phone-width layout gate: no horizontal overflow at the document level.
 	var overflow bool
 	if err := sess.evalJSON(ctx, `document.documentElement.scrollWidth > document.documentElement.clientWidth`, false, &overflow); err != nil {
 		return fmt.Errorf("overflow probe: %w", err)
@@ -288,16 +460,35 @@ func run() error {
 	if overflow {
 		return fmt.Errorf("document overflows horizontally at %dpx viewport", o.viewport.width)
 	}
-	var copyHeight float64
-	if err := sess.evalJSON(ctx, `document.querySelector('.bwrap .copy').getBoundingClientRect().height`, false, &copyHeight); err != nil {
-		return fmt.Errorf("copy target probe: %w", err)
+
+	// Pack switching leg: change the workload pack through the same change
+	// event the select fires, then require the form to swap and the preview
+	// to become the second pack's exact backend bytes.
+	switchExpr := fmt.Sprintf(`(() => {
+		const sel = document.querySelector('.bwrap .picker select');
+		if (!sel) return 'missing';
+		sel.value = %s;
+		sel.dispatchEvent(new Event('change', {bubbles: true}));
+		return sel.value;
+	})()`, jsonString(pack2.Pack))
+	var switched string
+	if err := sess.waitValue(ctx, switchExpr, pack2.Pack, &switched, "pack select"); err != nil {
+		return err
 	}
-	if copyHeight < 44 {
-		return fmt.Errorf("copy target height %.1fpx is below the 44px touch line", copyHeight)
+	var preview2 string
+	if err := sess.waitValue(ctx, previewExpr, expected2, &preview2, "exact backend preview after pack switch"); err != nil {
+		return err
+	}
+	var overflowAfter bool
+	if err := sess.evalJSON(ctx, `document.documentElement.scrollWidth > document.documentElement.clientWidth`, false, &overflowAfter); err != nil {
+		return fmt.Errorf("post-switch overflow probe: %w", err)
+	}
+	if overflowAfter {
+		return fmt.Errorf("document overflows horizontally at %dpx viewport after pack switch", o.viewport.width)
 	}
 
-	fmt.Printf("copy_smoke viewport=%dx%d pack=%s template=%s typed_bytes=%d preview_bytes=%d clipboard_bytes=%d exact_match=true\n",
-		o.viewport.width, o.viewport.height, pack.Pack, tmpl.Key, len(typed), len(preview), len(clipboard))
+	fmt.Printf("copy_smoke viewport=%dx%d session=%s pack=%s template=%s typed_bytes=%d preview_bytes=%d clipboard_bytes=%d pasted_bytes=%d controls=%d pack_switch=%s exact_match=true\n",
+		o.viewport.width, o.viewport.height, agentSession, pack.Pack, tmpl.Key, len(typed), len(preview), len(clipboard), len(pasted), len(controls), pack2.Pack)
 	return nil
 }
 
@@ -403,7 +594,7 @@ func apiPost(ctx context.Context, hc *http.Client, base, cookie, path string, pa
 	if err != nil {
 		return err
 	}
-	if res.StatusCode != http.StatusOK {
+	if res.StatusCode < 200 || res.StatusCode >= 300 {
 		return fmt.Errorf("%s status %d: %s", path, res.StatusCode, truncate(body, 200))
 	}
 	var envelope struct {
@@ -420,6 +611,38 @@ func apiPost(ctx context.Context, hc *http.Client, base, cookie, path string, pa
 		return fmt.Errorf("%s decode data: %w", path, err)
 	}
 	return nil
+}
+
+func createProfile(ctx context.Context, hc *http.Client, base, cookie, name string, argv []string) (int64, error) {
+	var out struct {
+		ID int64 `json:"id"`
+	}
+	if err := apiPost(ctx, hc, base, cookie, "/api/agents/profiles", map[string]any{
+		"name": name, "argv": argv,
+	}, &out); err != nil {
+		return 0, err
+	}
+	if out.ID == 0 {
+		return 0, errors.New("profile creation returned no id")
+	}
+	return out.ID, nil
+}
+
+func launchProfile(ctx context.Context, hc *http.Client, base, cookie string, profileID int64, cwd string) (string, error) {
+	var out struct {
+		Session struct {
+			ID string `json:"id"`
+		} `json:"session"`
+	}
+	if err := apiPost(ctx, hc, base, cookie, "/api/agents/launch", map[string]any{
+		"profile_id": profileID, "cwd": cwd, "cols": 120, "rows": 30,
+	}, &out); err != nil {
+		return "", err
+	}
+	if out.Session.ID == "" {
+		return "", errors.New("launch returned no session id")
+	}
+	return out.Session.ID, nil
 }
 
 func fetchSchema(ctx context.Context, hc *http.Client, base, cookie string) (*schemaOut, error) {
@@ -791,13 +1014,20 @@ func (s *cdpSession) waitValue(ctx context.Context, expr string, want string, go
 // clickSelector resolves the selector's first match, computes its center in
 // viewport coordinates, and dispatches trusted mouse press/release events.
 func (s *cdpSession) clickSelector(ctx context.Context, selector string) error {
+	expr := fmt.Sprintf(`document.querySelector(%s)`, jsonString(selector))
+	return s.clickElement(ctx, expr, selector)
+}
+
+// clickElement is clickSelector for elements a CSS selector cannot express
+// (e.g. matching chip text): elemExpr must evaluate to the element or null.
+func (s *cdpSession) clickElement(ctx context.Context, elemExpr, label string) error {
 	rectExpr := fmt.Sprintf(`(() => {
-		const el = document.querySelector(%s);
+		const el = %s;
 		if (!el) return null;
 		el.scrollIntoView({block: 'center', behavior: 'instant'});
 		const r = el.getBoundingClientRect();
 		return {x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height};
-	})()`, jsonString(selector))
+	})()`, elemExpr)
 	var center struct {
 		X float64 `json:"x"`
 		Y float64 `json:"y"`
@@ -814,7 +1044,7 @@ func (s *cdpSession) clickSelector(ctx context.Context, selector string) error {
 			}
 		}
 		if time.Now().After(deadline) {
-			return fmt.Errorf("element %s never became visible", selector)
+			return fmt.Errorf("element %s never became visible", label)
 		}
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -850,6 +1080,20 @@ func (s *cdpSession) evalRaw(ctx context.Context, expr string, out *json.RawMess
 
 func (s *cdpSession) insertText(ctx context.Context, text string) error {
 	return s.call(ctx, "Input.insertText", map[string]any{"text": text}, nil)
+}
+
+// pasteKeys dispatches a trusted Ctrl+V chord — rawKeyDown/keyUp pairs with
+// the control modifier, the same shape real paste keystrokes arrive in.
+func (s *cdpSession) pasteKeys(ctx context.Context) error {
+	for _, ev := range []string{"rawKeyDown", "keyUp"} {
+		if err := s.call(ctx, "Input.dispatchKeyEvent", map[string]any{
+			"type": ev, "key": "v", "code": "KeyV",
+			"windowsVirtualKeyCode": 86, "modifiers": 2,
+		}, nil); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // --- small helpers ---------------------------------------------------------

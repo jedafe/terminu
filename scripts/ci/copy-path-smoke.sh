@@ -41,7 +41,32 @@ done
 [[ -n "$PORT" ]] || { echo "could not find a free loopback port" >&2; exit 1; }
 
 # HOME is isolated so passive MCP/slash awareness never reads the operator's
-# real dotfiles — the smoke must be deterministic across machines.
+# real dotfiles — the smoke must be deterministic across machines. The
+# isolated home is instead seeded with fixture awareness evidence: a fake
+# `claude` executable (the launch-profile tool binding keys off the argv[0]
+# basename), a user-scope slash command, and MCP configs carrying
+# credential-shaped values that must never reach the page. This is what lets
+# the smoke exercise the scoped builder surface — chip insertion included —
+# end to end.
+mkdir -p "$TMP/bin" "$TMP/home/.claude/commands" "$TMP/proj"
+cat >"$TMP/bin/claude" <<'EOF'
+#!/bin/sh
+# Fixture agent: bind the tool name, stay alive, do nothing.
+exec sleep 300
+EOF
+chmod +x "$TMP/bin/claude"
+cat >"$TMP/home/.claude/commands/smokeprobe.md" <<'EOF'
+# smokeprobe
+
+Fixture slash command for the copy-path smoke.
+EOF
+cat >"$TMP/home/.claude.json" <<'EOF'
+{"mcpServers":{"smoke-mcp":{"command":"smokebin","args":["--token","credential-shaped-smoke-secret"],"env":{"SMOKE_KEY":"credential-shaped-smoke-secret"}}}}
+EOF
+cat >"$TMP/proj/.mcp.json" <<'EOF'
+{"mcpServers":{"smoke-project-mcp":{"type":"http","url":"https://smoke.invalid/mcp","headers":{"Authorization":"Bearer credential-shaped-smoke-secret"}}}}
+EOF
+
 env \
 	HOME="$TMP/home" \
 	TU_SESSION_SECRET=ci-copy-smoke-session-secret \
@@ -75,7 +100,9 @@ fi
 if ! "$SMOKE_BIN" \
 	-url "http://127.0.0.1:$PORT" \
 	-user ci-admin \
-	-pass ci-copy-smoke-password; then
+	-pass ci-copy-smoke-password \
+	-claude-bin "$TMP/bin/claude" \
+	-session-cwd "$TMP/proj"; then
 	echo "--- server log ---" >&2
 	cat "$TMP/server.log" >&2 || true
 	exit 1

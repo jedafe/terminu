@@ -296,6 +296,17 @@ func (s *Server) builderSurface(w http.ResponseWriter, r *http.Request) {
 		s.internalErr(w, err)
 		return
 	}
+	// Awareness is local-filesystem inference only. A non-local target's cwd
+	// and home live on another machine, so reading the daemon's filesystem at
+	// the same paths would fabricate remote truth. Until a deliberate remote
+	// awareness design exists, non-local targets get honest empty/partial
+	// awareness — no entries, no tool claim, and no local config reads at all.
+	if row.TargetKind != "" && row.TargetKind != "local" {
+		writeJSON(w, http.StatusOK, builderSurfaceOut{
+			Enabled: true, SessionID: id, Entries: []builderSurfaceEntry{}, Partial: true,
+		})
+		return
+	}
 	cwd := row.Cwd
 	tool := row.Tool
 	if s.mgr != nil {

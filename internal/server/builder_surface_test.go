@@ -185,6 +185,68 @@ func mustReadFile(t *testing.T, path string) []byte {
 	return b
 }
 
+func TestBuilderSurfaceUnsupportedTargetReadsNothing(t *testing.T) {
+	ctx := context.Background()
+	f := newBuilderAPIFixture(t, true)
+	defer f.close()
+	q := gen.New(f.db)
+
+	// Poison-pill fixtures: the session's cwd carries a project MCP config and
+	// the user home carries a Claude config with slash commands. If the daemon
+	// read its own filesystem at the remote session's paths, entries would
+	// appear — for a non-local target the surface must stay empty/partial no
+	// matter what those paths contain.
+	cwd := t.TempDir()
+	if err := os.WriteFile(filepath.Join(cwd, ".mcp.json"), mustReadFile(t, "testdata/mcp/project.mcp.json"), 0o600); err != nil {
+		t.Fatalf("write project config: %v", err)
+	}
+	userConfig := strings.ReplaceAll(string(mustReadFile(t, "testdata/mcp/user.claude.json")), "/work/project", cwd)
+	if err := os.MkdirAll(f.home, 0o700); err != nil {
+		t.Fatalf("mkdir home: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(f.home, ".claude.json"), []byte(userConfig), 0o600); err != nil {
+		t.Fatalf("write user config: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(f.home, ".claude", "commands"), 0o700); err != nil {
+		t.Fatalf("mkdir commands: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(f.home, ".claude", "commands", "review.md"), []byte("# review\n"), 0o600); err != nil {
+		t.Fatalf("write command: %v", err)
+	}
+
+	// The guard is kind-generic: ssh is the Phase-06 kind, docker stands in
+	// for any future non-local target. Neither may inherit local truth.
+	for _, kind := range []string{"ssh", "docker"} {
+		id := "s_remote_" + kind
+		if err := q.CreateSession(ctx, gen.CreateSessionParams{
+			ID: id, Name: "remote", TargetKind: kind, TargetID: "some-host", Cwd: cwd,
+			Shell: "/bin/sh", State: "working", Cols: 80, Rows: 24, Tool: "claude", Argv: "[]",
+		}); err != nil {
+			t.Fatalf("create %s session: %v", kind, err)
+		}
+	}
+	operator := f.login("operator", "operator-pass")
+	for _, kind := range []string{"ssh", "docker"} {
+		id := "s_remote_" + kind
+		res := builderRequest(t, f, http.MethodGet, "/api/prompt-builder/surface/"+id, operator, "")
+		if res.status != http.StatusOK {
+			t.Fatalf("%s surface = %d %s", kind, res.status, res.body)
+		}
+		var out builderSurfaceOut
+		if err := json.Unmarshal(res.data, &out); err != nil {
+			t.Fatalf("decode %s surface: %v", kind, err)
+		}
+		if !out.Enabled || !out.Partial || len(out.Entries) != 0 || out.Tool != "" {
+			t.Fatalf("%s surface must be empty/partial with no tool claim: %+v", kind, out)
+		}
+		for _, poison := range []string{"japa", "filesystem", "global-tools", "review", "credential-shaped-secret"} {
+			if strings.Contains(res.body, poison) {
+				t.Fatalf("%s surface read local filesystem truth for a remote target: %s", kind, res.body)
+			}
+		}
+	}
+}
+
 func TestBuilderSurfaceAwarenessAgentConventions(t *testing.T) {
 	home := t.TempDir()
 	cases := []struct {
