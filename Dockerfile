@@ -24,6 +24,11 @@ RUN CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o /out/terminu-server ./c
 # util-linux ships nsenter — required for TU_LOCAL_TARGET_MODE=nsenter
 # (ADR-006 host-access path; needs privileged + pid:host at runtime).
 FROM debian:bookworm-slim
+# GHCR auto-links pushed packages to this repository through the OCI source
+# label; the link is what grants the release workflow's GITHUB_TOKEN write
+# access to the package. Required before the first push of any new package
+# name — asserted in scripts/ci/container-smoke.sh.
+LABEL org.opencontainers.image.source="https://github.com/jedafe/terminu"
 RUN apt-get update \
     && apt-get install -y --no-install-recommends util-linux ca-certificates \
     && rm -rf /var/lib/apt/lists/* \

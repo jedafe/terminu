@@ -15,6 +15,12 @@ CLIENT_BIN="$(realpath "$2")"
 command -v docker >/dev/null || { echo "docker is required" >&2; exit 2; }
 command -v curl >/dev/null || { echo "curl is required" >&2; exit 2; }
 
+source_label="$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.source"}}' "$IMAGE" 2>/dev/null || true)"
+if [[ "$source_label" != "https://github.com/jedafe/terminu" ]]; then
+	echo "image org.opencontainers.image.source label is missing or wrong: '$source_label'" >&2
+	exit 1
+fi
+
 TMP="$(mktemp -d)"
 CID=""
 cleanup() {
