@@ -471,37 +471,34 @@
 		{#if template?.description}<div class="tdesc">{template.description}</div>{/if}
 		{#if pack && !template}<div class="bempty">no enabled template in this pack — create or enable one below</div>{/if}
 
-		{#each schema.packs as p}
+		{#if pack}
 			<section class="packsec">
-				<button class="sechead" aria-expanded={openPacks[p.pack] === true} onclick={() => (openPacks[p.pack] = !openPacks[p.pack])}>{openPacks[p.pack] ? '▾' : '▸'} {p.pack}</button>
-				{#if openPacks[p.pack]}
-					{#if p.pack !== packKey}<div class="smuted">composition uses the selected pack</div>{/if}
-					{#each p.fields as f}
-						<div class="field" class:inactive={p.pack !== packKey}>
+				<button class="sechead" aria-expanded={openPacks[pack.pack] === true} onclick={() => (openPacks[pack.pack] = !openPacks[pack.pack])}>{openPacks[pack.pack] ? '▾' : '▸'} {pack.pack}</button>
+				{#if openPacks[pack.pack]}
+					{#each pack.fields as f}
+						<div class="field">
 							<div class="flabel"><span>{f.label}</span>{#if isAdmin}<span class="fadmin"><button disabled={adminBusy} onclick={(e) => {e.stopPropagation(); void toggleField(f)}}>{f.enabled ? 'disable' : 'enable'}</button>{#if f.origin === 'custom'}<button disabled={adminBusy} onclick={(e) => {e.stopPropagation(); requestDelete({kind:'field',row:f})}}>delete</button>{/if}<button onclick={(e) => {e.stopPropagation(); openEditor('field', f)}}>edit</button></span>{/if}</div>
 							{#if f.help}<div class="fhelp">{f.help}</div>{/if}
-							{#if p.pack === packKey}
-								{#if f.type === 'select'}
-									<div class="chips">
-										{#each f.options as o}<button class="chip" aria-pressed={values[f.key] === o.value} class:on={values[f.key] === o.value} onclick={() => setVal(f, values[f.key] === o.value ? '' : o.value)}>{o.label}</button>{/each}
-									</div>
-								{:else if f.type === 'chips'}
-									<div class="chips">
-										{#each f.options as o}<button class="chip" aria-pressed={Array.isArray(values[f.key]) && (values[f.key] as string[]).includes(o.value)} class:on={Array.isArray(values[f.key]) && (values[f.key] as string[]).includes(o.value)} onclick={() => toggleChip(f, o.value)}>{o.label}</button>{/each}
-									</div>
-								{:else if f.type === 'text'}
-									<textarea rows={/(long|detail|context|notes|prompt)/i.test(`${f.label} ${f.help}`) ? 4 : 2} onfocus={() => (activeField = f.key)} value={typeof values[f.key] === 'string' ? (values[f.key] as string) : ''} oninput={(e) => setVal(f, e.currentTarget.value)}></textarea>
-								{:else if f.type === 'number'}
-									<input inputmode="decimal" type="number" onfocus={() => (activeField = f.key)} value={typeof values[f.key] === 'number' ? (values[f.key] as number) : ''} oninput={(e) => setVal(f, e.currentTarget.value === '' ? '' : Number(e.currentTarget.value))} />
-								{:else if f.type === 'toggle'}
-									<button class="toggle" aria-pressed={values[f.key] === true} class:on={values[f.key] === true} onclick={() => setVal(f, values[f.key] !== true)}>{values[f.key] === true ? 'on' : 'off'}</button>
-								{/if}
+							{#if f.type === 'select'}
+								<div class="chips">
+									{#each f.options as o}<button class="chip" aria-pressed={values[f.key] === o.value} class:on={values[f.key] === o.value} onclick={() => setVal(f, values[f.key] === o.value ? '' : o.value)}>{o.label}</button>{/each}
+								</div>
+							{:else if f.type === 'chips'}
+								<div class="chips">
+									{#each f.options as o}<button class="chip" aria-pressed={Array.isArray(values[f.key]) && (values[f.key] as string[]).includes(o.value)} class:on={Array.isArray(values[f.key]) && (values[f.key] as string[]).includes(o.value)} onclick={() => toggleChip(f, o.value)}>{o.label}</button>{/each}
+								</div>
+							{:else if f.type === 'text'}
+								<textarea rows={/(long|detail|context|notes|prompt)/i.test(`${f.label} ${f.help}`) ? 4 : 2} onfocus={() => (activeField = f.key)} value={typeof values[f.key] === 'string' ? (values[f.key] as string) : ''} oninput={(e) => setVal(f, e.currentTarget.value)}></textarea>
+							{:else if f.type === 'number'}
+								<input inputmode="decimal" type="number" onfocus={() => (activeField = f.key)} value={typeof values[f.key] === 'number' ? (values[f.key] as number) : ''} oninput={(e) => setVal(f, e.currentTarget.value === '' ? '' : Number(e.currentTarget.value))} />
+							{:else if f.type === 'toggle'}
+								<button class="toggle" aria-pressed={values[f.key] === true} class:on={values[f.key] === true} onclick={() => setVal(f, values[f.key] !== true)}>{values[f.key] === true ? 'on' : 'off'}</button>
 							{/if}
 						</div>
 					{/each}
 				{/if}
 			</section>
-		{/each}
+		{/if}
 
 		<div class="previewhead">exact prompt preview {assembling ? '…' : ''}</div>
 		<pre class="preview">{preview}</pre>
@@ -585,5 +582,5 @@
 
 <style>
 	.bwrap{flex:1;min-height:0;overflow-y:auto;overscroll-behavior:contain;padding:10px 12px 18px;color:#d7e1f0;font:13px ui-monospace,monospace}
-	.bhead{display:flex;align-items:start;gap:8px}.btitle{font-size:14px;color:#e6f2ff}.bsub,.smuted,.fhelp,.tdesc,.adminintro{color:#7b8ca3;font-size:11px;line-height:1.35}.bx{margin-left:auto;min-width:44px;min-height:44px;border:0;background:transparent;color:#4a5568}.berr{margin:6px 0;padding:8px;border:1px solid #663;background:#241b0d;color:#ffd28a}.bnote{margin:6px 0;color:#83e0aa}.bempty{padding:28px 8px;color:#7b8ca3}.surf,.packsec,.previewhead{margin-top:10px}.slabel{font-size:11px;color:#9fc4ff;margin:10px 0 6px;font-weight:600}.surfhead{display:flex;align-items:center;justify-content:space-between;gap:8px}.surfrefresh{min-width:44px;min-height:44px;border:1px solid #22304a;border-radius:8px;background:#0d1622;color:#c9d7e8;font:inherit}.chips{display:flex;flex-wrap:wrap;gap:6px}.chip,.copy,.toggle,.adminbox button,.fadmin button{min-width:44px;min-height:44px;border:1px solid #22304a;border-radius:8px;background:#0d1622;color:#c9d7e8;padding:7px 10px;font:inherit}.chip.on,.toggle.on{border-color:#2b7fff;background:#102a4a;color:#e6f2ff}.chip.surface{display:flex;flex-direction:column;align-items:flex-start;gap:1px;border-style:dashed;color:#9bd5ff}.chip.surface small{font-size:9px;color:#7da2c2}.picker{display:grid;grid-template-columns:1fr;gap:8px;margin-top:12px}.picker label,.adminbox label{display:flex;flex-direction:column;gap:4px;color:#9aabc2;font-size:11px}select,input,textarea{box-sizing:border-box;width:100%;min-height:44px;border:1px solid #22304a;border-radius:8px;background:#0d1117;color:#d7e1f0;padding:9px;font:inherit}textarea{resize:vertical;line-height:1.35}.sechead{width:100%;min-height:44px;text-align:left;border:0;background:transparent;color:#9fc4ff;font:inherit}.field{border-top:1px solid #172033;padding:9px 0}.field.inactive{opacity:.55}.flabel{display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px;color:#d7e1f0;margin-bottom:5px}.flabel>span:first-child{min-width:0;overflow-wrap:anywhere}.fadmin{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:3px}.fadmin button{min-height:44px;padding:2px 9px;font-size:12px}.preview{white-space:pre-wrap;word-break:break-word;min-height:130px;max-height:36vh;overflow:auto;margin:7px 0;padding:10px;border:1px solid #22304a;border-radius:8px;background:#090d13;color:#e6f2ff;line-height:1.4}.delivery{font-size:10px;color:#7b8ca3;margin:-3px 0 6px}.copy{width:100%;color:#e6f2ff;background:#12395f}.copy:disabled{opacity:.45}.adminbox{margin-top:12px;border:1px solid #22304a;border-radius:10px;background:#0a101a;padding:8px}.adminbox summary{min-height:44px;color:#d0a24a;font-size:13px;font-weight:600}.adminactions{display:grid;grid-template-columns:1fr 1fr;gap:6px}.adminbox>*{margin-top:8px}.disabledrow{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;color:#8fa3bd}.disabledrow>span:first-child{flex:1 1 120px;min-width:0;overflow-wrap:anywhere}.disabledrow>span:last-child{display:flex;flex-wrap:wrap;gap:3px}.disabledrow button{min-height:44px}.confirmdelete{display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:6px;align-items:center;padding:8px;border:1px solid #664422;border-radius:8px;background:#241b0d;color:#ffd28a}.confirmdelete span{min-width:0;overflow-wrap:anywhere}@media(max-width:560px){.confirmdelete{grid-template-columns:1fr 1fr}.confirmdelete span{grid-column:1/-1}}.adminbox button:disabled,.fadmin button:disabled{opacity:.45}
+	.bhead{display:flex;align-items:start;gap:8px}.btitle{font-size:14px;color:#e6f2ff}.bsub,.smuted,.fhelp,.tdesc,.adminintro{color:#7b8ca3;font-size:11px;line-height:1.35}.bx{margin-left:auto;min-width:44px;min-height:44px;border:0;background:transparent;color:#4a5568}.berr{margin:6px 0;padding:8px;border:1px solid #663;background:#241b0d;color:#ffd28a}.bnote{margin:6px 0;color:#83e0aa}.bempty{padding:28px 8px;color:#7b8ca3}.surf,.packsec,.previewhead{margin-top:10px}.slabel{font-size:11px;color:#9fc4ff;margin:10px 0 6px;font-weight:600}.surfhead{display:flex;align-items:center;justify-content:space-between;gap:8px}.surfrefresh{min-width:44px;min-height:44px;border:1px solid #22304a;border-radius:8px;background:#0d1622;color:#c9d7e8;font:inherit}.chips{display:flex;flex-wrap:wrap;gap:6px}.chip,.copy,.toggle,.adminbox button,.fadmin button{min-width:44px;min-height:44px;border:1px solid #22304a;border-radius:8px;background:#0d1622;color:#c9d7e8;padding:7px 10px;font:inherit}.chip.on,.toggle.on{border-color:#2b7fff;background:#102a4a;color:#e6f2ff}.chip.surface{display:flex;flex-direction:column;align-items:flex-start;gap:1px;border-style:dashed;color:#9bd5ff}.chip.surface small{font-size:9px;color:#7da2c2}.picker{display:grid;grid-template-columns:1fr;gap:8px;margin-top:12px}.picker label,.adminbox label{display:flex;flex-direction:column;gap:4px;color:#9aabc2;font-size:11px}select,input,textarea{box-sizing:border-box;width:100%;min-height:44px;border:1px solid #22304a;border-radius:8px;background:#0d1117;color:#d7e1f0;padding:9px;font:inherit}textarea{resize:vertical;line-height:1.35}.sechead{width:100%;min-height:44px;text-align:left;border:0;background:transparent;color:#9fc4ff;font:inherit}.field{border-top:1px solid #172033;padding:9px 0}.flabel{display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px;color:#d7e1f0;margin-bottom:5px}.flabel>span:first-child{min-width:0;overflow-wrap:anywhere}.fadmin{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:3px}.fadmin button{min-height:44px;padding:2px 9px;font-size:12px}.preview{white-space:pre-wrap;word-break:break-word;min-height:130px;max-height:36vh;overflow:auto;margin:7px 0;padding:10px;border:1px solid #22304a;border-radius:8px;background:#090d13;color:#e6f2ff;line-height:1.4}.delivery{font-size:10px;color:#7b8ca3;margin:-3px 0 6px}.copy{width:100%;color:#e6f2ff;background:#12395f}.copy:disabled{opacity:.45}.adminbox{margin-top:12px;border:1px solid #22304a;border-radius:10px;background:#0a101a;padding:8px}.adminbox summary{min-height:44px;color:#d0a24a;font-size:13px;font-weight:600}.adminactions{display:grid;grid-template-columns:1fr 1fr;gap:6px}.adminbox>*{margin-top:8px}.disabledrow{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;color:#8fa3bd}.disabledrow>span:first-child{flex:1 1 120px;min-width:0;overflow-wrap:anywhere}.disabledrow>span:last-child{display:flex;flex-wrap:wrap;gap:3px}.disabledrow button{min-height:44px}.confirmdelete{display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:6px;align-items:center;padding:8px;border:1px solid #664422;border-radius:8px;background:#241b0d;color:#ffd28a}.confirmdelete span{min-width:0;overflow-wrap:anywhere}@media(max-width:560px){.confirmdelete{grid-template-columns:1fr 1fr}.confirmdelete span{grid-column:1/-1}}.adminbox button:disabled,.fadmin button:disabled{opacity:.45}
 </style>
