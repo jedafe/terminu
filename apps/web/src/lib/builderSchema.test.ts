@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { buildTemplateValues, duplicateChoiceValues, invalidChoiceDefaults, mergeDraftValues, normalizeChoiceDraft, uniqueTemplateKey } from './builderSchema';
+import { buildTemplateValues, duplicateChoiceValues, invalidChoiceDefaults, mergeDraftValues, normalizeChoiceDraft, parseBuilderNumberInput, uniqueTemplateKey } from './builderSchema';
 import type { BuilderField } from './api';
 
 test('choice normalization preserves significant fragments', () => {
@@ -42,4 +42,15 @@ test('draft merging retains only keys for fields that still exist', () => {
 
 test('template copy keys are unique', () => {
 	expect(uniqueTemplateKey(['a-copy', 'a-copy-2'], 'a-copy')).toBe('a-copy-3');
+});
+
+test('browser number input rejects precision loss instead of silently rounding', () => {
+	expect(parseBuilderNumberInput('2.5')).toBe(2.5);
+	expect(parseBuilderNumberInput('1e3')).toBe(1000);
+	expect(parseBuilderNumberInput('1.2300000000000000')).toBe(1.23);
+	expect(parseBuilderNumberInput('')).toBe('');
+	expect(() => parseBuilderNumberInput('9007199254740993')).toThrow('too many significant digits');
+	expect(() => parseBuilderNumberInput('0.1234567890123456')).toThrow('too many significant digits');
+	expect(() => parseBuilderNumberInput('0x10')).toThrow('finite decimal');
+	expect(() => parseBuilderNumberInput('1e999')).toThrow('finite decimal');
 });

@@ -472,3 +472,45 @@ func TestBuilderSchemaDisabledProjection(t *testing.T) {
 		t.Fatalf("disabled schema status=%d body=%s", rr.status, rr.body)
 	}
 }
+
+func TestCanonicalDefaultPreservesExactNumberAndBoundsExpansion(t *testing.T) {
+	def, err := canonicalDefault(json.RawMessage(`1e3`), "number", nil)
+	if err != nil {
+		t.Fatalf("canonical exponent default: %v", err)
+	}
+	if !def.Valid || def.String != "1000" {
+		t.Fatalf("canonical exponent default = %+v", def)
+	}
+	def, err = canonicalDefault(json.RawMessage(`9007199254740993`), "number", nil)
+	if err != nil {
+		t.Fatalf("high-precision default: %v", err)
+	}
+	if !def.Valid || def.String != "9007199254740993" {
+		t.Fatalf("high-precision default = %+v", def)
+	}
+	if _, err := canonicalDefault(json.RawMessage(`1e999`), "number", nil); err == nil {
+		t.Fatal("oversize expanded number default accepted")
+	}
+}
+
+func TestValidateBuilderTemplateCanonicalizesExactNumbers(t *testing.T) {
+	d := builderTemplateData{
+		Pack: "coding", Key: "numbers", Name: "Numbers", Skeleton: "{{field:count}}", Enabled: true,
+		Values: map[string]any{"count": json.Number("1e3"), "precise": json.Number("9007199254740993")},
+	}
+	valuesJSON, err := validateBuilderTemplate(&d)
+	if err != nil {
+		t.Fatalf("validate numeric template values: %v", err)
+	}
+	var values map[string]json.Number
+	if err := json.Unmarshal([]byte(valuesJSON), &values); err != nil {
+		t.Fatalf("decode canonical values: %v", err)
+	}
+	if values["count"].String() != "1000" || values["precise"].String() != "9007199254740993" {
+		t.Fatalf("canonical template values = %s", valuesJSON)
+	}
+	d.Values = map[string]any{"count": json.Number("1e999")}
+	if _, err := validateBuilderTemplate(&d); err == nil {
+		t.Fatal("oversize expanded numeric template value accepted")
+	}
+}

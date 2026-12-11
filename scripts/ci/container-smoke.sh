@@ -11,6 +11,7 @@ if [[ $# -lt 2 ]]; then
 fi
 IMAGE="$1"
 CLIENT_BIN="$(realpath "$2")"
+EXPECTED_VERSION="${TERMINU_EXPECT_VERSION:-${TERMINU_VERSION:-}}"
 [[ -x "$CLIENT_BIN" ]] || { echo "not executable: $CLIENT_BIN" >&2; exit 2; }
 command -v docker >/dev/null || { echo "docker is required" >&2; exit 2; }
 command -v curl >/dev/null || { echo "curl is required" >&2; exit 2; }
@@ -114,6 +115,10 @@ if (( rss_kb >= 153600 )); then
 fi
 if ! grep -q '"ok":true' "$TMP/health.json"; then
 	echo "health payload did not contain ok:true: $(cat "$TMP/health.json")" >&2
+	exit 1
+fi
+if [[ -n "$EXPECTED_VERSION" ]] && ! grep -Fq "\"version\":\"$EXPECTED_VERSION\"" "$TMP/health.json"; then
+	echo "health payload did not report expected version $EXPECTED_VERSION: $(cat "$TMP/health.json")" >&2
 	exit 1
 fi
 

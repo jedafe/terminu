@@ -35,6 +35,29 @@ export function invalidChoiceDefaults(type: BuilderField['type'], options: Build
 	return [];
 }
 
+
+const browserDecimalNumberRe = /^-?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i;
+
+export function significantDecimalDigits(raw: string): number | null {
+	const s = raw.trim();
+	if (!browserDecimalNumberRe.test(s)) return null;
+	const mantissa = s.replace(/^[+-]/, '').split(/[eE]/, 1)[0];
+	let digits = mantissa.replace('.', '').replace(/^0+/, '').replace(/0+$/, '');
+	if (digits === '') return 0;
+	return digits.length;
+}
+
+export function parseBuilderNumberInput(raw: string, label = 'number'): number | '' {
+	const s = raw.trim();
+	if (s === '') return '';
+	const digits = significantDecimalDigits(s);
+	const n = Number(s);
+	if (digits === null || !Number.isFinite(n)) throw new Error(`${label} must be a finite decimal number`);
+	if (digits > 15) throw new Error(`${label} has too many significant digits for the browser editor (max 15)`);
+	if (n === 0 && digits > 0) throw new Error(`${label} is too small for the browser editor`);
+	return n;
+}
+
 export function buildTemplateValues(
 	fields: BuilderField[],
 	presetOn: Record<string, boolean>,
@@ -50,12 +73,7 @@ export function buildTemplateValues(
 		if (!presetOn[field.key]) continue;
 		const value = presetValues[field.key];
 		if (field.type === 'number' && typeof value === 'string') {
-			if (value.trim() === '') values[field.key] = '';
-			else {
-				const n = Number(value);
-				if (!Number.isFinite(n)) throw new Error(`${field.label} must be a finite number`);
-				values[field.key] = n;
-			}
+			values[field.key] = parseBuilderNumberInput(value, field.label);
 		} else values[field.key] = value ?? (field.type === 'chips' ? [] : field.type === 'toggle' ? false : '');
 	}
 	return values;

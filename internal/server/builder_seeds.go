@@ -156,12 +156,9 @@ func SyncBuilderSeeds(ctx context.Context, d *sql.DB) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 	q := gen.New(d).WithTx(tx)
-	if err := q.DisableUncustomizedSeedBuilderFields(ctx); err != nil {
-		return err
-	}
-	if err := q.DisableUncustomizedSeedBuilderTemplates(ctx); err != nil {
-		return err
-	}
+	desiredFields := map[string]bool{}
+	desiredTemplates := map[string]bool{}
+	key := func(pack, rowKey string) string { return pack + "\x00" + rowKey }
 	for _, doc := range docs {
 		for _, in := range doc.Fields {
 			field := seedFieldData(doc, in)
@@ -173,6 +170,7 @@ func SyncBuilderSeeds(ctx context.Context, d *sql.DB) error {
 			if field.Enabled {
 				enabled = 1
 			}
+			desiredFields[key(doc.Pack, in.Key)] = true
 			if err := q.UpsertSeedBuilderField(ctx, gen.UpsertSeedBuilderFieldParams{
 				Pack: field.Pack, Key: field.Key, Label: field.Label, Type: field.Type,
 				Help: field.Help, OptionsJson: optionsJSON, Fragment: field.Fragment,
@@ -192,6 +190,7 @@ func SyncBuilderSeeds(ctx context.Context, d *sql.DB) error {
 			if tmpl.Enabled {
 				enabled = 1
 			}
+			desiredTemplates[key(doc.Pack, in.Key)] = true
 			if err := q.UpsertSeedBuilderTemplate(ctx, gen.UpsertSeedBuilderTemplateParams{
 				Pack: tmpl.Pack, Key: tmpl.Key, Name: tmpl.Name, Description: tmpl.Description,
 				Skeleton: tmpl.Skeleton, ValuesJson: valuesJSON, Sort: tmpl.Sort,
@@ -199,6 +198,30 @@ func SyncBuilderSeeds(ctx context.Context, d *sql.DB) error {
 			}); err != nil {
 				return fmt.Errorf("sync builder seed template %s/%s: %w", doc.Pack, in.Key, err)
 			}
+		}
+	}
+	fields, err := q.ListBuilderFields(ctx)
+	if err != nil {
+		return err
+	}
+	for _, row := range fields {
+		if row.Origin != "seed" || row.CustomizedAt.Valid || desiredFields[key(row.Pack, row.Key)] || row.Enabled == 0 {
+			continue
+		}
+		if err := q.DisableRetiredUncustomizedSeedBuilderField(ctx, row.ID); err != nil {
+			return fmt.Errorf("retire builder seed field %s/%s: %w", row.Pack, row.Key, err)
+		}
+	}
+	templates, err := q.ListBuilderTemplates(ctx)
+	if err != nil {
+		return err
+	}
+	for _, row := range templates {
+		if row.Origin != "seed" || row.CustomizedAt.Valid || desiredTemplates[key(row.Pack, row.Key)] || row.Enabled == 0 {
+			continue
+		}
+		if err := q.DisableRetiredUncustomizedSeedBuilderTemplate(ctx, row.ID); err != nil {
+			return fmt.Errorf("retire builder seed template %s/%s: %w", row.Pack, row.Key, err)
 		}
 	}
 	return tx.Commit()

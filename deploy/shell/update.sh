@@ -60,7 +60,8 @@ rsync -a --delete --exclude='/.keep' apps/web/build/ internal/server/web/
 bash scripts/release/precompress-web.sh
 
 # Atomic binary swap — writing over a running executable can ETXTBSY.
-go build -o "$BIN.new" ./cmd/terminu-server
+VERSION="$(scripts/release/build-version.sh)"
+go build -ldflags="-X github.com/jedafe/terminu/internal/server.Version=$VERSION" -o "$BIN.new" ./cmd/terminu-server
 mv "$BIN.new" "$BIN"
 
 if [[ "${1:-}" == "--no-restart" ]]; then

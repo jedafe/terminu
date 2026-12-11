@@ -56,10 +56,16 @@ func TestSyncBuilderSeedsInstallsIdempotentlyAndPreservesDivergence(t *testing.T
 	if len(fields) != 23 || len(templates) != 10 {
 		t.Fatalf("seed counts fields/templates = %d/%d", len(fields), len(templates))
 	}
+	firstVersions := map[string]int64{}
 	for _, row := range fields {
 		if row.Origin != "seed" || row.SeedVersion != 1 || row.Enabled != 1 {
 			t.Fatalf("bad seeded field row: %+v", row)
 		}
+		firstVersions[row.Pack+"/"+row.Key] = row.Version
+	}
+	firstTemplateVersions := map[string]int64{}
+	for _, row := range templates {
+		firstTemplateVersions[row.Pack+"/"+row.Key] = row.Version
 	}
 	if err := SyncBuilderSeeds(ctx, f.db); err != nil {
 		t.Fatalf("second sync: %v", err)
@@ -70,6 +76,46 @@ func TestSyncBuilderSeedsInstallsIdempotentlyAndPreservesDivergence(t *testing.T
 	}
 	if len(again) != len(fields) {
 		t.Fatalf("sync duplicated fields: %d then %d", len(fields), len(again))
+	}
+	for _, row := range again {
+		if got, want := row.Version, firstVersions[row.Pack+"/"+row.Key]; got != want {
+			t.Fatalf("unchanged seed field %s/%s version churned: %d -> %d", row.Pack, row.Key, want, got)
+		}
+	}
+	againTemplates, err := q.ListBuilderTemplates(ctx)
+	if err != nil {
+		t.Fatalf("list templates after second sync: %v", err)
+	}
+	for _, row := range againTemplates {
+		if got, want := row.Version, firstTemplateVersions[row.Pack+"/"+row.Key]; got != want {
+			t.Fatalf("unchanged seed template %s/%s version churned: %d -> %d", row.Pack, row.Key, want, got)
+		}
+	}
+
+	// A changed uncustomized row is still repaired: the no-op guard must not
+	// become a never-update guard.
+	if _, err := f.db.Exec(`UPDATE builder_fields SET label = 'stale label' WHERE pack = 'coding' AND "key" = 'context'`); err != nil {
+		t.Fatalf("corrupt uncustomized field for refresh check: %v", err)
+	}
+	if _, err := f.db.Exec(`UPDATE builder_templates SET name = 'stale name' WHERE pack = 'coding' AND "key" = 'implement-task'`); err != nil {
+		t.Fatalf("corrupt uncustomized template for refresh check: %v", err)
+	}
+	if err := SyncBuilderSeeds(ctx, f.db); err != nil {
+		t.Fatalf("refresh sync: %v", err)
+	}
+	contextRow, err := q.GetBuilderFieldByKey(ctx, gen.GetBuilderFieldByKeyParams{Pack: "coding", Key: "context"})
+	if err != nil {
+		t.Fatalf("get refreshed field: %v", err)
+	}
+	if contextRow.Label == "stale label" || contextRow.Version <= firstVersions["coding/context"] {
+		t.Fatalf("changed seed field not refreshed with version increment: %+v", contextRow)
+	}
+	implementTemplate, err := q.GetBuilderTemplateByKey(ctx, gen.GetBuilderTemplateByKeyParams{Pack: "coding", Key: "implement-task"})
+	if err != nil {
+		t.Fatalf("get refreshed template: %v", err)
+	}
+	if implementTemplate.Name == "stale name" || implementTemplate.Version <= firstTemplateVersions["coding/implement-task"] {
+		t.Fatalf("changed seed template not refreshed with version increment: %+v", implementTemplate)
 	}
 
 	// Admin mutation freezes a seed row; the next sync must not overwrite or
@@ -93,6 +139,12 @@ func TestSyncBuilderSeedsInstallsIdempotentlyAndPreservesDivergence(t *testing.T
 	}); err != nil {
 		t.Fatalf("insert retired seed row: %v", err)
 	}
+	if err := q.UpsertSeedBuilderTemplate(ctx, gen.UpsertSeedBuilderTemplateParams{
+		Pack: "retired", Key: "old-template", Name: "Old template", Description: "", Skeleton: "old",
+		ValuesJson: "{}", Sort: 0, Enabled: 1, SeedVersion: 1,
+	}); err != nil {
+		t.Fatalf("insert retired seed template: %v", err)
+	}
 	if err := SyncBuilderSeeds(ctx, f.db); err != nil {
 		t.Fatalf("third sync: %v", err)
 	}
@@ -109,6 +161,30 @@ func TestSyncBuilderSeedsInstallsIdempotentlyAndPreservesDivergence(t *testing.T
 	}
 	if retired.Enabled != 0 || retired.CustomizedAt.Valid {
 		t.Fatalf("retired uncustomized row not disabled: %+v", retired)
+	}
+	retiredTemplate, err := q.GetBuilderTemplateByKey(ctx, gen.GetBuilderTemplateByKeyParams{Pack: "retired", Key: "old-template"})
+	if err != nil {
+		t.Fatalf("get retired template: %v", err)
+	}
+	if retiredTemplate.Enabled != 0 || retiredTemplate.CustomizedAt.Valid {
+		t.Fatalf("retired uncustomized template not disabled: %+v", retiredTemplate)
+	}
+	if err := SyncBuilderSeeds(ctx, f.db); err != nil {
+		t.Fatalf("fourth sync: %v", err)
+	}
+	retiredAgain, err := q.GetBuilderFieldByKey(ctx, gen.GetBuilderFieldByKeyParams{Pack: "retired", Key: "old"})
+	if err != nil {
+		t.Fatalf("reload retired row: %v", err)
+	}
+	if retiredAgain.Version != retired.Version {
+		t.Fatalf("already-retired field version churned: %d -> %d", retired.Version, retiredAgain.Version)
+	}
+	retiredTemplateAgain, err := q.GetBuilderTemplateByKey(ctx, gen.GetBuilderTemplateByKeyParams{Pack: "retired", Key: "old-template"})
+	if err != nil {
+		t.Fatalf("reload retired template: %v", err)
+	}
+	if retiredTemplateAgain.Version != retiredTemplate.Version {
+		t.Fatalf("already-retired template version churned: %d -> %d", retiredTemplate.Version, retiredTemplateAgain.Version)
 	}
 }
 
@@ -285,12 +361,31 @@ func TestBuilderSeedRowsRejectPhysicalDelete(t *testing.T) {
 		t.Fatalf("seed template: %v", err)
 	}
 	admin := f.login("admin", "admin-pass")
-	res := builderRequest(t, f, http.MethodDelete, "/api/prompt-builder/fields/"+strconv.FormatInt(field.ID, 10), admin, "")
-	if res.status != http.StatusBadRequest || res.code != "invalid_builder_schema" {
-		t.Fatalf("seed field delete = %d %s", res.status, res.body)
+	fieldURL := "/api/prompt-builder/fields/" + strconv.FormatInt(field.ID, 10)
+	res := builderRequest(t, f, http.MethodDelete, fieldURL, admin, "")
+	if res.status != http.StatusConflict || res.code != "builder_schema_conflict" {
+		t.Fatalf("missing-version seed field delete = %d %s", res.status, res.body)
 	}
-	res = builderRequest(t, f, http.MethodDelete, "/api/prompt-builder/templates/"+strconv.FormatInt(tmpl.ID, 10), admin, "")
+	res = builderRequest(t, f, http.MethodDelete, fieldURL+"?expected_version="+strconv.FormatInt(field.Version+1, 10), admin, "")
+	if res.status != http.StatusConflict || res.code != "builder_schema_conflict" {
+		t.Fatalf("stale-version seed field delete = %d %s", res.status, res.body)
+	}
+	res = builderRequest(t, f, http.MethodDelete, fieldURL+"?expected_version="+strconv.FormatInt(field.Version, 10), admin, "")
 	if res.status != http.StatusBadRequest || res.code != "invalid_builder_schema" {
-		t.Fatalf("seed template delete = %d %s", res.status, res.body)
+		t.Fatalf("versioned seed field delete = %d %s", res.status, res.body)
+	}
+
+	templateURL := "/api/prompt-builder/templates/" + strconv.FormatInt(tmpl.ID, 10)
+	res = builderRequest(t, f, http.MethodDelete, templateURL, admin, "")
+	if res.status != http.StatusConflict || res.code != "builder_schema_conflict" {
+		t.Fatalf("missing-version seed template delete = %d %s", res.status, res.body)
+	}
+	res = builderRequest(t, f, http.MethodDelete, templateURL+"?expected_version="+strconv.FormatInt(tmpl.Version+1, 10), admin, "")
+	if res.status != http.StatusConflict || res.code != "builder_schema_conflict" {
+		t.Fatalf("stale-version seed template delete = %d %s", res.status, res.body)
+	}
+	res = builderRequest(t, f, http.MethodDelete, templateURL+"?expected_version="+strconv.FormatInt(tmpl.Version, 10), admin, "")
+	if res.status != http.StatusBadRequest || res.code != "invalid_builder_schema" {
+		t.Fatalf("versioned seed template delete = %d %s", res.status, res.body)
 	}
 }

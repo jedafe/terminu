@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -24,6 +23,7 @@ const (
 	builderMaxTemplateBytes  = 8192
 	builderMaxOutputBytes    = 64 * 1024
 	builderMaxJSONBytes      = 16384
+	builderMaxNumberChars    = 256
 	builderMaxOptions        = 64
 	builderMaxBodyBytes      = 64 * 1024
 	builderOptionTypeSelect  = "select"
@@ -268,10 +268,11 @@ func canonicalDefault(raw json.RawMessage, fieldType string, opts []builderOptio
 		if !ok {
 			return null, fail
 		}
-		f, err := strconv.ParseFloat(n.String(), 64)
-		if err != nil || math.IsInf(f, 0) || math.IsNaN(f) {
+		canonical, ok := builderCanonicalNumber(n)
+		if !ok {
 			return null, fail
 		}
+		v = json.Number(canonical)
 	case builderFieldTypeToggle:
 		if _, ok := v.(bool); !ok {
 			return null, fail
@@ -348,6 +349,39 @@ func validateBuilderField(d *builderFieldData) (optionsJSON string, defaultJSON 
 	return string(options), defaultJSON, nil
 }
 
+func canonicalizeBuilderJSONNumbers(v any) (any, error) {
+	switch x := v.(type) {
+	case json.Number:
+		canonical, ok := builderCanonicalNumber(x)
+		if !ok {
+			return nil, errors.New("number is invalid or expands beyond the numeric limit")
+		}
+		return json.Number(canonical), nil
+	case []any:
+		out := make([]any, len(x))
+		for i, item := range x {
+			canonical, err := canonicalizeBuilderJSONNumbers(item)
+			if err != nil {
+				return nil, err
+			}
+			out[i] = canonical
+		}
+		return out, nil
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for key, item := range x {
+			canonical, err := canonicalizeBuilderJSONNumbers(item)
+			if err != nil {
+				return nil, err
+			}
+			out[key] = canonical
+		}
+		return out, nil
+	default:
+		return v, nil
+	}
+}
+
 func validateBuilderTemplate(d *builderTemplateData) (valuesJSON string, err error) {
 	d.Pack = strings.TrimSpace(d.Pack)
 	d.Key = strings.TrimSpace(d.Key)
@@ -391,7 +425,11 @@ func validateBuilderTemplate(d *builderTemplateData) (valuesJSON string, err err
 			return "", errors.New("template value key invalid: " + key)
 		}
 	}
-	values, err := json.Marshal(d.Values)
+	canonicalValues, err := canonicalizeBuilderJSONNumbers(d.Values)
+	if err != nil {
+		return "", fmt.Errorf("template values invalid: %w", err)
+	}
+	values, err := json.Marshal(canonicalValues)
 	if err != nil {
 		return "", errors.New("values must be a JSON object")
 	}
@@ -950,12 +988,12 @@ func (s *Server) deleteBuilderField(w http.ResponseWriter, r *http.Request) {
 		s.internalErr(w, err)
 		return
 	}
-	if cur.Origin == "seed" {
-		writeBuilderSchemaErr(w, errors.New("seed rows are disabled, not physically deleted"))
-		return
-	}
 	if expected, ok := deleteExpectedVersion(r); !ok || expected != cur.Version {
 		writeBuilderConflict(w)
+		return
+	}
+	if cur.Origin == "seed" {
+		writeBuilderSchemaErr(w, errors.New("seed rows are disabled, not physically deleted"))
 		return
 	}
 	target := "field:" + cur.Pack + "/" + cur.Key
@@ -1184,12 +1222,12 @@ func (s *Server) deleteBuilderTemplate(w http.ResponseWriter, r *http.Request) {
 		s.internalErr(w, err)
 		return
 	}
-	if cur.Origin == "seed" {
-		writeBuilderSchemaErr(w, errors.New("seed rows are disabled, not physically deleted"))
-		return
-	}
 	if expected, ok := deleteExpectedVersion(r); !ok || expected != cur.Version {
 		writeBuilderConflict(w)
+		return
+	}
+	if cur.Origin == "seed" {
+		writeBuilderSchemaErr(w, errors.New("seed rows are disabled, not physically deleted"))
 		return
 	}
 	target := "template:" + cur.Pack + "/" + cur.Key

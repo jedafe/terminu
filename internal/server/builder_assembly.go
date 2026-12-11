@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/big"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 )
@@ -62,36 +64,91 @@ func renderBuilderTokens(fragment, value, label, items string) string {
 	return out.String()
 }
 
-func builderCanonicalNumber(v any) (string, bool) {
-	var f float64
-	switch n := v.(type) {
-	case json.Number:
-		var err error
-		f, err = strconv.ParseFloat(n.String(), 64)
-		if err != nil {
+var builderJSONNumberRe = regexp.MustCompile(`^-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?$`)
+
+func canonicalizeBuilderDecimal(raw string) (string, bool) {
+	if !builderJSONNumberRe.MatchString(raw) {
+		return "", false
+	}
+	negative := strings.HasPrefix(raw, "-")
+	body := strings.TrimPrefix(raw, "-")
+	mantissa := body
+	exponent := ""
+	if i := strings.IndexAny(body, "eE"); i >= 0 {
+		mantissa = body[:i]
+		exponent = body[i+1:]
+	}
+	parts := strings.Split(mantissa, ".")
+	intPart := parts[0]
+	fracPart := ""
+	if len(parts) == 2 {
+		fracPart = parts[1]
+	}
+	digits := strings.TrimLeft(intPart+fracPart, "0")
+	if digits == "" {
+		return "0", true
+	}
+	exp := new(big.Int)
+	if exponent != "" {
+		if _, ok := exp.SetString(exponent, 10); !ok {
 			return "", false
 		}
+	}
+	shiftBig := new(big.Int).Sub(exp, big.NewInt(int64(len(fracPart))))
+	limit := big.NewInt(int64(builderMaxNumberChars + len(digits) + 2))
+	if shiftBig.Cmp(limit) > 0 || shiftBig.Cmp(new(big.Int).Neg(limit)) < 0 {
+		return "", false
+	}
+	shift := int(shiftBig.Int64())
+	var out string
+	if shift >= 0 {
+		if len(digits)+shift > builderMaxNumberChars {
+			return "", false
+		}
+		out = digits + strings.Repeat("0", shift)
+	} else {
+		point := len(digits) + shift
+		if point > 0 {
+			out = digits[:point] + "." + digits[point:]
+		} else {
+			out = "0." + strings.Repeat("0", -point) + digits
+		}
+		out = strings.TrimRight(out, "0")
+		out = strings.TrimSuffix(out, ".")
+		if len(out) > builderMaxNumberChars {
+			return "", false
+		}
+	}
+	if negative {
+		out = "-" + out
+	}
+	return out, true
+}
+
+func builderCanonicalNumber(v any) (string, bool) {
+	switch n := v.(type) {
+	case json.Number:
+		return canonicalizeBuilderDecimal(n.String())
 	case float64:
-		f = n
+		if math.IsNaN(n) || math.IsInf(n, 0) {
+			return "", false
+		}
+		return canonicalizeBuilderDecimal(strconv.FormatFloat(n, 'g', -1, 64))
 	case float32:
-		f = float64(n)
+		f := float64(n)
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return "", false
+		}
+		return canonicalizeBuilderDecimal(strconv.FormatFloat(f, 'g', -1, 32))
 	case int:
-		f = float64(n)
+		return canonicalizeBuilderDecimal(strconv.Itoa(n))
 	case int64:
-		f = float64(n)
+		return canonicalizeBuilderDecimal(strconv.FormatInt(n, 10))
 	case int32:
-		f = float64(n)
+		return canonicalizeBuilderDecimal(strconv.FormatInt(int64(n), 10))
 	default:
 		return "", false
 	}
-	if math.IsNaN(f) || math.IsInf(f, 0) {
-		return "", false
-	}
-	b, err := json.Marshal(f)
-	if err != nil {
-		return "", false
-	}
-	return string(b), true
 }
 
 func normalizeBuilderValue(f builderFieldData, v any) (builderNormalizedValue, error) {

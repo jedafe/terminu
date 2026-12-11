@@ -122,9 +122,11 @@ func TestBuilderSurfaceEndpointRedactedAndSessionScoped(t *testing.T) {
 		t.Fatalf("surface envelope = %+v", out)
 	}
 	names := map[string]bool{}
+	scopes := map[string]string{}
 	for _, entry := range out.Entries {
 		if entry.Kind == "mcp_server" {
 			names[entry.Name] = true
+			scopes[entry.Name] = entry.Scope
 			if entry.Source == "project" && entry.Detail != ".mcp.json" {
 				t.Fatalf("bad project mcp provenance: %+v", entry)
 			}
@@ -133,10 +135,16 @@ func TestBuilderSurfaceEndpointRedactedAndSessionScoped(t *testing.T) {
 			}
 		}
 	}
+	if scopes["japa"] != "project" || scopes["project-tools"] != "local" || scopes["global-tools"] != "user" {
+		t.Fatalf("bad mcp scopes: %+v", scopes)
+	}
 	slash := false
 	for _, entry := range out.Entries {
 		if entry.Kind == "slash_command" && entry.Name == "/review" && entry.Source == "skills" {
 			slash = true
+			if entry.Detail != "" {
+				t.Fatalf("slash entry leaked implementation detail: %+v", entry)
+			}
 		}
 	}
 	if !slash {
@@ -149,6 +157,9 @@ func TestBuilderSurfaceEndpointRedactedAndSessionScoped(t *testing.T) {
 	}
 	if strings.Contains(res.body, "credential-shaped-secret") || strings.Contains(res.body, "secret-value") || strings.Contains(res.body, "server.js") {
 		t.Fatalf("surface leaked config content: %s", res.body)
+	}
+	if strings.Contains(res.body, cwd) || strings.Contains(res.body, f.home) {
+		t.Fatalf("surface leaked local filesystem paths: %s", res.body)
 	}
 
 	res = builderRequest(t, f, http.MethodGet, "/api/prompt-builder/surface/missing", operator, "")
@@ -304,5 +315,102 @@ func TestReadMCPSurfaceConfigDistinguishesMissingFromUnreadable(t *testing.T) {
 	entries, partial = readMCPSurfaceConfig(tooLong, "project", ".mcp.json", "", 1024)
 	if !partial || len(entries) != 0 {
 		t.Fatalf("unreadable config entries=%v partial=%v", entries, partial)
+	}
+}
+
+func TestParseMCPConfigDocumentOmitsURLWithoutExplicitTransport(t *testing.T) {
+	body := []byte(`{"mcpServers":{
+		"invalid-no-type":{"url":"https://skipped.example"},
+		"valid-http":{"type":"http","url":"https://valid.example"},
+		"valid-stdio":{"command":"node"}
+	}}`)
+	entries, partial, err := parseMCPConfigDocument(body, "project", ".mcp.json", "")
+	if err != nil {
+		t.Fatalf("parse mixed transport shapes: %v", err)
+	}
+	if !partial {
+		t.Fatal("url-without-type did not mark partial truth")
+	}
+	byName := map[string]builderSurfaceEntry{}
+	for _, entry := range entries {
+		byName[entry.Name] = entry
+	}
+	if _, ok := byName["invalid-no-type"]; ok {
+		t.Fatalf("invalid url-without-type entry surfaced as available: %+v", byName["invalid-no-type"])
+	}
+	if byName["valid-http"].Transport != "http" {
+		t.Fatalf("explicit http entry not preserved: %+v", byName["valid-http"])
+	}
+	if byName["valid-stdio"].Transport != "stdio" || byName["valid-stdio"].Executable != "node" {
+		t.Fatalf("command entry not preserved as stdio: %+v", byName["valid-stdio"])
+	}
+}
+
+func TestResolveEffectiveSurfaceEntriesAppliesMCPScopePrecedence(t *testing.T) {
+	cwd := "/work/project"
+	userBody := []byte(`{
+		"mcpServers":{
+			"dup":{"command":"userbin"},
+			"user-only":{"command":"useronly"}
+		},
+		"projects":{"/work/project":{"mcpServers":{
+			"dup":{"command":"localbin"},
+			"local-only":{"command":"localonly"}
+		}}}
+	}`)
+	projectBody := []byte(`{"mcpServers":{
+		"dup":{"command":"projectbin"},
+		"project-only":{"command":"projectonly"}
+	}}`)
+	userEntries, userPartial, err := parseMCPConfigDocument(userBody, "user", "~/.claude.json", cwd)
+	if err != nil || userPartial {
+		t.Fatalf("user parse partial=%v err=%v", userPartial, err)
+	}
+	projectEntries, projectPartial, err := parseMCPConfigDocument(projectBody, "project", ".mcp.json", cwd)
+	if err != nil || projectPartial {
+		t.Fatalf("project parse partial=%v err=%v", projectPartial, err)
+	}
+	resolved := resolveEffectiveSurfaceEntries(append(projectEntries, userEntries...))
+	dups := []builderSurfaceEntry{}
+	byName := map[string]builderSurfaceEntry{}
+	for _, entry := range resolved {
+		byName[entry.Name] = entry
+		if entry.Name == "dup" {
+			dups = append(dups, entry)
+		}
+	}
+	if len(dups) != 1 {
+		t.Fatalf("duplicate effective entries = %+v", dups)
+	}
+	if dups[0].Scope != "local" || dups[0].Executable != "localbin" || dups[0].Transport != "stdio" {
+		t.Fatalf("local scope did not win without merging: %+v", dups[0])
+	}
+	for _, name := range []string{"user-only", "local-only", "project-only"} {
+		if _, ok := byName[name]; !ok {
+			t.Fatalf("unique server %s lost during scope resolution: %+v", name, resolved)
+		}
+	}
+
+	userWithoutLocal := []byte(`{"mcpServers":{"dup":{"command":"userbin"}}}`)
+	userEntries, userPartial, err = parseMCPConfigDocument(userWithoutLocal, "user", "~/.claude.json", cwd)
+	if err != nil || userPartial {
+		t.Fatalf("user-only parse partial=%v err=%v", userPartial, err)
+	}
+	resolved = resolveEffectiveSurfaceEntries(append(projectEntries, userEntries...))
+	for _, entry := range resolved {
+		if entry.Name == "dup" && (entry.Scope != "project" || entry.Executable != "projectbin") {
+			t.Fatalf("project scope did not beat user scope: %+v", entry)
+		}
+	}
+}
+
+func TestRedactedSlashSurfaceDetailDropsPathsAndBoundsText(t *testing.T) {
+	if got := redactedSlashSurfaceDetail("user command — /home/private/project/commands/review.md"); got != "" {
+		t.Fatalf("absolute command path leaked in detail %q", got)
+	}
+	long := strings.Repeat("x", builderMaxSurfaceDetailRunes+20) + "\n\x00"
+	got := redactedSlashSurfaceDetail(long)
+	if len([]rune(got)) > builderMaxSurfaceDetailRunes+1 || strings.ContainsAny(got, "\n\x00") {
+		t.Fatalf("detail not bounded/sanitized: %q (%d runes)", got, len([]rune(got)))
 	}
 }

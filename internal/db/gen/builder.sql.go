@@ -194,30 +194,29 @@ func (q *Queries) DeleteBuilderTemplate(ctx context.Context, arg DeleteBuilderTe
 	return i, err
 }
 
-const disableUncustomizedSeedBuilderFields = `-- name: DisableUncustomizedSeedBuilderFields :exec
+const disableRetiredUncustomizedSeedBuilderField = `-- name: DisableRetiredUncustomizedSeedBuilderField :exec
 UPDATE builder_fields SET enabled = 0,
     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now'),
     version = version + 1
-WHERE origin = 'seed' AND customized_at IS NULL
+WHERE id = ? AND origin = 'seed' AND customized_at IS NULL AND enabled != 0
 `
 
-// Seed sync first disables rows the current seed document no longer carries;
-// UpsertSeedBuilderField then re-enables rows still present. Customized rows
-// are deliberate divergence and are never touched.
-func (q *Queries) DisableUncustomizedSeedBuilderFields(ctx context.Context) error {
-	_, err := q.db.ExecContext(ctx, disableUncustomizedSeedBuilderFields)
+// Seed sync disables rows the current seed document no longer carries. The
+// enabled guard makes retirement of an already-disabled row a true no-op.
+func (q *Queries) DisableRetiredUncustomizedSeedBuilderField(ctx context.Context, id int64) error {
+	_, err := q.db.ExecContext(ctx, disableRetiredUncustomizedSeedBuilderField, id)
 	return err
 }
 
-const disableUncustomizedSeedBuilderTemplates = `-- name: DisableUncustomizedSeedBuilderTemplates :exec
+const disableRetiredUncustomizedSeedBuilderTemplate = `-- name: DisableRetiredUncustomizedSeedBuilderTemplate :exec
 UPDATE builder_templates SET enabled = 0,
     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now'),
     version = version + 1
-WHERE origin = 'seed' AND customized_at IS NULL
+WHERE id = ? AND origin = 'seed' AND customized_at IS NULL AND enabled != 0
 `
 
-func (q *Queries) DisableUncustomizedSeedBuilderTemplates(ctx context.Context) error {
-	_, err := q.db.ExecContext(ctx, disableUncustomizedSeedBuilderTemplates)
+func (q *Queries) DisableRetiredUncustomizedSeedBuilderTemplate(ctx context.Context, id int64) error {
+	_, err := q.db.ExecContext(ctx, disableRetiredUncustomizedSeedBuilderTemplate, id)
 	return err
 }
 
@@ -739,7 +738,17 @@ ON CONFLICT(pack, "key") DO UPDATE SET
     seed_version = excluded.seed_version,
     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now'),
     version = builder_fields.version + 1
-WHERE builder_fields.origin = 'seed' AND builder_fields.customized_at IS NULL
+WHERE builder_fields.origin = 'seed' AND builder_fields.customized_at IS NULL AND (
+    builder_fields.label IS NOT excluded.label OR
+    builder_fields.type IS NOT excluded.type OR
+    builder_fields.help IS NOT excluded.help OR
+    builder_fields.options_json IS NOT excluded.options_json OR
+    builder_fields.fragment IS NOT excluded.fragment OR
+    builder_fields.default_json IS NOT excluded.default_json OR
+    builder_fields.sort IS NOT excluded.sort OR
+    builder_fields.enabled IS NOT excluded.enabled OR
+    builder_fields.seed_version IS NOT excluded.seed_version
+)
 `
 
 type UpsertSeedBuilderFieldParams struct {
@@ -757,7 +766,9 @@ type UpsertSeedBuilderFieldParams struct {
 }
 
 // Boot seed-sync may refresh only uncustomized seed rows. Custom rows and
-// admin-frozen seed rows keep their contents and enabled state.
+// admin-frozen seed rows keep their contents and enabled state. The null-safe
+// change comparison keeps an unchanged seed document from churning the row's
+// optimistic-concurrency version or updated_at timestamp.
 func (q *Queries) UpsertSeedBuilderField(ctx context.Context, arg UpsertSeedBuilderFieldParams) error {
 	_, err := q.db.ExecContext(ctx, upsertSeedBuilderField,
 		arg.Pack,
@@ -789,7 +800,15 @@ ON CONFLICT(pack, "key") DO UPDATE SET
     seed_version = excluded.seed_version,
     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now'),
     version = builder_templates.version + 1
-WHERE builder_templates.origin = 'seed' AND builder_templates.customized_at IS NULL
+WHERE builder_templates.origin = 'seed' AND builder_templates.customized_at IS NULL AND (
+    builder_templates.name IS NOT excluded.name OR
+    builder_templates.description IS NOT excluded.description OR
+    builder_templates.skeleton IS NOT excluded.skeleton OR
+    builder_templates.values_json IS NOT excluded.values_json OR
+    builder_templates.sort IS NOT excluded.sort OR
+    builder_templates.enabled IS NOT excluded.enabled OR
+    builder_templates.seed_version IS NOT excluded.seed_version
+)
 `
 
 type UpsertSeedBuilderTemplateParams struct {
@@ -804,6 +823,8 @@ type UpsertSeedBuilderTemplateParams struct {
 	SeedVersion int64  `json:"seed_version"`
 }
 
+// The null-safe change comparison keeps an unchanged seed document from
+// churning the row's optimistic-concurrency version or updated_at timestamp.
 func (q *Queries) UpsertSeedBuilderTemplate(ctx context.Context, arg UpsertSeedBuilderTemplateParams) error {
 	_, err := q.db.ExecContext(ctx, upsertSeedBuilderTemplate,
 		arg.Pack,

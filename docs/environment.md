@@ -59,6 +59,36 @@ Use a mode-0600 environment file or your secret manager.
 | `TU_SCAN_BOTTOM_ROWS` | `12` | Bottom-row scan scope for adapters that use the default scope |
 | `TU_ALERT_REARM_S` | `5` | Non-waiting dwell required before another waiting alert can be persisted for a session |
 
+## Agent bootstrap gallery
+
+| Variable | Default | Meaning |
+|---|---:|---|
+| `TU_AGENTS_ENABLED` | `false` | Master switch for the agent/runtime/model bootstrap gallery. When disabled, catalog reads report `enabled:false` and mutating gallery routes behave as absent |
+| `TU_AGENTS_CATALOG` | empty | Optional operator YAML catalog path. Its entries extend or replace embedded entries by `id`; it is reloaded per request so catalog fixes do not require a restart |
+
+TOML keys: `agents.enabled`, `agents.catalog`.
+
+Gallery installs and launches are never silent background execution: structured
+install recipes open visible terminal sessions through the execution broker,
+and copy-only instructions are never executed by Terminu. Operator catalog
+metadata such as affiliate links belongs in the YAML file, not in source.
+
+## Prompt builder
+
+| Variable | Default | Meaning |
+|---|---:|---|
+| `TU_PROMPT_BUILDER_ENABLED` | `false` | Master switch for the copy-only prompt builder. When disabled, the schema route reports `enabled:false`, other prompt-builder routes behave as absent, and the UI hides the affordance |
+| `TU_PROMPT_BUILDER_MCP_CONFIG_MAX_KB` | `256` | Per-file size cap in KiB for passive, redacted MCP-config awareness parsing; must be positive |
+
+TOML keys: `prompt.builder_enabled`, `prompt.builder_mcp_config_max_kb`.
+
+The prompt builder composes text for explicit browser-local copy only. It does
+not invoke MCP tools, call an LLM, execute commands, write files, paste, or
+send composed text to a terminal. MCP awareness parsing reads bounded local
+config files only when the surface is opened or refreshed, returns redacted
+typed metadata, and never returns raw config, arguments, environment values,
+or credentials.
+
 ## Rate limiting and proxying
 
 | Variable | Default | Meaning |

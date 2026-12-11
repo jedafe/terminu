@@ -71,13 +71,19 @@ jobs:
         with:
           go-version-file: go.mod
       - uses: oven-sh/setup-bun@v2
+      - name: select build version
+        run: echo "TERMINU_VERSION=$(scripts/release/build-version.sh)" >> "$GITHUB_ENV"
       - name: build single-binary artifact
         run: scripts/release/build-binary.sh dist/terminu-server
       - name: build budget harness
         run: go build -o dist/tu-budget ./cmd/tu-budget
       - name: binary budget gates
         run: scripts/ci/budget-gates.sh dist/terminu-server dist/tu-budget
+      - name: build copy-path browser harness
+        run: go build -o dist/tu-copy-smoke ./cmd/tu-copy-smoke
+      - name: browser copy-path smoke
+        run: scripts/ci/copy-path-smoke.sh dist/terminu-server dist/tu-copy-smoke
       - name: build OCI artifact
-        run: docker build -t terminu:ci .
+        run: docker build --build-arg TERMINU_VERSION="$TERMINU_VERSION" -t terminu:ci .
       - name: container smoke + budget gates
         run: scripts/ci/container-smoke.sh terminu:ci dist/tu-budget

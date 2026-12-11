@@ -8,7 +8,7 @@
 	import { me } from '$lib/stores';
 	import { copyText } from '$lib/clipboard';
 	import BuilderChoiceEditor, { type BuilderChoice } from './BuilderChoiceEditor.svelte';
-	import { duplicateChoiceValues, mergeDraftValues, normalizeChoiceDraft, uniqueTemplateKey } from '$lib/builderSchema';
+	import { duplicateChoiceValues, mergeDraftValues, normalizeChoiceDraft, parseBuilderNumberInput, uniqueTemplateKey } from '$lib/builderSchema';
 
 	let { sessionId = '', onclose }: { sessionId?: string; onclose: () => void } = $props();
 
@@ -166,6 +166,14 @@
 		activeField = f.key;
 		rememberDraft();
 		scheduleAssemble();
+	}
+	function setNumberVal(f: BuilderField, raw: string) {
+		try {
+			setVal(f, parseBuilderNumberInput(raw, f.label));
+		} catch (e) {
+			err = e instanceof Error ? e.message : 'invalid number';
+			setVal(f, raw);
+		}
 	}
 	function toggleChip(f: BuilderField, v: string) {
 		const cur = Array.isArray(values[f.key]) ? [...(values[f.key] as string[])] : [];
@@ -388,8 +396,11 @@
 		notice = 'schema row updated';
 		await load();
 	}
+	function surfaceScopeLabel(e: NonNullable<BuilderSurface>['entries'][number]) {
+		return e.scope && e.scope !== e.source ? ` · ${e.scope}` : '';
+	}
 	function surfaceTitle(e: NonNullable<BuilderSurface>['entries'][number]) {
-		return `${e.kind} · ${e.source} · ${e.detail ?? 'unspecified'}${e.transport ? ` · ${e.transport}` : ''}${e.executable ? ` · ${e.executable}` : ''}`;
+		return `${e.kind} · ${e.source}${surfaceScopeLabel(e)} · ${e.detail ?? 'unspecified'}${e.transport ? ` · ${e.transport}` : ''}${e.executable ? ` · ${e.executable}` : ''}`;
 	}
 	let surfaceFor = '';
 	function loadSurface(id: string) {
@@ -440,7 +451,7 @@
 		<div class="bempty">prompt builder is disabled</div>
 	{:else}
 		<div class="surf">
-			<div class="slabel surfhead"><span>available commands & connectors {surface?.partial ? '· inferred/partial' : ''}</span>{#if sessionId}<button class="surfrefresh" onclick={() => loadSurface(sessionId)}>refresh</button>{/if}</div>
+			<div class="slabel surfhead"><span>detected commands & connectors {surface?.partial ? '· partial' : ''}</span>{#if sessionId}<button class="surfrefresh" onclick={() => loadSurface(sessionId)}>refresh</button>{/if}</div>
 			{#if !sessionId}<div class="smuted">unscoped — no foreground agent</div>
 			{:else if !surface}<div class="smuted">loading…</div>
 			{:else if surface.entries.length === 0}<div class="smuted">no redacted entries found</div>
@@ -449,7 +460,7 @@
 					{#each surface.entries as e}
 						<button class="chip surface" title={surfaceTitle(e)} onclick={() => insertSurface(e.name)}>
 							<span>{e.name}</span>
-							<small>{e.kind.replace('_', ' ')} · {e.source}{e.transport ? ` · ${e.transport}` : ''}</small>
+							<small>{e.kind.replace('_', ' ')} · {e.source}{surfaceScopeLabel(e)}{e.transport ? ` · ${e.transport}` : ''}</small>
 						</button>
 					{/each}
 				</div>
@@ -490,7 +501,7 @@
 							{:else if f.type === 'text'}
 								<textarea rows={/(long|detail|context|notes|prompt)/i.test(`${f.label} ${f.help}`) ? 4 : 2} onfocus={() => (activeField = f.key)} value={typeof values[f.key] === 'string' ? (values[f.key] as string) : ''} oninput={(e) => setVal(f, e.currentTarget.value)}></textarea>
 							{:else if f.type === 'number'}
-								<input inputmode="decimal" type="number" onfocus={() => (activeField = f.key)} value={typeof values[f.key] === 'number' ? (values[f.key] as number) : ''} oninput={(e) => setVal(f, e.currentTarget.value === '' ? '' : Number(e.currentTarget.value))} />
+								<input inputmode="decimal" type="number" onfocus={() => (activeField = f.key)} value={typeof values[f.key] === 'number' || typeof values[f.key] === 'string' ? (values[f.key] as string | number) : ''} oninput={(e) => setNumberVal(f, e.currentTarget.value)} />
 							{:else if f.type === 'toggle'}
 								<button class="toggle" aria-pressed={values[f.key] === true} class:on={values[f.key] === true} onclick={() => setVal(f, values[f.key] !== true)}>{values[f.key] === true ? 'on' : 'off'}</button>
 							{/if}

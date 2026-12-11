@@ -17,9 +17,13 @@ COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
 COPY --from=web /build/build ./internal/server/web
+ARG TERMINU_VERSION=
 # .gz siblings — static.go serves them when the client accepts gzip.
 RUN bash scripts/release/precompress-web.sh
-RUN CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o /out/terminu-server ./cmd/terminu-server
+RUN version="$(TERMINU_VERSION="$TERMINU_VERSION" scripts/release/build-version.sh)" \
+    && CGO_ENABLED=0 go build -trimpath \
+       -ldflags="-s -w -X github.com/jedafe/terminu/internal/server.Version=${version}" \
+       -o /out/terminu-server ./cmd/terminu-server
 
 # util-linux ships nsenter — required for TU_LOCAL_TARGET_MODE=nsenter
 # (ADR-006 host-access path; needs privileged + pid:host at runtime).

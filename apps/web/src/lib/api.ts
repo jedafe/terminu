@@ -475,6 +475,7 @@ export interface BuilderSurfaceEntry {
 	name: string;
 	source: string;
 	detail?: string;
+	scope?: string;
 	transport?: string;
 	executable?: string;
 }

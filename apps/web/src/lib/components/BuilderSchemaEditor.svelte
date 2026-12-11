@@ -3,7 +3,7 @@
 	import { untrack } from 'svelte';
 	import { api, ApiError, type BuilderField, type BuilderTemplate } from '$lib/api';
 	import BuilderChoiceEditor, { type BuilderChoice } from './BuilderChoiceEditor.svelte';
-	import { buildTemplateValues, duplicateChoiceValues, invalidChoiceDefaults, normalizeChoiceDraft } from '$lib/builderSchema';
+	import { buildTemplateValues, duplicateChoiceValues, invalidChoiceDefaults, normalizeChoiceDraft, parseBuilderNumberInput } from '$lib/builderSchema';
 
 	type Row = BuilderField | BuilderTemplate;
 	let {
@@ -79,9 +79,7 @@
 		if (fieldType === 'text') return textDefault;
 		if (fieldType === 'number') {
 			if (numberDefault.trim() === '') throw new Error('enter a numeric default or turn off the default');
-			const n = Number(numberDefault);
-			if (!Number.isFinite(n)) throw new Error('default must be a finite number');
-			return n;
+			return parseBuilderNumberInput(numberDefault, 'default');
 		}
 		return toggleDefault;
 	}

@@ -58,13 +58,18 @@ Use it only when the standard gate is impossible.
 
 ## Release artifacts and local verification
 
-The release pipeline scripts are placement-independent:
+The release pipeline scripts are placement-independent. Build artifacts are
+stamped with the exact tag, the git describe string, or `dev+<commit>`;
+`TERMINU_VERSION` may override that build metadata explicitly. Exporting it
+before the smoke gates also makes them assert the health endpoint reports
+the same build identity:
 
 ```sh
+export TERMINU_VERSION="$(scripts/release/build-version.sh)"
 scripts/release/build-binary.sh dist/terminu-server
 go build -o dist/tu-budget ./cmd/tu-budget
 scripts/ci/budget-gates.sh dist/terminu-server dist/tu-budget
-docker build -t terminu:local .
+docker build --build-arg TERMINU_VERSION="$TERMINU_VERSION" -t terminu:local .
 scripts/ci/container-smoke.sh terminu:local dist/tu-budget
 ```
 

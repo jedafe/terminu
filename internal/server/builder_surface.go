@@ -20,6 +20,7 @@ type builderSurfaceEntry struct {
 	Name       string `json:"name"`
 	Source     string `json:"source"`
 	Detail     string `json:"detail,omitempty"`
+	Scope      string `json:"scope,omitempty"`
 	Transport  string `json:"transport,omitempty"`
 	Executable string `json:"executable,omitempty"`
 }
@@ -86,11 +87,13 @@ func mcpServerShape(raw json.RawMessage) (transport, executable string, ok, part
 	if err := json.Unmarshal(raw, &obj); err != nil || obj == nil {
 		return "", "", false, true
 	}
+	transportDeclared := false
 	for _, key := range []string{"type", "transport"} {
 		rawValue, exists := obj[key]
 		if !exists {
 			continue
 		}
+		transportDeclared = true
 		var v string
 		if json.Unmarshal(rawValue, &v) == nil && validTransportName(v) {
 			transport = v
@@ -98,10 +101,16 @@ func mcpServerShape(raw json.RawMessage) (transport, executable string, ok, part
 		}
 		partial = true
 	}
+	_, hasURL := obj["url"]
+	_, hasCommand := obj["command"]
 	if transport == "" {
-		if _, exists := obj["url"]; exists {
-			transport = "http"
-		} else if _, exists := obj["command"]; exists {
+		if hasURL && !transportDeclared {
+			// Claude-shaped MCP config treats a url entry with no explicit type
+			// as invalid and skips it. Inferring http here would overstate the
+			// awareness surface; omit the entry and mark the file partial.
+			return "", "", false, true
+		}
+		if !transportDeclared && hasCommand {
 			transport = "stdio"
 		}
 	}
@@ -118,7 +127,7 @@ func mcpServerShape(raw json.RawMessage) (transport, executable string, ok, part
 	return transport, executable, true, partial
 }
 
-func mcpEntriesFromServers(servers map[string]json.RawMessage, source, detail string) ([]builderSurfaceEntry, bool) {
+func mcpEntriesFromServers(servers map[string]json.RawMessage, source, detail, scope string) ([]builderSurfaceEntry, bool) {
 	entries := make([]builderSurfaceEntry, 0, len(servers))
 	partial := false
 	names := make([]string, 0, len(servers))
@@ -133,7 +142,7 @@ func mcpEntriesFromServers(servers map[string]json.RawMessage, source, detail st
 			continue
 		}
 		partial = partial || shapePartial
-		entries = append(entries, builderSurfaceEntry{Kind: "mcp_server", Name: name, Source: source, Detail: detail, Transport: transport, Executable: executable})
+		entries = append(entries, builderSurfaceEntry{Kind: "mcp_server", Name: name, Source: source, Detail: detail, Scope: scope, Transport: transport, Executable: executable})
 	}
 	return entries, partial
 }
@@ -152,10 +161,10 @@ func parseMCPConfigDocument(body []byte, source, detail, cwd string) ([]builderS
 	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
 		return nil, true, errors.New("trailing JSON data")
 	}
-	entries, partial := mcpEntriesFromServers(doc.MCPServers, source, detail)
+	entries, partial := mcpEntriesFromServers(doc.MCPServers, source, detail, source)
 	if source == "user" && cwd != "" {
 		if project, ok := doc.Projects[cwd]; ok {
-			projectEntries, projectPartial := mcpEntriesFromServers(project.MCPServers, source, detail)
+			projectEntries, projectPartial := mcpEntriesFromServers(project.MCPServers, source, detail, "local")
 			entries = append(projectEntries, entries...)
 			partial = partial || projectPartial
 		}
@@ -178,6 +187,75 @@ func readMCPSurfaceConfig(path, source, detail, cwd string, maxBytes int64) ([]b
 		return nil, true
 	}
 	return entries, partial
+}
+
+const builderMaxSurfaceDetailRunes = 160
+
+// redactedSlashSurfaceDetail keeps operator-authored command descriptions but
+// drops implementation paths and control bytes. Slash evidence is shared with
+// §04 command discovery, where absolute paths can be useful; the builder
+// surface only needs a compact label/basis.
+func redactedSlashSurfaceDetail(detail string) string {
+	detail = strings.TrimSpace(detail)
+	if strings.HasPrefix(detail, "user command — ") {
+		return ""
+	}
+	var out strings.Builder
+	runes := 0
+	truncated := false
+	for _, r := range detail {
+		if r < 0x20 || r == 0x7f {
+			continue
+		}
+		if runes == builderMaxSurfaceDetailRunes {
+			truncated = true
+			break
+		}
+		out.WriteRune(r)
+		runes++
+	}
+	if truncated {
+		out.WriteRune('…')
+	}
+	return out.String()
+}
+
+func surfaceScopeRank(scope string) int {
+	switch scope {
+	case "local":
+		return 3
+	case "project":
+		return 2
+	case "user":
+		return 1
+	default:
+		return 0
+	}
+}
+
+// resolveEffectiveSurfaceEntries applies the MCP scope shadowing rule for
+// entries that describe one effective agent configuration: local beats project,
+// project beats user. It deliberately does not merge fields across scopes.
+// Slash entries are independent evidence and pass through unchanged.
+func resolveEffectiveSurfaceEntries(entries []builderSurfaceEntry) []builderSurfaceEntry {
+	out := make([]builderSurfaceEntry, 0, len(entries))
+	bestMCP := map[string]int{}
+	for _, entry := range entries {
+		if entry.Kind != "mcp_server" {
+			out = append(out, entry)
+			continue
+		}
+		idx, exists := bestMCP[entry.Name]
+		if !exists {
+			bestMCP[entry.Name] = len(out)
+			out = append(out, entry)
+			continue
+		}
+		if surfaceScopeRank(entry.Scope) > surfaceScopeRank(out[idx].Scope) {
+			out[idx] = entry
+		}
+	}
+	return out
 }
 
 func dedupeSurfaceEntries(entries []builderSurfaceEntry) []builderSurfaceEntry {
@@ -237,7 +315,7 @@ func (s *Server) builderSurface(w http.ResponseWriter, r *http.Request) {
 	if tool != "" {
 		for name, detail := range slashEvidence(tool, cwd, s.sessionHome(), nil) {
 			name = "/" + strings.TrimLeft(name, "/")
-			entries = append(entries, builderSurfaceEntry{Kind: "slash_command", Name: name, Source: "skills", Detail: detail})
+			entries = append(entries, builderSurfaceEntry{Kind: "slash_command", Name: name, Source: "skills", Detail: redactedSlashSurfaceDetail(detail)})
 		}
 	}
 	maxBytes := int64(256 * 1024)
@@ -257,7 +335,7 @@ func (s *Server) builderSurface(w http.ResponseWriter, r *http.Request) {
 		entries = append(entries, userEntries...)
 		partial = partial || userPartial
 	}
-	entries = dedupeSurfaceEntries(entries)
+	entries = dedupeSurfaceEntries(resolveEffectiveSurfaceEntries(entries))
 	writeJSON(w, http.StatusOK, builderSurfaceOut{
 		Enabled: true, SessionID: id, Tool: tool, Entries: entries, Partial: partial,
 	})

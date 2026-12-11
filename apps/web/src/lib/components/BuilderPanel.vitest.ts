@@ -68,6 +68,17 @@ beforeEach(() => {
 		const path = String(input);
 		if (path.includes('/api/prompt-builder/schema')) return jsonResponse(schema);
 		if (path.includes('/api/prompt-builder/assemble')) return jsonResponse({ text: 'preview' });
+		if (path.includes('/api/prompt-builder/surface/')) {
+			return jsonResponse({
+				session_id: 's1',
+				tool: 'claude',
+				partial: false,
+				entries: [
+					{ kind: 'mcp_server', name: 'japa', source: 'user', scope: 'local', transport: 'stdio', executable: 'node' },
+					{ kind: 'slash_command', name: '/review', source: 'skills' }
+				]
+			});
+		}
 		return jsonResponse([]);
 	});
 	vi.stubGlobal('fetch', fetchMock);
@@ -103,4 +114,15 @@ describe('BuilderPanel pack visibility', () => {
 
 		expect((screen.getByRole('textbox') as HTMLTextAreaElement).value).toBe('pack-local draft');
 	});
+
+	it('labels awareness as detected and shows effective MCP scope metadata', async () => {
+		render(BuilderPanel, { sessionId: 's1', onclose: vi.fn() });
+
+		await screen.findByText('japa');
+		expect(screen.getByText(/detected commands & connectors/)).toBeTruthy();
+		expect(screen.queryByText(/available commands & connectors/)).toBeNull();
+		expect(screen.getByText('mcp server · user · local · stdio')).toBeTruthy();
+		expect(screen.getByText('/review')).toBeTruthy();
+	});
+
 });

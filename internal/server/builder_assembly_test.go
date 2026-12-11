@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"strings"
@@ -225,5 +226,70 @@ func TestBuilderAssemblyRejectsOversizeInput(t *testing.T) {
 	res = builderRequest(t, f, http.MethodPost, "/api/prompt-builder/assemble", admin, huge)
 	if res.status != http.StatusBadRequest || res.code != "bad_request" {
 		t.Fatalf("oversize body = %d %s", res.status, res.body[:min(len(res.body), 200)])
+	}
+}
+
+func TestBuilderCanonicalNumberExactDecimal(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{"1e3", "1000"},
+		{"1e+3", "1000"},
+		{"1.2300", "1.23"},
+		{"0.0012300", "0.00123"},
+		{"12.3400e-2", "0.1234"},
+		{"-0", "0"},
+		{"-0.000", "0"},
+		{"9007199254740993", "9007199254740993"},
+		{"9007199254740993.123", "9007199254740993.123"},
+		{"1e255", "1" + strings.Repeat("0", 255)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.in, func(t *testing.T) {
+			got, ok := builderCanonicalNumber(json.Number(tc.in))
+			if !ok || got != tc.want {
+				t.Fatalf("canonical number = %q, %v; want %q", got, ok, tc.want)
+			}
+		})
+	}
+	for _, in := range []string{"1e256", "1e999", "1e-300", "01", "1.", ".1", "1e"} {
+		if got, ok := builderCanonicalNumber(json.Number(in)); ok {
+			t.Fatalf("invalid/oversize number %q canonicalized as %q", in, got)
+		}
+	}
+}
+
+func TestAssembleBuilderDataPreservesExactJSONNumber(t *testing.T) {
+	fields := []builderFieldData{{Pack: "coding", Key: "count", Label: "Count", Type: "number", Fragment: "Count: {{value}}\n", Enabled: true}}
+	text, err := assembleBuilderData("coding", "{{field:count}}", map[string]any{}, map[string]any{
+		"count": json.Number("9007199254740993"),
+	}, fields)
+	if err != nil {
+		t.Fatalf("exact number assemble: %v", err)
+	}
+	if text != "Count: 9007199254740993\n" {
+		t.Fatalf("exact number output %q", text)
+	}
+}
+
+func TestBuilderAssembleHTTPPreservesExactJSONNumber(t *testing.T) {
+	ctx := context.Background()
+	f := newBuilderAPIFixture(t, true)
+	defer f.close()
+	if err := SyncBuilderSeeds(ctx, f.db); err != nil {
+		t.Fatalf("seed sync: %v", err)
+	}
+	operator := f.login("operator", "operator-pass")
+	res := builderRequest(t, f, http.MethodPost, "/api/prompt-builder/assemble", operator,
+		`{"pack":"content-creation","skeleton":"{{field:length}}","values":{"length":9007199254740993}}`)
+	if res.status != http.StatusOK {
+		t.Fatalf("exact-number assemble = %d %s", res.status, res.body)
+	}
+	var out struct {
+		Text string `json:"text"`
+	}
+	if err := json.Unmarshal(res.data, &out); err != nil {
+		t.Fatalf("decode assemble: %v", err)
+	}
+	if out.Text != "\n## Target length\nApproximately 9007199254740993 words.\n" {
+		t.Fatalf("exact-number output = %q", out.Text)
 	}
 }
