@@ -7,13 +7,14 @@
 	import { api, ApiError, type BuilderField, type BuilderPack, type BuilderSchema, type BuilderSurface, type BuilderTemplate } from '$lib/api';
 	import { me } from '$lib/stores';
 	import { copyText } from '$lib/clipboard';
-	import BuilderSchemaEditor from './BuilderSchemaEditor.svelte';
 	import BuilderChoiceEditor, { type BuilderChoice } from './BuilderChoiceEditor.svelte';
 	import { duplicateChoiceValues, mergeDraftValues, normalizeChoiceDraft, uniqueTemplateKey } from '$lib/builderSchema';
 
 	let { sessionId = '', onclose }: { sessionId?: string; onclose: () => void } = $props();
 
 	type DeleteTarget = { kind: 'field'; row: BuilderField } | { kind: 'template'; row: BuilderTemplate };
+	type SchemaEditorComponent = typeof import('./BuilderSchemaEditor.svelte').default;
+
 
 	let schema = $state<BuilderSchema | null>(null);
 	let allFields = $state<BuilderField[]>([]);
@@ -56,6 +57,8 @@
 	let editRow = $state<BuilderField | BuilderTemplate | null>(null);
 	let pendingDelete = $state<DeleteTarget | null>(null);
 	let adminBusy = $state(false);
+	let SchemaEditorComponent = $state<SchemaEditorComponent | null>(null);
+	let schemaEditorPromise: Promise<void> | null = null;
 	let asmTimer: ReturnType<typeof setTimeout> | undefined;
 	let assembleSeq = 0;
 	let loadSeq = 0;
@@ -89,6 +92,18 @@
 			adminRowsState = 'error';
 			adminRowsError = e instanceof ApiError ? e.message : 'schema administration rows failed to load';
 		}
+	}
+
+	function ensureSchemaEditor() {
+		if (SchemaEditorComponent || schemaEditorPromise) return;
+		schemaEditorPromise = import('./BuilderSchemaEditor.svelte')
+			.then((mod) => {
+				SchemaEditorComponent = mod.default;
+			})
+			.catch(() => {
+				schemaEditorPromise = null;
+				err = 'schema editor failed to load — retry';
+			});
 	}
 
 	async function load() {
@@ -358,6 +373,7 @@
 	}
 	function openEditor(kind: 'field' | 'template', row: BuilderField | BuilderTemplate) {
 		err = '';
+		ensureSchemaEditor();
 		editKind = kind;
 		editID = row.id;
 		editRow = row;
@@ -388,6 +404,9 @@
 				if (seq === surfaceSeq) surface = { session_id: id, tool: '', entries: [], partial: true };
 			});
 	}
+	$effect(() => {
+		if (isAdmin) ensureSchemaEditor();
+	});
 	$effect(() => {
 		if (!sessionId) {
 			surfaceSeq++;
@@ -421,7 +440,7 @@
 		<div class="bempty">prompt builder is disabled</div>
 	{:else}
 		<div class="surf">
-			<div class="slabel surfhead"><span>surface {surface?.partial ? '· inferred/partial' : ''}</span>{#if sessionId}<button class="surfrefresh" onclick={() => loadSurface(sessionId)}>refresh</button>{/if}</div>
+			<div class="slabel surfhead"><span>available commands & connectors {surface?.partial ? '· inferred/partial' : ''}</span>{#if sessionId}<button class="surfrefresh" onclick={() => loadSurface(sessionId)}>refresh</button>{/if}</div>
 			{#if !sessionId}<div class="smuted">unscoped — no foreground agent</div>
 			{:else if !surface}<div class="smuted">loading…</div>
 			{:else if surface.entries.length === 0}<div class="smuted">no redacted entries found</div>
@@ -438,12 +457,12 @@
 		</div>
 
 		<div class="picker">
-			<label>pack
+			<label>workload pack
 				<select value={packKey} onchange={(e) => selectPack(e.currentTarget.value)}>
 					{#each schema.packs as p}<option value={p.pack}>{p.pack}</option>{/each}
 				</select>
 			</label>
-			<label>template
+			<label>prompt template
 				<select value={templateId} onchange={(e) => chooseTemplate(pack?.templates.find((t) => t.id === Number(e.currentTarget.value)), pack, false)}>
 					{#each pack?.templates ?? [] as t}<option value={t.id}>{t.name}</option>{/each}
 				</select>
@@ -484,14 +503,14 @@
 			</section>
 		{/each}
 
-		<div class="previewhead">exact backend preview {assembling ? '…' : ''}</div>
+		<div class="previewhead">exact prompt preview {assembling ? '…' : ''}</div>
 		<pre class="preview">{preview}</pre>
 		<div class="delivery">copy-only delivery — Terminu never pastes, types, or sends automatically{stale ? '; update pending' : ''}</div>
 		<button class="copy" disabled={!assemblyValid || stale || assembling} onclick={() => void copyPreview()}>{copied ? 'copied' : 'copy prompt'}</button>
 
 		{#if isAdmin}
 			<details class="adminbox">
-				<summary>template/schema management — plaintext, never credentials</summary>
+				<summary>prompt structure management — plaintext, never credentials</summary>
 				{#if pendingDelete}
 					<div class="confirmdelete">
 						<span>delete custom {pendingDelete.kind} {pendingDelete.row.pack}/{pendingDelete.row.key}?</span>
@@ -504,19 +523,28 @@
 					<div class="berr">{adminRowsError}</div>
 					<button onclick={() => void loadAdminRows()}>retry schema administration load</button>
 				{/if}
-				<label>new template key<input aria-label="copy template key" bind:value={saveKey} /></label>
-				<label>new template name<input aria-label="copy template name" bind:value={saveName} /></label>
+				<div class="adminintro">Adjust reusable prompt structure here. Keys are stable identifiers; templates and values are plaintext, never credentials.</div>
+				<div class="slabel">copy current composition</div>
+				<label>key for copied template<input aria-label="copy template key" bind:value={saveKey} /></label>
+				<label>display name<input aria-label="copy template name" bind:value={saveName} /></label>
 				<button disabled={!template || adminBusy} onclick={() => void saveTemplate()}>save current values as template</button>
-				<button disabled={adminBusy} onclick={() => { addOpen = !addOpen; if (!fieldPack) fieldPack = pack?.pack ?? ''; }}>{addOpen ? 'hide' : 'add'} field</button>
-				<button disabled={adminBusy} onclick={() => { addTemplateOpen = !addTemplateOpen; if (!newTemplatePack) newTemplatePack = pack?.pack ?? ''; }}>{addTemplateOpen ? 'hide' : 'add'} template</button>
+				<div class="slabel">create fields or templates</div>
+				<div class="adminactions">
+					<button disabled={adminBusy} onclick={() => { addOpen = !addOpen; if (!fieldPack) fieldPack = pack?.pack ?? ''; }}>{addOpen ? 'hide' : 'add'} field</button>
+					<button disabled={adminBusy} onclick={() => { addTemplateOpen = !addTemplateOpen; if (!newTemplatePack) newTemplatePack = pack?.pack ?? ''; }}>{addTemplateOpen ? 'hide' : 'add'} template</button>
+				</div>
 
 				{#if editKind && editRow}
 					{#key `${editKind}:${editID}`}
-						<BuilderSchemaEditor kind={editKind} row={editRow} packFields={allFields.filter((f) => f.pack === editRow?.pack)} fieldsReady={fieldsReadyForEditor} fieldsError={adminRowsError} oncancel={closeEditor} onsaved={editorSaved} />
+						{#if SchemaEditorComponent}
+							<SchemaEditorComponent kind={editKind} row={editRow} packFields={allFields.filter((f) => f.pack === editRow?.pack)} fieldsReady={fieldsReadyForEditor} fieldsError={adminRowsError} oncancel={closeEditor} onsaved={editorSaved} />
+						{:else}
+							<div class="smuted">loading schema editor…</div>
+						{/if}
 					{/key}
 				{/if}
 				{#if adminRowsState === 'ready'}
-					<div class="slabel">templates</div>
+					<div class="slabel">existing templates</div>
 					{#each allTemplates as t}
 						<div class="disabledrow"><span>{t.name} <small>{t.pack}/{t.key}{t.enabled ? '' : ' · disabled'}</small></span><span><button disabled={adminBusy} onclick={() => void toggleTemplate(t)}>{t.enabled ? 'disable' : 'enable'}</button>{#if t.origin === 'custom'}<button disabled={adminBusy} onclick={() => requestDelete({kind:'template',row:t})}>delete</button>{/if}<button onclick={() => openEditor('template', t)}>edit</button></span></div>
 					{/each}
@@ -529,12 +557,12 @@
 				{/if}
 				{#if addOpen}
 					<div class="slabel">new field</div>
-					<label>pack<input aria-label="new field pack" bind:value={fieldPack} placeholder="existing-or-new-pack" /></label>
-					<label>key<input aria-label="new field key" bind:value={fieldKey} placeholder="lowercase-key" /></label>
+					<label>workload pack<input aria-label="new field pack" bind:value={fieldPack} placeholder="existing-or-new-pack" /></label>
+					<label>stable key<input aria-label="new field key" bind:value={fieldKey} placeholder="lowercase-key" /></label>
 					<label>label<input aria-label="new field label" bind:value={fieldLabel} /></label>
 					<label>type<select bind:value={fieldType}><option value="text">text</option><option value="number">number</option><option value="toggle">toggle</option><option value="select">single choice</option><option value="chips">multiple choices</option></select></label>
 					<label>help<input aria-label="new field help" bind:value={fieldHelp} /></label>
-					<label>fragment<input aria-label="new field fragment" bind:value={fieldFragment} /></label>
+					<label>output fragment<input aria-label="new field fragment" bind:value={fieldFragment} /></label>
 					{#if fieldType === 'select' || fieldType === 'chips'}
 						<BuilderChoiceEditor bind:choices={addOptionDraft} />
 					{/if}
@@ -542,9 +570,9 @@
 				{/if}
 				{#if addTemplateOpen}
 					<div class="slabel">new template</div>
-					<label>pack<input aria-label="new template pack" bind:value={newTemplatePack} placeholder="existing-or-new-pack" /></label>
-					<label>key<input aria-label="new template key" bind:value={newTemplateKey} placeholder="lowercase-key" /></label>
-					<label>name<input aria-label="new template name" bind:value={newTemplateName} /></label>
+					<label>workload pack<input aria-label="new template pack" bind:value={newTemplatePack} placeholder="existing-or-new-pack" /></label>
+					<label>stable key<input aria-label="new template key" bind:value={newTemplateKey} placeholder="lowercase-key" /></label>
+					<label>display name<input aria-label="new template name" bind:value={newTemplateName} /></label>
 					<label>description<textarea aria-label="new template description" rows="2" bind:value={newTemplateDescription}></textarea></label>
 					<label>prompt skeleton<textarea aria-label="new template skeleton" rows="6" bind:value={newTemplateSkeleton} placeholder={'Use {{field:key}} placeholders'}></textarea></label>
 					<div class="smuted">Preset values can be edited after the template is created.</div>
@@ -556,6 +584,6 @@
 </div>
 
 <style>
-	.bwrap{flex:1;min-height:0;overflow-y:auto;overscroll-behavior:contain;padding:10px 12px 18px;color:#d7e1f0;font:12px ui-monospace,monospace}
-	.bhead{display:flex;align-items:start;gap:8px}.btitle{font-size:14px;color:#e6f2ff}.bsub,.smuted,.fhelp,.tdesc{color:#7b8ca3;font-size:10px}.bx{margin-left:auto;min-width:44px;min-height:44px;border:0;background:transparent;color:#4a5568}.berr{margin:6px 0;padding:8px;border:1px solid #663;background:#241b0d;color:#ffd28a}.bnote{margin:6px 0;color:#83e0aa}.bempty{padding:28px 8px;color:#7b8ca3}.surf,.packsec,.previewhead{margin-top:10px}.slabel{font-size:10px;color:#8fa3bd;margin:8px 0 5px}.surfhead{display:flex;align-items:center;justify-content:space-between;gap:8px}.surfrefresh{min-width:44px;min-height:44px;border:1px solid #22304a;border-radius:8px;background:#0d1622;color:#c9d7e8;font:inherit}.chips{display:flex;flex-wrap:wrap;gap:6px}.chip,.copy,.toggle,.adminbox button,.fadmin button{min-width:44px;min-height:44px;border:1px solid #22304a;border-radius:8px;background:#0d1622;color:#c9d7e8;padding:7px 10px;font:inherit}.chip.on,.toggle.on{border-color:#2b7fff;background:#102a4a;color:#e6f2ff}.chip.surface{display:flex;flex-direction:column;align-items:flex-start;gap:1px;border-style:dashed;color:#9bd5ff}.chip.surface small{font-size:8px;color:#6f91ad}.picker{display:grid;grid-template-columns:1fr;gap:8px;margin-top:12px}.picker label,.adminbox label{display:flex;flex-direction:column;gap:4px;color:#8fa3bd;font-size:10px}select,input,textarea{box-sizing:border-box;width:100%;min-height:44px;border:1px solid #22304a;border-radius:8px;background:#0d1117;color:#d7e1f0;padding:9px;font:inherit}textarea{resize:vertical;line-height:1.35}.sechead{width:100%;min-height:44px;text-align:left;border:0;background:transparent;color:#9fc4ff;font:inherit}.field{border-top:1px solid #172033;padding:9px 0}.field.inactive{opacity:.55}.flabel{display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px;color:#d7e1f0;margin-bottom:5px}.flabel>span:first-child{min-width:0;overflow-wrap:anywhere}.fadmin{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:3px}.fadmin button{min-height:44px;padding:2px 8px;font-size:11px}.preview{white-space:pre-wrap;word-break:break-word;min-height:130px;max-height:36vh;overflow:auto;margin:7px 0;padding:10px;border:1px solid #22304a;border-radius:8px;background:#090d13;color:#e6f2ff;line-height:1.4}.delivery{font-size:10px;color:#7b8ca3;margin:-3px 0 6px}.copy{width:100%;color:#e6f2ff;background:#12395f}.copy:disabled{opacity:.45}.adminbox{margin-top:12px;border-top:1px solid #172033;padding-top:10px}.adminbox summary{min-height:44px;color:#d0a24a}.adminbox>*{margin-top:8px}.disabledrow{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;color:#8fa3bd}.disabledrow>span:first-child{flex:1 1 120px;min-width:0;overflow-wrap:anywhere}.disabledrow>span:last-child{display:flex;flex-wrap:wrap;gap:3px}.disabledrow button{min-height:44px}.confirmdelete{display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:6px;align-items:center;padding:8px;border:1px solid #664422;border-radius:8px;background:#241b0d;color:#ffd28a}.confirmdelete span{min-width:0;overflow-wrap:anywhere}@media(max-width:560px){.confirmdelete{grid-template-columns:1fr 1fr}.confirmdelete span{grid-column:1/-1}}.adminbox button:disabled,.fadmin button:disabled{opacity:.45}
+	.bwrap{flex:1;min-height:0;overflow-y:auto;overscroll-behavior:contain;padding:10px 12px 18px;color:#d7e1f0;font:13px ui-monospace,monospace}
+	.bhead{display:flex;align-items:start;gap:8px}.btitle{font-size:14px;color:#e6f2ff}.bsub,.smuted,.fhelp,.tdesc,.adminintro{color:#7b8ca3;font-size:11px;line-height:1.35}.bx{margin-left:auto;min-width:44px;min-height:44px;border:0;background:transparent;color:#4a5568}.berr{margin:6px 0;padding:8px;border:1px solid #663;background:#241b0d;color:#ffd28a}.bnote{margin:6px 0;color:#83e0aa}.bempty{padding:28px 8px;color:#7b8ca3}.surf,.packsec,.previewhead{margin-top:10px}.slabel{font-size:11px;color:#9fc4ff;margin:10px 0 6px;font-weight:600}.surfhead{display:flex;align-items:center;justify-content:space-between;gap:8px}.surfrefresh{min-width:44px;min-height:44px;border:1px solid #22304a;border-radius:8px;background:#0d1622;color:#c9d7e8;font:inherit}.chips{display:flex;flex-wrap:wrap;gap:6px}.chip,.copy,.toggle,.adminbox button,.fadmin button{min-width:44px;min-height:44px;border:1px solid #22304a;border-radius:8px;background:#0d1622;color:#c9d7e8;padding:7px 10px;font:inherit}.chip.on,.toggle.on{border-color:#2b7fff;background:#102a4a;color:#e6f2ff}.chip.surface{display:flex;flex-direction:column;align-items:flex-start;gap:1px;border-style:dashed;color:#9bd5ff}.chip.surface small{font-size:9px;color:#7da2c2}.picker{display:grid;grid-template-columns:1fr;gap:8px;margin-top:12px}.picker label,.adminbox label{display:flex;flex-direction:column;gap:4px;color:#9aabc2;font-size:11px}select,input,textarea{box-sizing:border-box;width:100%;min-height:44px;border:1px solid #22304a;border-radius:8px;background:#0d1117;color:#d7e1f0;padding:9px;font:inherit}textarea{resize:vertical;line-height:1.35}.sechead{width:100%;min-height:44px;text-align:left;border:0;background:transparent;color:#9fc4ff;font:inherit}.field{border-top:1px solid #172033;padding:9px 0}.field.inactive{opacity:.55}.flabel{display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px;color:#d7e1f0;margin-bottom:5px}.flabel>span:first-child{min-width:0;overflow-wrap:anywhere}.fadmin{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:3px}.fadmin button{min-height:44px;padding:2px 9px;font-size:12px}.preview{white-space:pre-wrap;word-break:break-word;min-height:130px;max-height:36vh;overflow:auto;margin:7px 0;padding:10px;border:1px solid #22304a;border-radius:8px;background:#090d13;color:#e6f2ff;line-height:1.4}.delivery{font-size:10px;color:#7b8ca3;margin:-3px 0 6px}.copy{width:100%;color:#e6f2ff;background:#12395f}.copy:disabled{opacity:.45}.adminbox{margin-top:12px;border:1px solid #22304a;border-radius:10px;background:#0a101a;padding:8px}.adminbox summary{min-height:44px;color:#d0a24a;font-size:13px;font-weight:600}.adminactions{display:grid;grid-template-columns:1fr 1fr;gap:6px}.adminbox>*{margin-top:8px}.disabledrow{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;color:#8fa3bd}.disabledrow>span:first-child{flex:1 1 120px;min-width:0;overflow-wrap:anywhere}.disabledrow>span:last-child{display:flex;flex-wrap:wrap;gap:3px}.disabledrow button{min-height:44px}.confirmdelete{display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:6px;align-items:center;padding:8px;border:1px solid #664422;border-radius:8px;background:#241b0d;color:#ffd28a}.confirmdelete span{min-width:0;overflow-wrap:anywhere}@media(max-width:560px){.confirmdelete{grid-template-columns:1fr 1fr}.confirmdelete span{grid-column:1/-1}}.adminbox button:disabled,.fadmin button:disabled{opacity:.45}
 </style>

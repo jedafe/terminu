@@ -51,6 +51,9 @@ jobs:
       - name: bun test
         working-directory: apps/web
         run: bun test
+      - name: component regressions
+        working-directory: apps/web
+        run: bun run test:components
       - name: build
         working-directory: apps/web
         run: bun run build
