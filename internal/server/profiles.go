@@ -363,6 +363,7 @@ func (s *Server) launchProfile(w http.ResponseWriter, r *http.Request) {
 		Cwd       string `json:"cwd"`
 		Cols      int    `json:"cols"`
 		Rows      int    `json:"rows"`
+		Target    string `json:"target"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeErr(w, 400, "bad_request", "invalid JSON")
@@ -395,9 +396,13 @@ func (s *Server) launchProfile(w http.ResponseWriter, r *http.Request) {
 	if name == "" {
 		name = prof.Name
 	}
+	target := body.Target
+	if target == "" {
+		target = "local"
+	}
 	p := principal(r)
 	op := broker.Op{
-		Actor: p, Action: "agent.launch", Target: "local",
+		Actor: p, Action: "agent.launch", Target: target,
 		Risk: broker.RiskControlled,
 	}
 	if err := s.br.Check(op); err != nil {
@@ -405,7 +410,7 @@ func (s *Server) launchProfile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req := domain.SpawnRequest{
-		Name: name, Cwd: cwd, Env: prof.Env,
+		Name: name, Cwd: cwd, Env: prof.Env, Target: target,
 		Cols: body.Cols, Rows: body.Rows,
 		Tool: prof.Tool, // §05: profile binding arms detection from first byte
 	}

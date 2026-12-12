@@ -62,18 +62,11 @@ func (s *Server) connectSSHProfile(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// writeSSHConnectErr maps the typed transport errors onto the catalog
-// codes — trust errors are 409s carrying the decision material, auth is
-// 502 without explanation, unreachable is 502, restriction 403.
-func (s *Server) writeSSHConnectErr(w http.ResponseWriter, err error) {
-	if errors.Is(err, broker.ErrRestricted) {
-		writeErr(w, 403, "action_restricted", "role may not connect ssh profiles")
-		return
-	}
-	if broker.IsAuditError(err) {
-		writeAuditErr(w)
-		return
-	}
+// writeConnErr is the shared typed-transport-error mapper — spawn and
+// connect-test surface identical trust/auth/unreachable answers because
+// the trust gate is one gate (§08). Returns false when the error is not
+// a transport-classification error and the caller should map it itself.
+func writeConnErr(w http.ResponseWriter, err error) bool {
 	var unknown *conn.HostKeyUnknownError
 	var changed *conn.HostKeyChangedError
 	switch {
@@ -93,6 +86,24 @@ func (s *Server) writeSSHConnectErr(w http.ResponseWriter, err error) {
 	case errors.Is(err, conn.ErrUnreachable):
 		writeErr(w, 502, "target_unreachable", err.Error())
 	default:
+		return false
+	}
+	return true
+}
+
+// writeSSHConnectErr maps the typed transport errors onto the catalog
+// codes — trust errors are 409s carrying the decision material, auth is
+// 502 without explanation, unreachable is 502, restriction 403.
+func (s *Server) writeSSHConnectErr(w http.ResponseWriter, err error) {
+	if errors.Is(err, broker.ErrRestricted) {
+		writeErr(w, 403, "action_restricted", "role may not connect ssh profiles")
+		return
+	}
+	if broker.IsAuditError(err) {
+		writeAuditErr(w)
+		return
+	}
+	if !writeConnErr(w, err) {
 		s.internalErr(w, err)
 	}
 }

@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -23,6 +24,7 @@ import (
 	"github.com/jedafe/terminu/internal/auth"
 	"github.com/jedafe/terminu/internal/broker"
 	"github.com/jedafe/terminu/internal/config"
+	"github.com/jedafe/terminu/internal/conn"
 	"github.com/jedafe/terminu/internal/db/gen"
 	"github.com/jedafe/terminu/internal/domain"
 	"github.com/jedafe/terminu/internal/hostctx"
@@ -34,7 +36,10 @@ import (
 // Manager is the session registry — the only PTY spawn point, reached
 // exclusively through the broker.
 type Manager struct {
-	cfg     *config.Config
+	cfg *config.Config
+	// sshConn is the SSH transport manager — wired by SetSSH. Spawning an
+	// ssh target without it is a configuration error, never a panic.
+	sshConn *conn.Manager
 	q       *gen.Queries
 	mu      sync.Mutex
 	spawnMu sync.Mutex // serializes the cap-check→spawn sequence
@@ -123,17 +128,28 @@ type SpawnPlan struct {
 	execArgs []string
 }
 
-// Target returns the normalized execution target kind.
+// Target returns the normalized execution target — kind plus id, so an
+// ssh audit row records WHICH profile it ran against, not just "ssh".
 func (p *SpawnPlan) Target() string {
 	if p == nil || p.rec == nil {
 		return ""
 	}
-	return p.rec.Target.Kind
+	return p.rec.Target.String()
 }
 
-// AuditArgv is the exact argv passed to exec.Command for this plan.
+// AuditArgv is the exact argv the execution target receives for this
+// plan. Locally that is the literal exec.Command argv after placement
+// wrapping; for ssh it is the structured remote argv — the wire's single
+// command string is only ever the fixture-tested quoting composition of
+// exactly these elements (§08), so recording them records the truth.
 func (p *SpawnPlan) AuditArgv() []string {
-	if p == nil || p.execName == "" {
+	if p == nil || p.rec == nil {
+		return nil
+	}
+	if p.rec.Target.Kind == "ssh" {
+		return append([]string(nil), p.rec.Argv...)
+	}
+	if p.execName == "" {
 		return nil
 	}
 	out := append([]string{p.execName}, p.execArgs...)
@@ -144,22 +160,48 @@ func (p *SpawnPlan) AuditArgv() []string {
 // a process. The cap check deliberately stays in SpawnPlanned: it must be
 // atomic with the row insert, not part of a plan that may sit unused.
 func (m *Manager) PlanSpawn(req domain.SpawnRequest) (*SpawnPlan, error) {
-	shell := req.Shell
-	if shell == "" {
-		shell = m.cfg.DefaultShell
-	}
-	if shell == "" {
-		shell = "/bin/sh"
-	}
 	tgt := domain.ParseTarget(req.Target)
 	if tgt.Kind == "" {
 		tgt.Kind = "local"
 	}
-	if tgt.Kind != "local" {
-		// ssh/docker targets are deferred scope (ADR-007) — refuse
-		// before the row exists; spawning would only mint a dead
-		// error row and a misleading 500.
+	if tgt.Kind == "docker" {
+		// docker stays deferred (§08) — refuse before the row exists;
+		// spawning would only mint a dead error row and a misleading 500.
 		return nil, fmt.Errorf("%w: %s", ErrTargetUnsupported, tgt.Kind)
+	}
+	var sshProfile *gen.SshProfile
+	if tgt.Kind == "ssh" {
+		// The profile must exist at plan time — spawning into a missing
+		// profile is a client error, never a dead session row. target_id
+		// on the row is the profile id exactly as §08 specifies.
+		if m.sshConn == nil {
+			return nil, errors.New("ssh transport not wired")
+		}
+		pid, err := strconv.ParseInt(tgt.ID, 10, 64)
+		if err != nil {
+			return nil, fmt.Errorf("%w: ssh target id %q", ErrTargetUnsupported, tgt.ID)
+		}
+		row, err := m.q.GetSSHProfile(context.Background(), pid)
+		if err != nil {
+			return nil, fmt.Errorf("%w: ssh profile %s", ErrTargetUnsupported, tgt.ID)
+		}
+		sshProfile = &row
+	}
+	shell := req.Shell
+	if shell == "" && sshProfile != nil && sshProfile.Shell != "" {
+		// The per-profile override is the operator's statement of the
+		// remote shell — it outranks every daemon-side default because
+		// the daemon's local paths mean nothing on the remote host.
+		shell = sshProfile.Shell
+	}
+	if shell == "" && tgt.Kind != "ssh" {
+		shell = m.cfg.DefaultShell
+	}
+	if shell == "" {
+		// /bin/sh is the POSIX floor — present on any remote the protocol
+		// can reach. Remote shell truth is the operator's to declare via
+		// spawn shell or the profile override.
+		shell = "/bin/sh"
 	}
 	// Direct command spawns (manifest execute, launch profile) record the
 	// executable as the row's shell — honest about what the PTY runs.
@@ -177,7 +219,10 @@ func (m *Manager) PlanSpawn(req domain.SpawnRequest) (*SpawnPlan, error) {
 	// is knowable up front: fail before the session row exists so a bad
 	// profile/argv answers 400 instead of a dead `error` row + 500.
 	// Sudo/nsenter targets resolve in the remote env — skip the check.
-	if m.resolvesLocally() {
+	// SSH targets resolve remotely too: the remote PATH is unknowable at
+	// plan time, and a missing binary surfaces honestly as the remote
+	// exit — exactly as a plain ssh invocation would report it.
+	if tgt.Kind == "local" && m.resolvesLocally() {
 		bin := shell
 		if len(cmdArgv) > 0 {
 			bin = cmdArgv[0]
@@ -207,11 +252,14 @@ func (m *Manager) PlanSpawn(req domain.SpawnRequest) (*SpawnPlan, error) {
 		name = string(r[:maxSessionName])
 	}
 	cwd := req.Cwd
-	if cwd == "" {
+	if cwd == "" && tgt.Kind == "local" {
 		// The row must record the cwd the child will actually inherit —
 		// resolving it after INSERT leaves persisted sessions dishonest.
 		cwd = m.defaultCwd()
 	}
+	// SSH targets keep an empty cwd empty: it means the remote default
+	// (the sshd-landing directory), and inventing a local-looking path
+	// would record a lie.
 	rec := &domain.Session{
 		ID:     newID(),
 		Name:   name,
@@ -223,6 +271,20 @@ func (m *Manager) PlanSpawn(req domain.SpawnRequest) (*SpawnPlan, error) {
 		Tool:      req.Tool,
 		Argv:      append([]string(nil), cmdArgv...),
 		CreatedAt: time.Now().UTC(),
+	}
+	if tgt.Kind == "ssh" {
+		// No local argv composition exists for a remote spawn — the exec
+		// channel command is built by the conn quoting layer at open
+		// time, never here. Interactive sessions compose their login-shell
+		// argv here so env pairs reach them exactly as they do locally:
+		// `env K=V …` is honest remote argv either way. The managed env
+		// layer (ZDOTDIR/rcfile) is a local-file arrangement and honestly
+		// absent remotely.
+		if len(cmdArgv) == 0 {
+			cmdArgv = []string{shell, "-l"}
+		}
+		rec.Argv = append([]string(nil), withEnvPairs(cmdArgv, envPairs)...)
+		return &SpawnPlan{rec: rec}, nil
 	}
 	execName, execArgs, err := m.spawnArgv(tgt, rec, cmdArgv, envPairs)
 	if err != nil {
@@ -278,6 +340,13 @@ func (m *Manager) SpawnPlanned(ctx context.Context, plan *SpawnPlan) (*domain.Se
 	if err != nil {
 		_ = m.q.UpdateSessionState(ctx, gen.UpdateSessionStateParams{
 			State: string(domain.StateError), ID: rec.ID})
+		// A failed spawn is still a state transition the operator needs
+		// explained — trust refusal, missing binary, unreachable host.
+		// Transport errors never carry secret material (conn package
+		// discipline), so the message itself is the honest evidence.
+		_ = m.q.LogSessionState(ctx, gen.LogSessionStateParams{
+			SessionID: rec.ID, State: string(domain.StateError),
+			Evidence: sql.NullString{String: err.Error(), Valid: true}})
 		rec.State = domain.StateError
 		return rec, fmt.Errorf("spawn: %w", err)
 	}
@@ -293,6 +362,37 @@ func (m *Manager) SpawnPlanned(ctx context.Context, plan *SpawnPlan) (*domain.Se
 	ps.start()      // goroutines launch only once the session is reachable
 	m.events.Pub(Event{Type: "session.added", Session: ps.Rec()})
 	return rec, nil
+}
+
+// onExitTransportDead is the §08 honest-death path: the SSH transport
+// dropped underneath a live session, and no reconnect-and-respawn exists
+// to save it (ADR-012). The session transitions to error with the
+// evidence the operator needs — never a invented exit code, never a
+// silent resurrection. Client resync semantics are unchanged: the ring
+// and scrollback survive for inspection exactly like a local error.
+func (m *Manager) onExitTransportDead(s *ptySession) {
+	m.mu.Lock()
+	delete(m.live, s.rec.ID)
+	m.mu.Unlock()
+	fgName := m.reg.fgName(s.rec.ID)
+	prevSt := m.reg.lastState(s.rec.ID)
+	fgTool, _ := m.reg.Bound(s.rec.ID)
+	m.reg.unwatch(s.rec.ID)
+	ctx := context.Background()
+	st := domain.StateError
+	ec := sql.NullInt64{} // no honest exit code exists — the column stays null
+	_ = m.q.UpdateSessionExit(ctx, gen.UpdateSessionExitParams{
+		State: string(st), ExitCode: ec, ID: s.rec.ID})
+	_ = m.setState(ctx, s.rec.ID, st, "", "", "ssh transport lost")
+	s.mu.Lock()
+	s.rec.State = st
+	s.mu.Unlock()
+	s.notifyState(StateUpdate{State: st, At: time.Now()})
+	m.events.Pub(Event{Type: "session.exited", SessionID: s.rec.ID, Session: s.Rec()})
+	m.events.Pub(Event{Type: "agent.state", SessionID: s.rec.ID, Process: fgName, Tool: fgTool, State: string(st)})
+	// The alert row has no evidence channel — the evidence lives in the
+	// state log entry above, which is where §03 says transitions carry it.
+	m.alert(s.rec.ID, fgName, prevSt, st, "", "")
 }
 
 // Attach returns the live PTY for a session id.
@@ -661,6 +761,11 @@ func (m *Manager) SetBroker(br *broker.Broker) {
 // gate event consumer calls it on live sessions when a plausible app
 // is foregrounded (a rendered /-menu dirties the screen → quiescence
 // fires → detection lands without a client fetch). §04, ADR-007.
+// SetSSH wires the SSH transport manager — the same setter-injection
+// pattern as the broker/slash hooks, since tests construct managers
+// directly. Must be set before any ssh-target spawn is planned.
+func (m *Manager) SetSSH(cm *conn.Manager) { m.sshConn = cm }
+
 func (m *Manager) SetSlashDetect(fn func(sessionID, app, cwd string, lines []string)) {
 	m.slashDetect = fn
 }
@@ -838,6 +943,31 @@ func (m *Manager) alertRearm() time.Duration {
 	return time.Duration(m.cfg.AlertRearmSec) * time.Second
 }
 
+// setStateDetected is the detection pipeline's state write — guarded by
+// the absorbing-terminal invariant at the query layer. Returns false
+// when the row was already terminal: the scan was in flight across the
+// death boundary, and writing would resurrect a dead session. Callers
+// must skip the log entry, the memory write, and every emit — a phantom
+// transition is worse than a dropped one (§03 state honesty).
+func (m *Manager) setStateDetected(ctx context.Context, id string, st domain.SessionState, kind, conf, ev string) bool {
+	n, err := m.q.UpdateSessionStateLive(ctx, gen.UpdateSessionStateLiveParams{State: string(st), ID: id})
+	if err != nil || n == 0 {
+		return false
+	}
+	null := func(s string) sql.NullString {
+		if s == "" {
+			return sql.NullString{}
+		}
+		return sql.NullString{String: s, Valid: true}
+	}
+	if err := m.q.LogSessionState(ctx, gen.LogSessionStateParams{
+		SessionID: id, State: string(st),
+		Kind: null(kind), Confidence: null(conf), Evidence: null(ev)}); err != nil {
+		return false
+	}
+	return true
+}
+
 func (m *Manager) setState(ctx context.Context, id string, st domain.SessionState, kind, conf, ev string) error {
 	if err := m.q.UpdateSessionState(ctx, gen.UpdateSessionStateParams{State: string(st), ID: id}); err != nil {
 		return err
@@ -874,7 +1004,7 @@ func (m *Manager) CloseAll() {
 		}
 	}
 	for _, s := range list {
-		_ = s.cmd.Process.Kill()
+		_ = s.tio.Kill()
 		s.close()
 	}
 }

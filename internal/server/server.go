@@ -418,6 +418,11 @@ func (s *Server) writeSpawnError(w http.ResponseWriter, err error) {
 		writeErr(w, 400, "bad_request", err.Error())
 		return
 	}
+	// SSH-target spawns surface the transport truth exactly as
+	// connect-test does — the trust gate is one gate (§08).
+	if writeConnErr(w, err) {
+		return
+	}
 	s.internalErr(w, err)
 }
 

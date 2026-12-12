@@ -114,6 +114,10 @@ func run() error {
 		})
 	})
 
+	// The session manager needs the transport for ssh-target spawns —
+	// same manager, two consumers (route-level connect-test and spawn).
+	mgr.SetSSH(sshMgr)
+
 	srv := server.New(cfg, q, authSvc, br, mgr, bus, reg)
 	srv.SetSSH(sshMgr)
 

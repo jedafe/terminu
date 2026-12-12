@@ -220,9 +220,11 @@ func (s *Server) wsSession(w http.ResponseWriter, r *http.Request) {
 			select {
 			case frame, ok := <-client.C:
 				if !ok {
-					if code := sess.ExitCode(); code != nil {
-						// PTY closed → eof.
-						_ = sendCtl(c, eofMsg{Type: "eof", ExitCode: code})
+					if sess.Exited() {
+						// PTY closed → eof. ExitCode is nil when the process
+						// ended without one (transport death) — null is the
+						// honest wire value, never a invented 0.
+						_ = sendCtl(c, eofMsg{Type: "eof", ExitCode: sess.ExitCode()})
 						return
 					}
 					// Session alive but this client was dropped as a slow

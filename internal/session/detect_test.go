@@ -30,7 +30,7 @@ func TestDetectionFeed(t *testing.T) {
 	}
 	s := &ptySession{
 		rec:      &domain.Session{ID: "t", Cols: 80, Rows: 24},
-		cmd:      cmd,
+		tio:      &localTermio{cmd: cmd, ptmx: ptmx},
 		ptmx:     ptmx,
 		buf:      newRing(1 << 20),
 		conns:    map[*Client]struct{}{},

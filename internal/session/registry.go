@@ -273,7 +273,12 @@ func (r *registry) handle(s *ptySession, e gate.Event, ctx *adapter.SessionCtx) 
 	b.mu.Unlock()
 
 	if stateChanged {
-		_ = r.m.setState(context.Background(), s.rec.ID, st, string(kind), string(confidence), evidence)
+		// The absorbing-terminal guard: a scan in flight across the death
+		// boundary gets absorbed here — no write, no memory mutation, no
+		// emit — rather than resurrecting the row as working forever.
+		if !r.m.setStateDetected(context.Background(), s.rec.ID, st, string(kind), string(confidence), evidence) {
+			return
+		}
 		s.setRecState(st)
 		s.notifyState(b.lastUp)
 	}

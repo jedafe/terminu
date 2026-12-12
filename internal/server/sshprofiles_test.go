@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
@@ -35,6 +36,7 @@ import (
 type sshTestRig struct {
 	srv    *httptest.Server
 	q      *gen.Queries
+	db     *sql.DB
 	sshd   *conntest.Server
 	cookie string
 	bus    *session.EventBus
@@ -74,11 +76,18 @@ func newSSHRig(t *testing.T) *sshTestRig {
 			State: string(state), Reason: reason,
 		})
 	})
+	smgr := session.NewManager(&config.Config{
+		DataDir: dir, LocalTargetMode: "container",
+		SessionBufferKB: 64, QuiescenceMS: 80, ScanBottomRows: 12, MaxSessions: 8,
+	}, q, bus)
+	smgr.SetSSH(mgr)
+	t.Cleanup(smgr.CloseAll)
 	s := &Server{
 		cfg:      &config.Config{},
 		q:        q,
 		auth:     auth.New(q, "test-session-secret"),
 		br:       broker.New(q),
+		mgr:      smgr,
 		bus:      bus,
 		mux:      http.NewServeMux(),
 		throttle: loginThrottle{fails: map[string][]time.Time{}},
@@ -106,7 +115,7 @@ func newSSHRig(t *testing.T) *sshTestRig {
 	sshd := conntest.NewServer(t)
 	sshd.Start(t)
 	t.Cleanup(sshd.Close)
-	return &sshTestRig{srv: httpSrv, q: q, sshd: sshd, cookie: cookie, bus: bus, store: store}
+	return &sshTestRig{srv: httpSrv, q: q, db: d, sshd: sshd, cookie: cookie, bus: bus, store: store}
 }
 
 func (rig *sshTestRig) do(t *testing.T, method, path, body string) (int, map[string]any) {

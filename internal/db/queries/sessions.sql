@@ -15,6 +15,19 @@ FROM sessions ORDER BY created_at DESC;
 -- name: UpdateSessionState :exec
 UPDATE sessions SET state = ? WHERE id = ?;
 
+-- name: UpdateSessionStateLive :execrows
+-- Terminal states are absorbing (sections/03): a detection scan in
+-- flight across the death boundary must never resurrect a finished row,
+-- so detected transitions refuse to write once the row is terminal
+-- (ended_at is set on every terminal path). Rows-affected is the
+-- contract: 0 means absorbed - no log entry, no memory write, no emit.
+-- Exit paths use the unconditional query above; the death transition
+-- must always land. NOTE: comments in .sql files must stay ASCII-only -
+-- sqlc's sqlite engine misaligns byte offsets on multi-byte runes and
+-- silently truncates every following query (sqlc-dev/sqlc#4372).
+UPDATE sessions SET state = ?
+WHERE id = ? AND ended_at IS NULL;
+
 -- name: UpdateSessionExit :exec
 UPDATE sessions SET state = ?, exit_code = ?, ended_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
 WHERE id = ?;

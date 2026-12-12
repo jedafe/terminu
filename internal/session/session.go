@@ -38,12 +38,65 @@ type Client struct {
 // §03 terminate semantics: TERM → grace → KILL.
 const killGrace = 3 * time.Second
 
+// termio is the session's transport seam — the byte plane and process
+// lifecycle of one spawned terminal, however the target implements it.
+// Local targets wrap exec.Cmd + the PTY master; SSH targets wrap a
+// conn.Channel. Everything above this seam — ring, screen model, gate,
+// client fan-out, scrollback persistence — is target-blind (§08: the
+// attach/detach/resync contract does not depend on the transport).
+type termio interface {
+	io.ReadWriter
+	// Resize forwards terminal dimensions — SIGWINCH locally, an SSH
+	// window-change request remotely.
+	Resize(cols, rows int) error
+	// Wait blocks for process death. transportDead distinguishes a real
+	// exit (any code) from transport loss, which has no honest exit
+	// code — inventing one would lie about how the process ended.
+	Wait() (code int, transportDead bool)
+	// Terminate asks the process to end. SSH carries no usable signal
+	// mechanism, so remotely this is the channel close — the remote
+	// process dies with its PTY, and §08 documents the orphan edge.
+	Terminate() error
+	// Kill forces the end after the grace window. Remote kill is the
+	// same channel close — there is no stronger remote mechanism.
+	Kill() error
+}
+
+// localTermio is the host execution target: a real PTY master plus the
+// child process — the behavior every session had before targets existed.
+type localTermio struct {
+	cmd  *exec.Cmd
+	ptmx *os.File
+}
+
+func (l *localTermio) Read(p []byte) (int, error)  { return l.ptmx.Read(p) }
+func (l *localTermio) Write(p []byte) (int, error) { return l.ptmx.Write(p) }
+
+func (l *localTermio) Resize(cols, rows int) error {
+	return pty.Setsize(l.ptmx, &pty.Winsize{Cols: uint16(cols), Rows: uint16(rows)})
+}
+
+func (l *localTermio) Wait() (int, bool) {
+	err := l.cmd.Wait()
+	code := 0
+	if ee := (*exec.ExitError)(nil); errors.As(err, &ee) {
+		code = ee.ExitCode()
+	}
+	return code, false
+}
+
+func (l *localTermio) Terminate() error {
+	return l.cmd.Process.Signal(syscall.SIGTERM)
+}
+
+func (l *localTermio) Kill() error { return l.cmd.Process.Kill() }
+
 // ptySession owns one PTY child until EOF — server-side persistence means
 // browser disconnect never reaches the process.
 type ptySession struct {
 	rec      *domain.Session
-	cmd      *exec.Cmd
-	ptmx     *os.File
+	tio      termio
+	ptmx     *os.File // non-nil only for local targets — foreground resolution
 	buf      *ring
 	mu       sync.Mutex
 	conns    map[*Client]struct{}
@@ -54,6 +107,10 @@ type ptySession struct {
 
 	exitCode int  // set by waitLoop before done closes — read by all clients
 	exited   bool // true once cmd.Wait() has returned
+	// hasCode distinguishes a real exit code from transport death — eof
+	// carries null when no honest code exists, because 0 would lie
+	// about a clean exit (the ws catalog contract).
+	hasCode bool
 
 	killed bool           // deliberate terminate → onExit lands `ended`, not `error`
 	scr    *screen.Screen // §06 headless model — fed in readLoop
@@ -336,6 +393,9 @@ func (m *Manager) defaultCwd() string {
 // request that created them.
 func (m *Manager) spawn(ctx context.Context, plan *SpawnPlan) (*ptySession, error) {
 	rec := plan.rec
+	if rec.Target.Kind == "ssh" {
+		return m.spawnSSH(ctx, plan)
+	}
 	cmd := exec.Command(plan.execName, plan.execArgs...)
 	if m.cfg.LocalTargetMode != "nsenter" {
 		// Unset cwd defaults to the service user's home, not the daemon's
@@ -367,7 +427,7 @@ func (m *Manager) spawn(ctx context.Context, plan *SpawnPlan) (*ptySession, erro
 	}
 	s := &ptySession{
 		rec:       rec,
-		cmd:       cmd,
+		tio:       &localTermio{cmd: cmd, ptmx: ptmx},
 		ptmx:      ptmx,
 		buf:       newRing(m.cfg.SessionBufferKB * 1024),
 		conns:     map[*Client]struct{}{},
@@ -403,7 +463,7 @@ func (s *ptySession) readLoop() {
 	defer s.persistScrollback()
 	buf := make([]byte, 32*1024)
 	for {
-		n, err := s.ptmx.Read(buf)
+		n, err := s.tio.Read(buf)
 		if n > 0 {
 			seq := s.buf.append(buf[:n])
 			frame := make([]byte, 8+n)
@@ -430,15 +490,15 @@ func (s *ptySession) readLoop() {
 // bindingFor makes re-binding impossible — a queued gate event consumed
 // in that window can't resurrect the bound entry unwatch clears.
 func (s *ptySession) waitLoop() {
-	err := s.cmd.Wait()
-	code := 0
-	if ee := (*exec.ExitError)(nil); errors.As(err, &ee) {
-		code = ee.ExitCode()
-	}
+	code, transportDead := s.tio.Wait()
 	s.mu.Lock()
-	s.exited, s.exitCode = true, code
+	s.exited, s.exitCode, s.hasCode = true, code, !transportDead
 	s.mu.Unlock()
 	s.close()
+	if transportDead {
+		s.mgr.onExitTransportDead(s)
+		return
+	}
 	s.mgr.onExit(s, code)
 }
 
@@ -477,6 +537,15 @@ func (s *ptySession) AttachClient(c *Client, lastSeq uint64) ([]chunk, uint64, b
 	}
 	s.conns[c] = struct{}{}
 	s.gt.Request() // a view opening is an authorized on-demand scan
+	// Attach-after-close race: the process may have exited (and close()
+	// already dropped every then-attached client) in the window between
+	// the registry lookup and this critical section. A client registered
+	// now would block forever on a channel nobody ever closes — no eof,
+	// no drop, a wedged terminal. Closing its channel immediately lets
+	// the pump's exited-check deliver the honest eof frame instead.
+	if s.exited {
+		s.dropLocked(c)
+	}
 	if lastSeq == 0 {
 		chunks, next := s.buf.snapshot()
 		return chunks, next, false
@@ -504,7 +573,7 @@ func (s *ptySession) Detach(c *Client) {
 
 // Write is client input → PTY (broker-exempt: authorized session bytes).
 func (s *ptySession) Write(p []byte) error {
-	_, err := s.ptmx.Write(p)
+	_, err := s.tio.Write(p)
 	return err
 }
 
@@ -514,7 +583,7 @@ func (s *ptySession) Resize(cols, rows int) {
 	s.rec.Cols, s.rec.Rows = cols, rows
 	s.mu.Unlock()
 	s.scr.Resize(cols, rows)
-	_ = pty.Setsize(s.ptmx, &pty.Winsize{Cols: uint16(cols), Rows: uint16(rows)})
+	_ = s.tio.Resize(cols, rows)
 	// Layout changed → the prompt may sit outside the old scan scope.
 	// A resize is view-driven → authorized on-demand scan.
 	s.gt.Request()
@@ -544,7 +613,13 @@ func (s *ptySession) setRecDone(st domain.SessionState, code int) {
 
 // Foreground resolves the process owning this PTY's foreground group —
 // the adapter-binding routing key (spec §2). Read on gate ticks only.
+// Remote targets cannot answer without a remote process scrape (6.06);
+// the honest answer until then is an error, and detection degrades to
+// screen-only — never a guessed binding (§08).
 func (s *ptySession) Foreground() (proc.Info, error) {
+	if s.ptmx == nil {
+		return proc.Info{}, errors.New("foreground resolution unavailable for remote target")
+	}
 	return proc.Foreground(s.ptmx)
 }
 
@@ -634,12 +709,21 @@ func (s *ptySession) notifyState(u StateUpdate) {
 	}
 }
 
+// Exited reports process finality — for transport death it is true even
+// though no exit code exists, which is exactly the distinction the eof
+// path needs.
+func (s *ptySession) Exited() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.exited
+}
+
 // ExitCode reports the process exit code once EOF has fired — readable
 // by every attached client, not a consumable (splits all get eof).
 func (s *ptySession) ExitCode() *int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.exited {
+	if !s.exited || !s.hasCode {
 		return nil
 	}
 	c := s.exitCode
@@ -652,16 +736,16 @@ func (s *ptySession) terminate() {
 	s.mu.Lock()
 	s.killed = true
 	s.mu.Unlock()
-	if err := s.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+	if err := s.tio.Terminate(); err != nil {
 		// Already gone — a hard kill is the honest fallback path.
-		_ = s.cmd.Process.Kill()
+		_ = s.tio.Kill()
 		return
 	}
 	go func() {
 		select {
 		case <-s.done: // exited within the grace window
 		case <-time.After(killGrace):
-			_ = s.cmd.Process.Kill()
+			_ = s.tio.Kill()
 		}
 	}()
 }
