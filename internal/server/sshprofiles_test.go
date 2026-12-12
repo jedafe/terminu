@@ -41,6 +41,7 @@ type sshTestRig struct {
 	cookie string
 	bus    *session.EventBus
 	store  *secrets.Store
+	smgr   *session.Manager
 }
 
 func newSSHRig(t *testing.T) *sshTestRig {
@@ -79,6 +80,7 @@ func newSSHRig(t *testing.T) *sshTestRig {
 	smgr := session.NewManager(&config.Config{
 		DataDir: dir, LocalTargetMode: "container",
 		SessionBufferKB: 64, QuiescenceMS: 80, ScanBottomRows: 12, MaxSessions: 8,
+		SSHPSIntervalSec: 1, // the floor — integration evidence can't wait out production cadence
 	}, q, bus)
 	smgr.SetSSH(mgr)
 	t.Cleanup(smgr.CloseAll)
@@ -92,6 +94,7 @@ func newSSHRig(t *testing.T) *sshTestRig {
 		mux:      http.NewServeMux(),
 		throttle: loginThrottle{fails: map[string][]time.Time{}},
 	}
+	smgr.SetBroker(s.br) // the constructor path wires this — rigs must mirror it or daemon probes run unaudited-invisible
 	s.SetSSH(mgr)
 	s.routes()
 	httpSrv := httptest.NewServer(s.Handler())
@@ -115,7 +118,7 @@ func newSSHRig(t *testing.T) *sshTestRig {
 	sshd := conntest.NewServer(t)
 	sshd.Start(t)
 	t.Cleanup(sshd.Close)
-	return &sshTestRig{srv: httpSrv, q: q, db: d, sshd: sshd, cookie: cookie, bus: bus, store: store}
+	return &sshTestRig{srv: httpSrv, q: q, db: d, sshd: sshd, cookie: cookie, bus: bus, store: store, smgr: smgr}
 }
 
 func (rig *sshTestRig) do(t *testing.T, method, path, body string) (int, map[string]any) {

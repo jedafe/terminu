@@ -15,10 +15,13 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"os/exec"
 	"sync"
 	"testing"
+	"time"
 
+	"github.com/creack/pty"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -204,6 +207,9 @@ func (s *Server) handleSession(newCh ssh.NewChannel) {
 	}
 	go func() {
 		var cmd *exec.Cmd
+		var ptmx *os.File
+		var ptyWanted bool
+		var ptyCols, ptyRows int
 		defer func() {
 			if cmd != nil && cmd.Process != nil {
 				cmd.Process.Kill()
@@ -223,6 +229,8 @@ func (s *Server) handleSession(newCh ssh.NewChannel) {
 						s.mu.Lock()
 						s.ptyCols, s.ptyRows = cols, rows
 						s.mu.Unlock()
+						ptyWanted = true
+						ptyCols, ptyRows = cols, rows
 					}
 				}
 				if req.WantReply {
@@ -235,6 +243,12 @@ func (s *Server) handleSession(newCh ssh.NewChannel) {
 					s.mu.Lock()
 					s.winCols, s.winRows = cols, rows
 					s.mu.Unlock()
+					if ptmx != nil {
+						// The geometry contract is real: a resize the wire
+						// carried reaches the actual terminal the remote
+						// process group lives on.
+						_ = pty.Setsize(ptmx, &pty.Winsize{Cols: uint16(cols), Rows: uint16(rows)})
+					}
 				}
 				if req.WantReply {
 					req.Reply(true, nil)
@@ -260,6 +274,19 @@ func (s *Server) handleSession(newCh ssh.NewChannel) {
 				s.mu.Unlock()
 				req.Reply(true, nil)
 				cmd = exec.Command("/bin/sh", "-c", cmdStr)
+				if ptyWanted {
+					// A pty-req channel runs on a REAL kernel terminal:
+					// the process gets a controlling pts, job control is
+					// real, and the host's ps table shows the truth —
+					// remote-detection evidence is end-to-end, not shaped.
+					ptmx = startOnPTY(cmd, ptyCols, ptyRows)
+					if ptmx == nil {
+						sendExitStatus(ch, 127)
+						return
+					}
+					relayPTY(cmd, ch, ptmx)
+					continue
+				}
 				// Direct writers/readers, never StdoutPipe: os/exec then
 				// owns the copying goroutines and Wait cannot return before
 				// every byte is flushed to the channel. The StdoutPipe
@@ -302,6 +329,15 @@ func (s *Server) handleSession(newCh ssh.NewChannel) {
 			case "shell":
 				req.Reply(true, nil)
 				cmd = exec.Command("/bin/sh", "-l")
+				if ptyWanted {
+					ptmx = startOnPTY(cmd, ptyCols, ptyRows)
+					if ptmx == nil {
+						sendExitStatus(ch, 127)
+						return
+					}
+					relayPTY(cmd, ch, ptmx)
+					continue
+				}
 				cmd.Stdout = ch
 				cmd.Stderr = ch
 				stdin, _ := cmd.StdinPipe()
@@ -328,4 +364,62 @@ func (s *Server) handleSession(newCh ssh.NewChannel) {
 func sendExitStatus(ch ssh.Channel, code uint32) {
 	payload := []byte{byte(code >> 24), byte(code >> 16), byte(code >> 8), byte(code)}
 	ch.SendRequest("exit-status", false, payload)
+}
+
+// startOnPTY launches cmd with a real kernel pty as its controlling
+// terminal — creack/pty is already the session layer's own mechanism,
+// so the fixture's terminal truth is the same kernel truth production
+// local sessions run on.
+func startOnPTY(cmd *exec.Cmd, cols, rows int) *os.File {
+	if cols > 0 && rows > 0 {
+		ptmx, err := pty.StartWithSize(cmd, &pty.Winsize{Cols: uint16(cols), Rows: uint16(rows)})
+		if err == nil {
+			return ptmx
+		}
+		return nil
+	}
+	ptmx, err := pty.Start(cmd)
+	if err != nil {
+		return nil
+	}
+	return ptmx
+}
+
+// relayPTY bridges the kernel terminal and the SSH channel both ways,
+// preserving the drain discipline the pipe paths document: every byte
+// the dying process wrote must reach the channel before close — the
+// exit-status then close ordering a real sshd follows.
+func relayPTY(cmd *exec.Cmd, ch ssh.Channel, ptmx *os.File) {
+	// Output: kernel terminal → channel. ptmx reads end in EIO once the
+	// last slave closes — that is the EOF truth of a terminal, not an
+	// error worth surfacing.
+	outDone := make(chan struct{})
+	go func() {
+		defer close(outDone)
+		_, _ = io.Copy(ch, ptmx)
+	}()
+	go func() { _, _ = io.Copy(ptmx, ch) }()
+	go func() {
+		err := cmd.Wait()
+		code := 0
+		if err != nil {
+			if exitErr, ok := err.(*exec.ExitError); ok {
+				code = exitErr.ExitCode()
+			} else {
+				code = 255
+			}
+		}
+		// Drain first: Wait returning does not mean the terminal buffer
+		// is empty — closing the channel here would truncate output the
+		// process honestly wrote. The wait is bounded for grandchildren
+		// still holding the slave, then the master closes underneath
+		// the copy — the same compromise the session layer documents.
+		select {
+		case <-outDone:
+		case <-time.After(500 * time.Millisecond):
+		}
+		_ = ptmx.Close()
+		sendExitStatus(ch, uint32(code))
+		ch.Close()
+	}()
 }

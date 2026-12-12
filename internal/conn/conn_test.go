@@ -122,9 +122,15 @@ func TestPasswordConnectMultiplexAndExec(t *testing.T) {
 	if err != nil || code != 0 {
 		t.Fatalf("exec wait: code=%d err=%v", code, err)
 	}
+	// The fixture allocates a real kernel pty for pty-req channels, so
+	// output carries the terminal truth: ONLCR translates \n → \r\n in
+	// the line discipline, exactly like any real sshd+pty. The quoting
+	// claim is argv reconstruction — orthogonal to line endings — so
+	// compare with the translation factored out, never by weakening it.
+	norm := strings.ReplaceAll(string(out), "\r\n", "\n")
 	want := "a b'c$d`e`\n\n*.go\n"
-	if string(out) != want {
-		t.Fatalf("exec output\n got: %q\nwant: %q — argv did not reconstruct byte-exactly through the remote shell", out, want)
+	if norm != want {
+		t.Fatalf("exec output\n got: %q\nwant: %q — argv did not reconstruct byte-exactly through the remote shell", norm, want)
 	}
 
 	// Multiplexing: a second channel rides the same connection — and the

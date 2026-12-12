@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -624,6 +625,14 @@ func (s *ptySession) setRecDone(st domain.SessionState, code int) {
 // screen-only — never a guessed binding (§08).
 func (s *ptySession) Foreground() (proc.Info, error) {
 	if s.ptmx == nil {
+		// Remote foreground is the scrape's cached correlation — never a
+		// blocking transport read on a gate tick. Absent/ambiguous/stale
+		// all degrade to screen-only detection (§08 conservative rule).
+		if s.mgr.scrape != nil && s.rec.Target.Kind == "ssh" {
+			if pid, err := strconv.ParseInt(s.rec.Target.ID, 10, 64); err == nil {
+				return s.mgr.scrape.foreground(pid, s.rec.ID)
+			}
+		}
 		return proc.Info{}, errors.New("foreground resolution unavailable for remote target")
 	}
 	return proc.Foreground(s.ptmx)
@@ -812,6 +821,14 @@ func (s *ptySession) persistScrollback() {
 
 func (s *ptySession) close() {
 	s.once.Do(func() {
+		// Scrape untracking precedes everything: the channel is dead the
+		// moment close begins, and an idle profile must stop being
+		// scraped exactly when its last session dies (§08).
+		if s.rec.Target.Kind == "ssh" && s.mgr.scrape != nil {
+			if pid, err := strconv.ParseInt(s.rec.Target.ID, 10, 64); err == nil {
+				s.mgr.scrape.untrack(pid, s.rec.ID)
+			}
+		}
 		close(s.done)
 		// Drain first: ptmx.Close would discard bytes the dead child
 		// already wrote — closing before readLoop finishes empties the

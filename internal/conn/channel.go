@@ -6,6 +6,7 @@
 package conn
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"sync"
@@ -162,6 +163,80 @@ func (c *Conn) OpenShell(cwd, shell string, cols, rows int) (*Channel, error) {
 		cmd = "cd " + QuoteArg(cwd) + " && " + cmd
 	}
 	return c.openPTY(cmd, cols, rows)
+}
+
+// ExecCapture runs a structured remote argv WITHOUT a PTY and captures
+// its stdout — the shape daemon-originated probes take (the §08 ps
+// scrape). A probe must never allocate a terminal: it would pollute the
+// very process table it reads with a pts session that looks like a
+// user channel. Output is byte-bounded — a hostile or broken remote
+// command can't turn a bounded scrape into a memory problem.
+func (c *Conn) ExecCapture(ctx context.Context, argv []string, maxBytes int) ([]byte, error) {
+	if len(argv) == 0 {
+		return nil, fmt.Errorf("capture needs argv")
+	}
+	if !c.alive() {
+		return nil, fmt.Errorf("transport dead: %s", c.reason)
+	}
+	sess, err := c.client.NewSession()
+	if err != nil {
+		return nil, fmt.Errorf("open channel: %w", err)
+	}
+	defer sess.Close()
+	// ssh sessions carry no context — cancellation is the close. The
+	// watchdog dies with the session either way, so its lifetime is
+	// bounded by the call, not the context.
+	if ctx.Done() != nil {
+		watch := make(chan struct{})
+		defer close(watch)
+		go func() {
+			select {
+			case <-ctx.Done():
+				sess.Close()
+			case <-watch:
+			}
+		}()
+	}
+	out, err := sess.StdoutPipe()
+	if err != nil {
+		return nil, fmt.Errorf("stdout: %w", err)
+	}
+	if err := sess.Start(QuoteArgv(argv)); err != nil {
+		return nil, fmt.Errorf("start: %w", err)
+	}
+	// The read is capped BEFORE waiting — Wait alone cannot bound what
+	// the remote sends, and a cap that discards silently would corrupt
+	// parsing, so overflow is an honest error.
+	limited, rerr := readCapped(out, maxBytes)
+	if rerr != nil {
+		return nil, rerr
+	}
+	if err := sess.Wait(); err != nil {
+		return nil, fmt.Errorf("probe exit: %w", err)
+	}
+	return limited, nil
+}
+
+// readCapped drains r up to maxBytes — overflow is reported, never
+// silently truncated, because a truncated table parses as a lying one.
+func readCapped(r io.Reader, maxBytes int) ([]byte, error) {
+	var buf []byte
+	tmp := make([]byte, 8192)
+	for {
+		n, err := r.Read(tmp)
+		if n > 0 {
+			buf = append(buf, tmp[:n]...)
+			if len(buf) > maxBytes {
+				return nil, fmt.Errorf("probe output exceeded %d bytes", maxBytes)
+			}
+		}
+		if err != nil {
+			if err == io.EOF {
+				return buf, nil
+			}
+			return nil, err
+		}
+	}
 }
 
 func (c *Conn) openPTY(command string, cols, rows int) (*Channel, error) {

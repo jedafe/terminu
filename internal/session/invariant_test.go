@@ -144,10 +144,15 @@ func scanSource(t *testing.T, root string) {
 			// operator verification utilities: they create PTYs for OTHER
 			// programs to capture or proof exact input semantics — never a
 			// terminu session PTY — so the session-ownership invariant does
-			// not apply to them.
+			// not apply to them. conntest is the same shape one level
+			// removed: its ptys belong to the SIMULATED REMOTE HOST the
+			// wire-truth sshd pretends to be — remote machines own their
+			// terminals by definition, and no terminu session PTY exists
+			// on the far side of an SSH channel.
 			if strings.HasPrefix(rel, "cmd/tu-capture/") ||
 				strings.HasPrefix(rel, "cmd/tu-input-proof/") ||
-				strings.HasPrefix(rel, "internal/inputproof/") {
+				strings.HasPrefix(rel, "internal/inputproof/") ||
+				strings.HasPrefix(rel, "internal/conn/conntest/") {
 				break
 			}
 			if !strings.HasPrefix(rel, sessionOK) {

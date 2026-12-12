@@ -244,9 +244,17 @@ func TestSSHTwoAttachesOneProcess(t *testing.T) {
 	d1, _ := wsReadFrames(t, c1, 1200*time.Millisecond)
 	d2, _ := wsReadFrames(t, c2, 1200*time.Millisecond)
 
-	execs := rig.sshd.ExecCmds()
-	if len(execs) != 1 {
-		t.Fatalf("sshd saw %d exec channels — attach must never duplicate the process", len(execs))
+	// Count session-command channels only: the 6.06 ps scrape legitimately
+	// probes over its own exec channels while sessions are live — the
+	// invariant is about the spawned process, not the probe plane.
+	sessionExecs := 0
+	for _, cmd := range rig.sshd.ExecCmds() {
+		if !strings.Contains(cmd, "pid=,pgid=") {
+			sessionExecs++
+		}
+	}
+	if sessionExecs != 1 {
+		t.Fatalf("sshd saw %d session exec channels — attach must never duplicate the process", sessionExecs)
 	}
 	marker := func(data [][2]any) bool {
 		var all []byte

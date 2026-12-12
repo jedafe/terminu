@@ -56,6 +56,12 @@ type Manager struct {
 	// synced at boot, seen versions probed lazily on first bind.
 	pins *pinStore
 
+	// br is the execution broker for daemon-originated probes (pin
+	// probes, remote ps scrapes) — wired by SetBroker. scrape is the
+	// per-profile remote process table cache (§08 remote detection).
+	br     *broker.Broker
+	scrape *scraper
+
 	// env is the materialized managed shell layer — empty fields
 	// degrade those shells to plain spawns.
 	env shellenv.Env
@@ -93,6 +99,7 @@ const (
 func NewManager(cfg *config.Config, q *gen.Queries, bus *EventBus) *Manager {
 	m := &Manager{cfg: cfg, q: q, live: map[string]*ptySession{}, events: bus}
 	m.pins = newPinStore(q)
+	m.scrape = newScraper(m)
 	m.reg = newRegistry(m)
 	m.env = shellenv.Materialize(cfg.DataDir)
 	return m
@@ -352,6 +359,17 @@ func (m *Manager) SpawnPlanned(ctx context.Context, plan *SpawnPlan) (*domain.Se
 	}
 	rec.State = domain.StateWorking
 	_ = m.setState(ctx, rec.ID, domain.StateWorking, "", "", "")
+	// Remote process detection tracking MUST precede the live insert:
+	// untrack happens in close(), and any ordering where close can run
+	// first (a kill racing the insert, an instant process death) would
+	// strand a dead session's registration — the profile would then be
+	// scraped forever. Track-then-publish makes untrack ordered after
+	// track on every path.
+	if rec.Target.Kind == "ssh" {
+		if pid, perr := strconv.ParseInt(rec.Target.ID, 10, 64); perr == nil {
+			m.scrape.track(pid, rec.ID, rec.Argv)
+		}
+	}
 	m.mu.Lock()
 	m.live[rec.ID] = ps
 	m.mu.Unlock()
@@ -719,6 +737,7 @@ var errPinNoVersion = errors.New("pin probe returned no version")
 // (ADR-004). Each exact argv is check→executed→audited in one call; the
 // system principal owns the rows.
 func (m *Manager) SetBroker(br *broker.Broker) {
+	m.br = br
 	m.pins.setExecute(func(tool string) string {
 		pl := m.cfg.HostPlacement()
 		for _, arg := range []string{"--version", "version"} {
