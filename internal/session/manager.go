@@ -532,7 +532,7 @@ func (m *Manager) onExit(s *ptySession, code int) {
 	s.notifyState(StateUpdate{State: st, At: time.Now()})
 	m.events.Pub(Event{Type: "session.exited", SessionID: s.rec.ID, Session: s.Rec()})
 	// *→done|error is a catalog notify transition — agent.state carries it.
-	m.events.Pub(Event{Type: "agent.state", SessionID: s.rec.ID, Process: fgName, Tool: fgTool, State: st})
+	m.events.Pub(Event{Type: "agent.state", SessionID: s.rec.ID, Process: fgName, Tool: fgTool, State: string(st)})
 	if st == domain.StateDone || st == domain.StateError {
 		m.alert(s.rec.ID, fgName, prevSt, st, "", "")
 	}

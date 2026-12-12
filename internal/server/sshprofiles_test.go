@@ -1,0 +1,540 @@
+// Ref: .teos/sections/08-infrastructure-view.md — profile routes.
+// HTTP-level integration tests: real server, real sqlite, real conn
+// manager, and the conntest wire-truth sshd. The trust/connect flows
+// are proven through the API surface operators actually use.
+package server
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"encoding/pem"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"golang.org/x/crypto/ssh"
+
+	"github.com/jedafe/terminu/internal/auth"
+	"github.com/jedafe/terminu/internal/broker"
+	"github.com/jedafe/terminu/internal/config"
+	"github.com/jedafe/terminu/internal/conn"
+	"github.com/jedafe/terminu/internal/conn/conntest"
+	"github.com/jedafe/terminu/internal/db"
+	"github.com/jedafe/terminu/internal/db/gen"
+	"github.com/jedafe/terminu/internal/secrets"
+	"github.com/jedafe/terminu/internal/session"
+)
+
+type sshTestRig struct {
+	srv    *httptest.Server
+	q      *gen.Queries
+	sshd   *conntest.Server
+	cookie string
+	bus    *session.EventBus
+	store  *secrets.Store
+}
+
+func newSSHRig(t *testing.T) *sshTestRig {
+	t.Helper()
+	ctx := context.Background()
+	dir := t.TempDir()
+	d, err := db.Open(ctx, filepath.Join(dir, "t.db"))
+	if err != nil {
+		t.Fatalf("db: %v", err)
+	}
+	t.Cleanup(func() { d.Close() })
+	q := gen.New(d)
+	if _, err := q.CreateUser(ctx, gen.CreateUserParams{
+		Username: "operator", PasswordHash: auth.HashPassword("operator-pass"), Role: "operator",
+	}); err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+	raw := make([]byte, 32)
+	if _, err := rand.Read(raw); err != nil {
+		t.Fatal(err)
+	}
+	store, err := secrets.Open(filepath.Join(dir, "secrets.json"), base64.StdEncoding.EncodeToString(raw))
+	if err != nil {
+		t.Fatalf("secrets: %v", err)
+	}
+	bus := session.NewEventBus()
+	trust := conn.NewTrustStore(filepath.Join(dir, "known_hosts"))
+	mgr := conn.NewManager(store, trust, conn.Config{
+		ConnectTimeout: 3 * time.Second, Keepalive: 200 * time.Millisecond,
+	}, func(profileID string, state conn.ConnState, reason string) {
+		bus.Pub(session.Event{
+			Type: "ssh.connection", ProfileID: profileID,
+			State: string(state), Reason: reason,
+		})
+	})
+	s := &Server{
+		cfg:      &config.Config{},
+		q:        q,
+		auth:     auth.New(q, "test-session-secret"),
+		br:       broker.New(q),
+		bus:      bus,
+		mux:      http.NewServeMux(),
+		throttle: loginThrottle{fails: map[string][]time.Time{}},
+	}
+	s.SetSSH(mgr)
+	s.routes()
+	httpSrv := httptest.NewServer(s.Handler())
+	t.Cleanup(httpSrv.Close)
+
+	res, err := http.Post(httpSrv.URL+"/api/auth/login", "application/json",
+		strings.NewReader(`{"username":"operator","password":"operator-pass"}`))
+	if err != nil {
+		t.Fatalf("login: %v", err)
+	}
+	res.Body.Close()
+	var cookie string
+	for _, ck := range res.Cookies() {
+		if ck.Name == auth.CookieName {
+			cookie = ck.Name + "=" + ck.Value
+		}
+	}
+	if cookie == "" {
+		t.Fatal("no session cookie")
+	}
+	sshd := conntest.NewServer(t)
+	sshd.Start(t)
+	t.Cleanup(sshd.Close)
+	return &sshTestRig{srv: httpSrv, q: q, sshd: sshd, cookie: cookie, bus: bus, store: store}
+}
+
+func (rig *sshTestRig) do(t *testing.T, method, path, body string) (int, map[string]any) {
+	t.Helper()
+	var reader *strings.Reader
+	if body != "" {
+		reader = strings.NewReader(body)
+	} else {
+		reader = strings.NewReader("")
+	}
+	req, err := http.NewRequest(method, rig.srv.URL+path, reader)
+	if err != nil {
+		t.Fatalf("request: %v", err)
+	}
+	req.Header.Set("Cookie", rig.cookie)
+	if body != "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("%s %s: %v", method, path, err)
+	}
+	defer res.Body.Close()
+	var env map[string]any
+	_ = json.NewDecoder(res.Body).Decode(&env)
+	return res.StatusCode, env
+}
+
+func (rig *sshTestRig) profileID(t *testing.T, env map[string]any) int64 {
+	t.Helper()
+	data, ok := env["data"].(map[string]any)
+	if !ok {
+		t.Fatalf("no data envelope in %v", env)
+	}
+	id, ok := data["id"].(float64)
+	if !ok {
+		t.Fatalf("no id in %v", data)
+	}
+	return int64(id)
+}
+
+func testKeyPEM(t *testing.T) string {
+	t.Helper()
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	block, err := ssh.MarshalPrivateKey(priv, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(pem.EncodeToMemory(block))
+}
+
+func TestSSHProfileCRUDAndRedaction(t *testing.T) {
+	rig := newSSHRig(t)
+	key := testKeyPEM(t)
+	body := fmt.Sprintf(`{"name":"prod-box","host":"127.0.0.1","port":22,"user":"operator","auth_kind":"key","key":%s}`,
+		jsonString(key))
+	status, env := rig.do(t, "POST", "/api/ssh/profiles", body)
+	if status != 201 {
+		t.Fatalf("create status %d: %v", status, env)
+	}
+	id := rig.profileID(t, env)
+
+	// The create response must carry presence truth and never material.
+	data := env["data"].(map[string]any)
+	if data["has_key"] != true || data["has_password"] != false {
+		t.Fatalf("presence booleans wrong: %v", data)
+	}
+	raw, _ := json.Marshal(env)
+	if strings.Contains(string(raw), "PRIVATE KEY") {
+		t.Fatal("key material echoed in create response")
+	}
+
+	// List + detail redaction: scan the full serialized body for material.
+	status, env = rig.do(t, "GET", "/api/ssh/profiles", "")
+	if status != 200 {
+		t.Fatalf("list status %d", status)
+	}
+	raw, _ = json.Marshal(env)
+	if strings.Contains(string(raw), "PRIVATE KEY") || strings.Contains(string(raw), key[80:120]) {
+		t.Fatal("key material present in list response")
+	}
+	status, env = rig.do(t, "GET", fmt.Sprintf("/api/ssh/profiles/%d", id), "")
+	if status != 200 {
+		t.Fatalf("detail status %d", status)
+	}
+	data = env["data"].(map[string]any)
+	if data["has_key"] != true {
+		t.Fatalf("detail has_key = %v", data["has_key"])
+	}
+
+	// PATCH without secret fields leaves the stored secret untouched.
+	status, env = rig.do(t, "PATCH", fmt.Sprintf("/api/ssh/profiles/%d", id),
+		`{"name":"prod-box-renamed"}`)
+	if status != 200 {
+		t.Fatalf("patch status %d: %v", status, env)
+	}
+	data = env["data"].(map[string]any)
+	if data["name"] != "prod-box-renamed" || data["has_key"] != true {
+		t.Fatalf("patch lost secret or name: %v", data)
+	}
+
+	// Duplicate name: clean 400, and the failed attempt's freshly minted
+	// secret is rolled back — never orphaned garbage in the store.
+	before := len(rig.store.Refs())
+	dupBody := fmt.Sprintf(`{"name":"prod-box-renamed","host":"h2","user":"op","auth_kind":"key","key":%s}`,
+		jsonString(testKeyPEM(t)))
+	status, env = rig.do(t, "POST", "/api/ssh/profiles", dupBody)
+	if status != 400 {
+		t.Fatalf("duplicate create status %d, want 400: %v", status, env)
+	}
+	if after := len(rig.store.Refs()); after != before {
+		t.Fatalf("failed create orphaned secrets: before=%d after=%d", before, after)
+	}
+
+	// DELETE without drop leaves the secret; with drop collects it (unshared).
+	status, env = rig.do(t, "DELETE", fmt.Sprintf("/api/ssh/profiles/%d", id), "")
+	if status != 200 {
+		t.Fatalf("delete status %d: %v", status, env)
+	}
+	status, env = rig.do(t, "GET", fmt.Sprintf("/api/ssh/profiles/%d", id), "")
+	if status != 404 {
+		t.Fatalf("post-delete detail status %d, want 404", status)
+	}
+	errData := env["error"].(map[string]any)
+	if errData["code"] != "ssh_profile_not_found" {
+		t.Fatalf("delete lookup code = %v", errData["code"])
+	}
+}
+
+func TestSSHProfileValidation(t *testing.T) {
+	rig := newSSHRig(t)
+	cases := []struct {
+		name, body string
+	}{
+		{"empty host", `{"name":"x","host":"","user":"op","auth_kind":"agent"}`},
+		{"metacharacter host", `{"name":"x","host":"a;touch x","user":"op","auth_kind":"agent"}`},
+		{"bad user", `{"name":"x","host":"h","user":"root;rm","auth_kind":"agent"}`},
+		{"bad port", `{"name":"x","host":"h","port":0,"user":"op","auth_kind":"agent"}`},
+		{"missing key material", `{"name":"x","host":"h","user":"op","auth_kind":"key"}`},
+		{"agent with material", `{"name":"x","host":"h","user":"op","auth_kind":"agent","password":"pw"}`},
+		{"unknown auth kind", `{"name":"x","host":"h","user":"op","auth_kind":"kerberos"}`},
+		{"invalid PEM", `{"name":"x","host":"h","user":"op","auth_kind":"key","key":"not-a-key"}`},
+		{"unknown shared ref", `{"name":"x","host":"h","user":"op","auth_kind":"key","secret_ref":"sec_nonexistent"}`},
+		{"relative shell", `{"name":"x","host":"h","user":"op","auth_kind":"agent","shell":"bash"}`},
+	}
+	for _, tc := range cases {
+		status, env := rig.do(t, "POST", "/api/ssh/profiles", tc.body)
+		if status != 400 {
+			t.Errorf("%s: status %d, want 400 — %v", tc.name, status, env)
+		}
+	}
+	// Passphrase-protected keys are out of scope — honest rejection at save.
+	priv := encryptedKeyPEM(t)
+	body := fmt.Sprintf(`{"name":"x","host":"h","user":"op","auth_kind":"key","key":%s}`, jsonString(priv))
+	status, env := rig.do(t, "POST", "/api/ssh/profiles", body)
+	if status != 400 {
+		t.Fatalf("passphrase key status %d, want 400 — %v", status, env)
+	}
+}
+
+func encryptedKeyPEM(t *testing.T) string {
+	t.Helper()
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	block, err := ssh.MarshalPrivateKeyWithPassphrase(priv, "test", []byte("pass"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(pem.EncodeToMemory(block))
+}
+
+func jsonString(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
+}
+
+func TestSSHConnectTrustFlowThroughAPI(t *testing.T) {
+	rig := newSSHRig(t)
+	rig.sshd.SetPassword("correct-pw")
+	host, port := rig.sshd.Addr()
+	body := fmt.Sprintf(`{"name":"target","host":"%s","port":%d,"user":"operator","auth_kind":"password","password":"correct-pw"}`, host, port)
+	status, env := rig.do(t, "POST", "/api/ssh/profiles", body)
+	if status != 201 {
+		t.Fatalf("create status %d: %v", status, env)
+	}
+	id := rig.profileID(t, env)
+
+	// Unknown host key: 409 carrying the operator's decision material.
+	status, env = rig.do(t, "POST", fmt.Sprintf("/api/ssh/profiles/%d/connect", id), "")
+	if status != 409 {
+		t.Fatalf("untrusted connect status %d, want 409: %v", status, env)
+	}
+	errObj := env["error"].(map[string]any)
+	if errObj["code"] != "host_key_unknown" {
+		t.Fatalf("code = %v", errObj["code"])
+	}
+	detail := errObj["detail"].(map[string]any)
+	fp, _ := detail["fingerprint"].(string)
+	keyBlob, _ := detail["key"].(string)
+	keyType, _ := detail["key_type"].(string)
+	if fp == "" || keyBlob == "" || keyType == "" {
+		t.Fatalf("detail missing trust material: %v", detail)
+	}
+
+	// The ssh.connection frame chain must surface on the bus — the WS
+	// contract's server-side origin.
+	sub := rig.bus.Sub()
+	defer rig.bus.Unsub(sub)
+
+	// Trust the presented key, then connect succeeds.
+	trustBody := fmt.Sprintf(`{"key_type":%s,"fingerprint":%s,"key":%s}`,
+		jsonString(keyType), jsonString(fp), jsonString(keyBlob))
+	status, env = rig.do(t, "POST", fmt.Sprintf("/api/ssh/profiles/%d/trust", id), trustBody)
+	if status != 200 {
+		t.Fatalf("trust status %d: %v", status, env)
+	}
+	status, env = rig.do(t, "POST", fmt.Sprintf("/api/ssh/profiles/%d/connect", id), "")
+	if status != 200 {
+		t.Fatalf("trusted connect status %d: %v", status, env)
+	}
+	data := env["data"].(map[string]any)
+	if data["state"] != "connected" {
+		t.Fatalf("connect state = %v", data)
+	}
+	// At least one ssh.connection frame must have arrived by now.
+	deadline := time.Now().Add(2 * time.Second)
+	seen := false
+	for time.Now().Before(deadline) && !seen {
+		select {
+		case ev := <-sub:
+			if ev.Type == "ssh.connection" && ev.State == "connected" {
+				seen = true
+			}
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+	if !seen {
+		t.Fatal("no ssh.connection connected frame on the bus")
+	}
+
+	// Wrong-password auth failure: 502 ssh_auth_failed, never the secret.
+	rig.sshd.SetPassword("rotated-pw")
+	rig2 := *rig // shallow — reuse server; new profile with wrong secret
+	_ = rig2
+	body = fmt.Sprintf(`{"name":"wrongpw","host":"%s","port":%d,"user":"operator","auth_kind":"password","password":"stale-pw"}`, host, port)
+	status, env = rig.do(t, "POST", "/api/ssh/profiles", body)
+	if status != 201 {
+		t.Fatalf("create wrongpw status %d: %v", status, env)
+	}
+	id2 := rig.profileID(t, env)
+	status, env = rig.do(t, "POST", fmt.Sprintf("/api/ssh/profiles/%d/connect", id2), "")
+	if status != 502 {
+		t.Fatalf("auth failure status %d, want 502: %v", status, env)
+	}
+	errObj = env["error"].(map[string]any)
+	if errObj["code"] != "ssh_auth_failed" {
+		t.Fatalf("code = %v", errObj["code"])
+	}
+	raw, _ := json.Marshal(env)
+	if strings.Contains(string(raw), "stale-pw") {
+		t.Fatal("auth error echoes secret material")
+	}
+
+	// Changed key: hard failure carrying both fingerprints, then audited
+	// re-trust restores connectivity — the full operator loop, never silent.
+	rig.sshd.RegenHostKey(t)
+	// The changed-key gate applies at handshake time — a still-live
+	// multiplexed connection legitimately keeps working without one.
+	// The real-world shape is sshd restarting with a new key: kill the
+	// transport, let death settle, and the next dial re-handshakes.
+	rig.sshd.KillConns()
+	deadline2 := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline2) {
+		status, env = rig.do(t, "POST", fmt.Sprintf("/api/ssh/profiles/%d/connect", id), "")
+		if status == 409 {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if status != 409 {
+		t.Fatalf("changed-key connect status %d, want 409: %v", status, env)
+	}
+	errObj = env["error"].(map[string]any)
+	if errObj["code"] != "host_key_changed" {
+		t.Fatalf("code = %v, want host_key_changed", errObj["code"])
+	}
+	detail = errObj["detail"].(map[string]any)
+	newFP, _ := detail["fingerprint"].(string)
+	storedFP, _ := detail["stored_fingerprint"].(string)
+	newKeyBlob, _ := detail["key"].(string)
+	if newFP == "" || storedFP == "" || newFP == storedFP {
+		t.Fatalf("changed-key detail must carry distinct fingerprints: %v", detail)
+	}
+	trustBody = fmt.Sprintf(`{"key_type":%s,"fingerprint":%s,"key":%s}`,
+		jsonString(keyType), jsonString(newFP), jsonString(newKeyBlob))
+	status, env = rig.do(t, "POST", fmt.Sprintf("/api/ssh/profiles/%d/trust", id), trustBody)
+	if status != 200 {
+		t.Fatalf("re-trust status %d: %v", status, env)
+	}
+	// The auth-failure leg rotated the server's accepted password — restore
+	// the credential this profile actually carries before reconnecting.
+	rig.sshd.SetPassword("correct-pw")
+	status, env = rig.do(t, "POST", fmt.Sprintf("/api/ssh/profiles/%d/connect", id), "")
+	if status != 200 {
+		t.Fatalf("post-retrust connect status %d: %v", status, env)
+	}
+
+	// Fingerprint/key mismatch is rejected — the store never records a
+	// bare assertion.
+	badTrust := fmt.Sprintf(`{"key_type":%s,"fingerprint":"SHA256:wrongwrongwrong","key":%s}`,
+		jsonString(keyType), jsonString(newKeyBlob))
+	status, env = rig.do(t, "POST", fmt.Sprintf("/api/ssh/profiles/%d/trust", id), badTrust)
+	if status != 400 {
+		t.Fatalf("mismatched trust status %d, want 400", status)
+	}
+
+	// The audit trail shows every mutation as a brokered pair.
+	var trustRows, connectRows, retrustRows int
+	rows, err := rig.q.ListAudit(context.Background(), 200)
+	if err != nil {
+		t.Fatalf("list audit: %v", err)
+	}
+	for _, row := range rows {
+		if row.Action == "ssh.trust" && row.Result == "ok" {
+			trustRows++
+			if strings.Contains(row.Argv, "re-trust") {
+				retrustRows++
+			}
+		}
+		if row.Action == "ssh.connect" {
+			connectRows++
+		}
+	}
+	if trustRows == 0 || connectRows == 0 {
+		t.Fatalf("audit missing: trust ok rows=%d connect rows=%d", trustRows, connectRows)
+	}
+	// §08: the re-trust after the changed-key hard failure is prominent in
+	// the trail — distinguishable from a first trust, never silent.
+	if retrustRows == 0 {
+		t.Fatal("re-trust marker missing from audit argv — a key replacement is indistinguishable from first trust")
+	}
+}
+
+func TestSSHDropSecretsSharingSemantics(t *testing.T) {
+	rig := newSSHRig(t)
+	key := testKeyPEM(t)
+	body := fmt.Sprintf(`{"name":"one","host":"h1","user":"op","auth_kind":"key","key":%s}`, jsonString(key))
+	status, env := rig.do(t, "POST", "/api/ssh/profiles", body)
+	if status != 201 {
+		t.Fatalf("create one: %v", env)
+	}
+	id1 := rig.profileID(t, env)
+	ref := env["data"].(map[string]any)["secret_ref"].(string)
+	if ref == "" {
+		t.Fatal("no secret_ref in create response — sharing requires it")
+	}
+	// Second profile shares the same ref — the deliberate-sharing path.
+	body = fmt.Sprintf(`{"name":"two","host":"h2","user":"op","auth_kind":"key","secret_ref":%s}`, jsonString(ref))
+	status, env = rig.do(t, "POST", "/api/ssh/profiles", body)
+	if status != 201 {
+		t.Fatalf("create two with shared ref: status %d %v", status, env)
+	}
+	id2 := rig.profileID(t, env)
+
+	// Delete one with drop — secret survives because profile two references it.
+	status, _ = rig.do(t, "DELETE", fmt.Sprintf("/api/ssh/profiles/%d?drop_secrets=true", id1), "")
+	if status != 200 {
+		t.Fatalf("delete one status %d", status)
+	}
+	// Delete two with drop — now unshared, the secret is collected.
+	status, _ = rig.do(t, "DELETE", fmt.Sprintf("/api/ssh/profiles/%d?drop_secrets=true", id2), "")
+	if status != 200 {
+		t.Fatalf("delete two status %d", status)
+	}
+	// Proof of collection: a new profile referencing the old ref must fail.
+	body = fmt.Sprintf(`{"name":"three","host":"h3","user":"op","auth_kind":"key","secret_ref":%s}`, jsonString(ref))
+	status, env = rig.do(t, "POST", "/api/ssh/profiles", body)
+	if status != 400 {
+		t.Fatalf("dropped ref reuse status %d, want 400", status)
+	}
+}
+
+func TestSSHProfileRoleGating(t *testing.T) {
+	rig := newSSHRig(t)
+	ctx := context.Background()
+	if _, err := rig.q.CreateUser(ctx, gen.CreateUserParams{
+		Username: "viewer", PasswordHash: auth.HashPassword("viewer-pass"), Role: "viewer",
+	}); err != nil {
+		t.Fatalf("create viewer: %v", err)
+	}
+	res, err := http.Post(rig.srv.URL+"/api/auth/login", "application/json",
+		strings.NewReader(`{"username":"viewer","password":"viewer-pass"}`))
+	if err != nil {
+		t.Fatalf("viewer login: %v", err)
+	}
+	res.Body.Close()
+	var cookie string
+	for _, ck := range res.Cookies() {
+		if ck.Name == auth.CookieName {
+			cookie = ck.Name + "=" + ck.Value
+		}
+	}
+	req, _ := http.NewRequest("POST", rig.srv.URL+"/api/ssh/profiles",
+		strings.NewReader(`{"name":"x","host":"h","user":"op","auth_kind":"agent"}`))
+	req.Header.Set("Cookie", cookie)
+	req.Header.Set("Content-Type", "application/json")
+	res2, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("viewer post: %v", err)
+	}
+	res2.Body.Close()
+	if res2.StatusCode != 403 {
+		t.Fatalf("viewer create status %d, want 403", res2.StatusCode)
+	}
+	// Reads stay open to viewers — connectivity visibility is not a mutation.
+	req, _ = http.NewRequest("GET", rig.srv.URL+"/api/ssh/profiles", nil)
+	req.Header.Set("Cookie", cookie)
+	res3, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("viewer list: %v", err)
+	}
+	res3.Body.Close()
+	if res3.StatusCode != 200 {
+		t.Fatalf("viewer list status %d, want 200", res3.StatusCode)
+	}
+}

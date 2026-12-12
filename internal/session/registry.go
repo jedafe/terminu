@@ -220,7 +220,7 @@ func (r *registry) handle(s *ptySession, e gate.Event, ctx *adapter.SessionCtx) 
 			ev := Event{
 				Type: "agent.state", SessionID: s.rec.ID,
 				Process: fg.Name(), Tool: tool,
-				State: u.State, PinStatus: st,
+				State: string(u.State), PinStatus: st,
 			}
 			if u.Match != nil {
 				ev.Kind = u.Match.Kind
@@ -294,7 +294,7 @@ func (r *registry) handle(s *ptySession, e gate.Event, ctx *adapter.SessionCtx) 
 		Process:    fg.Name(),
 		Tool:       tool,
 		PinStatus:  pinStatus,
-		State:      st,
+		State:      string(st),
 		Kind:       kind,
 		Confidence: confidence,
 	})

@@ -7,6 +7,7 @@
 package conn
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"net"
@@ -148,6 +149,36 @@ func (ts *TrustStore) Trust(hostPort string, key ssh.PublicKey, replace bool) er
 		return err
 	}
 	return os.Rename(tmp, ts.path)
+}
+
+// HasDifferentKey reports whether the store already trusts a DIFFERENT
+// key for this host+keytype — the distinction between a first trust and
+// a re-trust, which the audit trail must carry prominently (§08). An
+// absent store or only-identical keys is a first trust.
+func (ts *TrustStore) HasDifferentKey(hostPort string, key ssh.PublicKey) bool {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	data, err := os.ReadFile(ts.path)
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 3 || strings.HasPrefix(fields[0], "@") {
+			continue
+		}
+		if fields[0] != hostPort || fields[1] != key.Type() {
+			continue
+		}
+		existing, _, _, _, err := ssh.ParseAuthorizedKey([]byte(line))
+		if err != nil {
+			continue
+		}
+		if !bytes.Equal(existing.Marshal(), key.Marshal()) {
+			return true
+		}
+	}
+	return false
 }
 
 // entryMatches reports whether a known_hosts line is a plain (unhashed,

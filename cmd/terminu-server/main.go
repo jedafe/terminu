@@ -20,6 +20,7 @@ import (
 	"github.com/jedafe/terminu/internal/auth"
 	"github.com/jedafe/terminu/internal/broker"
 	"github.com/jedafe/terminu/internal/config"
+	"github.com/jedafe/terminu/internal/conn"
 	"github.com/jedafe/terminu/internal/db"
 	"github.com/jedafe/terminu/internal/db/gen"
 	"github.com/jedafe/terminu/internal/registry"
@@ -58,9 +59,8 @@ func run() error {
 	// §09: opening the secret store at boot is the honest-failure contract —
 	// stored secrets without a matching TU_SECRETS_KEY stop the boot here
 	// rather than surfacing as mysteriously broken SSH profiles later.
-	// Phase 06's profile CRUD consumes the store; the open itself is the
-	// validation even before the first consumer wires in.
-	if _, err := secrets.Open(filepath.Join(cfg.DataDir, "secrets.json"), cfg.SecretsKey); err != nil {
+	secretStore, err := secrets.Open(filepath.Join(cfg.DataDir, "secrets.json"), cfg.SecretsKey)
+	if err != nil {
 		return fmt.Errorf("secrets: %w", err)
 	}
 
@@ -100,7 +100,22 @@ func run() error {
 		return fmt.Errorf("builder seed sync: %w", err)
 	}
 
+	// §08: the SSH transport manager — one multiplexed connection per
+	// profile, lazy dial, honest state machine. State transitions publish
+	// ssh.connection frames onto the same bus every other event rides.
+	sshTrust := conn.NewTrustStore(cfg.SSHKnownHosts)
+	sshMgr := conn.NewManager(secretStore, sshTrust, conn.Config{
+		ConnectTimeout: time.Duration(cfg.SSHConnectTimeoutSec) * time.Second,
+		Keepalive:      time.Duration(cfg.SSHKeepaliveSec) * time.Second,
+	}, func(profileID string, state conn.ConnState, reason string) {
+		bus.Pub(session.Event{
+			Type: "ssh.connection", ProfileID: profileID,
+			State: string(state), Reason: reason,
+		})
+	})
+
 	srv := server.New(cfg, q, authSvc, br, mgr, bus, reg)
+	srv.SetSSH(sshMgr)
 
 	addr := cfg.Bind + ":" + strconv.Itoa(cfg.Port)
 	hs := &http.Server{

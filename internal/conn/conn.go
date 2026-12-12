@@ -183,6 +183,13 @@ func (m *Manager) Drop(profileID string) {
 	}
 }
 
+// Secrets exposes the store for profile-mutation paths — write/replace/
+// explicit-drop are store operations; resolution stays inside dial.
+func (m *Manager) Secrets() *secrets.Store { return m.secrets }
+
+// TrustStore exposes the trust store for the explicit trust route.
+func (m *Manager) TrustStore() *TrustStore { return m.trust }
+
 func (m *Manager) emit(profileID string, state ConnState, reason string) {
 	if m.onState != nil {
 		m.onState(profileID, state, reason)

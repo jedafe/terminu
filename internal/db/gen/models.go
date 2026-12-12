@@ -162,6 +162,19 @@ type SessionStateLog struct {
 	At         string         `json:"at"`
 }
 
+type SshProfile struct {
+	ID        int64          `json:"id"`
+	Name      string         `json:"name"`
+	Host      string         `json:"host"`
+	Port      int64          `json:"port"`
+	User      string         `json:"user"`
+	AuthKind  string         `json:"auth_kind"`
+	SecretRef sql.NullString `json:"secret_ref"`
+	Shell     string         `json:"shell"`
+	CreatedAt string         `json:"created_at"`
+	UpdatedAt string         `json:"updated_at"`
+}
+
 type User struct {
 	ID           int64  `json:"id"`
 	Username     string `json:"username"`

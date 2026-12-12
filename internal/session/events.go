@@ -25,16 +25,28 @@ type Event struct {
 	// agent.state frame (catalog): fg process + detected state. Tool is
 	// the bound adapter name when the fg matched a curated adapter —
 	// it rebinds per fg change, so it rides every emit live.
-	Process    string              `json:"process,omitempty"`
-	Tool       string              `json:"tool,omitempty"`
-	PinStatus  string              `json:"pin_status,omitempty"`
-	State      domain.SessionState `json:"state,omitempty"`
-	Kind       domain.WaitKind     `json:"kind,omitempty"`
-	Confidence domain.Confidence   `json:"confidence,omitempty"`
+	// State is wire-shaped as a plain string because the bus union carries
+	// values from two registries: domain.SessionState for agent.state and
+	// the conn state machine for ssh.connection. Emit sites cast at the
+	// boundary — the type tag says which registry the value belongs to.
+	Process    string            `json:"process,omitempty"`
+	Tool       string            `json:"tool,omitempty"`
+	PinStatus  string            `json:"pin_status,omitempty"`
+	State      string            `json:"state,omitempty"`
+	Kind       domain.WaitKind   `json:"kind,omitempty"`
+	Confidence domain.Confidence `json:"confidence,omitempty"`
 
 	// alert frame (catalog): {level, session_id, transition}.
 	Level      string `json:"level,omitempty"`
 	Transition string `json:"transition,omitempty"`
+
+	// ssh.connection frame (catalog): {profile_id, state, reason?}. The
+	// conn state rides the shared State field — the union-shape bus struct
+	// already carries it as a string, and the catalog's wire key is the
+	// same `state`; only the type tag distinguishes which registry the
+	// value belongs to. Reason is the failure class (never secret-shaped).
+	ProfileID string `json:"profile_id,omitempty"`
+	Reason    string `json:"reason,omitempty"`
 }
 
 // EventBus fans events to every subscriber — read-only broadcast socket.

@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jedafe/terminu/internal/conn/conntest"
 	"github.com/jedafe/terminu/internal/secrets"
 	"golang.org/x/crypto/ssh"
 )
@@ -50,7 +51,7 @@ func testConfig() Config {
 	return Config{ConnectTimeout: 3 * time.Second, Keepalive: 200 * time.Millisecond}
 }
 
-func newHarness(t *testing.T) (*Manager, *secrets.Store, *testSSHServer, *eventRecorder) {
+func newHarness(t *testing.T) (*Manager, *secrets.Store, *conntest.Server, *eventRecorder) {
 	t.Helper()
 	dir := t.TempDir()
 	raw := make([]byte, 32)
@@ -65,26 +66,26 @@ func newHarness(t *testing.T) (*Manager, *secrets.Store, *testSSHServer, *eventR
 	trust := NewTrustStore(filepath.Join(dir, "known_hosts"))
 	rec := &eventRecorder{}
 	mgr := NewManager(store, trust, testConfig(), rec.record)
-	srv := newTestSSHServer(t)
-	srv.start(t)
-	t.Cleanup(srv.close)
+	srv := conntest.NewServer(t)
+	srv.Start(t)
+	t.Cleanup(srv.Close)
 	return mgr, store, srv, rec
 }
 
-func passwordProfile(t *testing.T, store *secrets.Store, srv *testSSHServer, password string) Profile {
+func passwordProfile(t *testing.T, store *secrets.Store, srv *conntest.Server, password string) Profile {
 	t.Helper()
 	ref, err := store.Put([]byte(password))
 	if err != nil {
 		t.Fatalf("put secret: %v", err)
 	}
-	host, port := srv.addr()
+	host, port := srv.Addr()
 	return Profile{ID: "p1", Host: host, Port: port, User: "operator", AuthKind: "password", SecretRef: ref}
 }
 
 func TestPasswordConnectMultiplexAndExec(t *testing.T) {
 	mgr, store, srv, _ := newHarness(t)
-	srv.password = "hunter2-correct"
-	p := passwordProfile(t, store, srv, srv.password)
+	srv.SetPassword("hunter2-correct")
+	p := passwordProfile(t, store, srv, "hunter2-correct")
 
 	// First connect must fail untrusted — the operator never implicitly trusts.
 	_, err := mgr.Connect(context.Background(), p)
@@ -101,7 +102,7 @@ func TestPasswordConnectMultiplexAndExec(t *testing.T) {
 	if err != nil {
 		t.Fatalf("presented key does not parse: %v", err)
 	}
-	host, port := srv.addr()
+	host, port := srv.Addr()
 	if err := mgr.trust.Trust(NormalizeHostPort(host, port), parsed, false); err != nil {
 		t.Fatalf("trust: %v", err)
 	}
@@ -144,9 +145,7 @@ func TestPasswordConnectMultiplexAndExec(t *testing.T) {
 	if c2 != c {
 		t.Fatal("second Connect must reuse the multiplexed connection, not redial")
 	}
-	srv.mu.Lock()
-	execCount := len(srv.execCmds)
-	srv.mu.Unlock()
+	execCount := len(srv.ExecCmds())
 	if execCount != 2 {
 		t.Fatalf("server saw %d execs, want 2", execCount)
 	}
@@ -154,8 +153,8 @@ func TestPasswordConnectMultiplexAndExec(t *testing.T) {
 
 func TestExecCwdHonesty(t *testing.T) {
 	mgr, store, srv, _ := newHarness(t)
-	srv.password = "pw"
-	p := passwordProfile(t, store, srv, srv.password)
+	srv.SetPassword("pw")
+	p := passwordProfile(t, store, srv, "pw")
 	trustServerKey(t, mgr, srv, p)
 	c, err := mgr.Connect(context.Background(), p)
 	if err != nil {
@@ -186,7 +185,7 @@ func TestExecCwdHonesty(t *testing.T) {
 
 func TestAuthFailureClassification(t *testing.T) {
 	mgr, store, srv, _ := newHarness(t)
-	srv.password = "correct"
+	srv.SetPassword("correct")
 	p := passwordProfile(t, store, srv, "wrong")
 	trustServerKey(t, mgr, srv, p)
 	_, err := mgr.Connect(context.Background(), p)
@@ -204,8 +203,8 @@ func TestAuthFailureClassification(t *testing.T) {
 
 func TestChangedHostKeyHardFailsUntilRetrust(t *testing.T) {
 	mgr, store, srv, _ := newHarness(t)
-	srv.password = "pw"
-	p := passwordProfile(t, store, srv, srv.password)
+	srv.SetPassword("pw")
+	p := passwordProfile(t, store, srv, "pw")
 	trustServerKey(t, mgr, srv, p)
 	if _, err := mgr.Connect(context.Background(), p); err != nil {
 		t.Fatalf("connect: %v", err)
@@ -213,7 +212,7 @@ func TestChangedHostKeyHardFailsUntilRetrust(t *testing.T) {
 	mgr.Drop(p.ID)
 
 	// The server rekeys — same address, different identity.
-	srv.regenHostKey(t)
+	srv.RegenHostKey(t)
 	_, err := mgr.Connect(context.Background(), p)
 	var changed *HostKeyChangedError
 	if !errors.As(err, &changed) {
@@ -228,7 +227,7 @@ func TestChangedHostKeyHardFailsUntilRetrust(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	host, port := srv.addr()
+	host, port := srv.Addr()
 	if err := mgr.trust.Trust(NormalizeHostPort(host, port), parsed, true); err != nil {
 		t.Fatalf("retrust: %v", err)
 	}
@@ -239,8 +238,8 @@ func TestChangedHostKeyHardFailsUntilRetrust(t *testing.T) {
 
 func TestTransportDeathIsFinal(t *testing.T) {
 	mgr, store, srv, rec := newHarness(t)
-	srv.password = "pw"
-	p := passwordProfile(t, store, srv, srv.password)
+	srv.SetPassword("pw")
+	p := passwordProfile(t, store, srv, "pw")
 	trustServerKey(t, mgr, srv, p)
 	c, err := mgr.Connect(context.Background(), p)
 	if err != nil {
@@ -251,7 +250,7 @@ func TestTransportDeathIsFinal(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
-	srv.killConns()
+	srv.KillConns()
 	select {
 	case <-c.Done():
 	case <-time.After(5 * time.Second):
@@ -286,13 +285,13 @@ func TestKeyAuth(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv.acceptKey = signer.PublicKey()
+	srv.SetAcceptKey(signer.PublicKey())
 	pemBytes := marshalED25519PrivateKey(t, priv)
 	ref, err := store.Put(pemBytes)
 	if err != nil {
 		t.Fatal(err)
 	}
-	host, port := srv.addr()
+	host, port := srv.Addr()
 	p := Profile{ID: "p-key", Host: host, Port: port, User: "operator", AuthKind: "key", SecretRef: ref}
 	trustServerKey(t, mgr, srv, p)
 	if _, err := mgr.Connect(context.Background(), p); err != nil {
@@ -309,7 +308,7 @@ func marshalED25519PrivateKey(t *testing.T, key ed25519.PrivateKey) []byte {
 	return pem.EncodeToMemory(block)
 }
 
-func trustServerKey(t *testing.T, mgr *Manager, srv *testSSHServer, p Profile) {
+func trustServerKey(t *testing.T, mgr *Manager, srv *conntest.Server, p Profile) {
 	t.Helper()
 	_, err := mgr.Connect(context.Background(), p)
 	var unknown *HostKeyUnknownError
@@ -320,7 +319,7 @@ func trustServerKey(t *testing.T, mgr *Manager, srv *testSSHServer, p Profile) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	host, port := srv.addr()
+	host, port := srv.Addr()
 	if err := mgr.trust.Trust(NormalizeHostPort(host, port), parsed, false); err != nil {
 		t.Fatalf("trust: %v", err)
 	}
@@ -328,8 +327,8 @@ func trustServerKey(t *testing.T, mgr *Manager, srv *testSSHServer, p Profile) {
 
 func TestTerminalGeometryPropagates(t *testing.T) {
 	mgr, store, srv, _ := newHarness(t)
-	srv.password = "pw"
-	p := passwordProfile(t, store, srv, srv.password)
+	srv.SetPassword("pw")
+	p := passwordProfile(t, store, srv, "pw")
 	trustServerKey(t, mgr, srv, p)
 	c, err := mgr.Connect(context.Background(), p)
 	if err != nil {
@@ -354,27 +353,19 @@ func TestTerminalGeometryPropagates(t *testing.T) {
 		cols, rows := get()
 		t.Fatalf("%s = %dx%d, want %dx%d — geometry did not reach the wire", what, cols, rows, wcols, wrows)
 	}
-	awaitDims(func() (int, int) {
-		srv.mu.Lock()
-		defer srv.mu.Unlock()
-		return srv.ptyCols, srv.ptyRows
-	}, 132, 43, "remote PTY")
+	awaitDims(func() (int, int) { return srv.PtyDims() }, 132, 43, "remote PTY")
 	// Resize frames become window-change requests the remote PTY sees.
 	if err := ch.Resize(200, 60); err != nil {
 		t.Fatalf("resize: %v", err)
 	}
-	awaitDims(func() (int, int) {
-		srv.mu.Lock()
-		defer srv.mu.Unlock()
-		return srv.winCols, srv.winRows
-	}, 200, 60, "window-change")
+	awaitDims(func() (int, int) { return srv.WinDims() }, 200, 60, "window-change")
 	ch.Close()
 }
 
 func TestOpenShellInteractiveRoundTrip(t *testing.T) {
 	mgr, store, srv, _ := newHarness(t)
-	srv.password = "pw"
-	p := passwordProfile(t, store, srv, srv.password)
+	srv.SetPassword("pw")
+	p := passwordProfile(t, store, srv, "pw")
 	trustServerKey(t, mgr, srv, p)
 	c, err := mgr.Connect(context.Background(), p)
 	if err != nil {

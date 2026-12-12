@@ -18,6 +18,7 @@ import (
 	"github.com/jedafe/terminu/internal/auth"
 	"github.com/jedafe/terminu/internal/broker"
 	"github.com/jedafe/terminu/internal/config"
+	"github.com/jedafe/terminu/internal/conn"
 	"github.com/jedafe/terminu/internal/db/gen"
 	"github.com/jedafe/terminu/internal/domain"
 	"github.com/jedafe/terminu/internal/registry"
@@ -33,6 +34,11 @@ type Server struct {
 	bus  *session.EventBus
 	reg  *registry.Registry
 	mux  *http.ServeMux
+
+	// sshConn is the SSH transport manager — wired by SetSSH from main
+	// (tests construct Server as a struct literal, so injection is a
+	// setter, matching the broker/manager pattern).
+	sshConn *conn.Manager
 
 	// catalogProfileMu serializes gallery match-or-materialize so two
 	// concurrent first launches of one entry cannot both insert a profile.
@@ -128,11 +134,20 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 }
 
 func writeErr(w http.ResponseWriter, status int, code, msg string) {
+	writeErrDetail(w, status, code, msg, nil)
+}
+
+// writeErrDetail is the writeErr shape plus the envelope's optional
+// structured detail — the format spec reserves it for machine-actionable
+// context (the SSH trust errors carry the operator's decision material).
+func writeErrDetail(w http.ResponseWriter, status int, code, msg string, detail map[string]any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(map[string]any{
-		"error": map[string]any{"code": code, "message": msg, "status": status},
-	})
+	env := map[string]any{"code": code, "message": msg, "status": status}
+	if detail != nil {
+		env["detail"] = detail
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{"error": env})
 }
 
 // writeAuditErr is deliberately distinct from a generic internal error:
@@ -220,6 +235,13 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/prompt-builder/templates/{id}", s.requireAuth(s.getBuilderTemplate))
 	s.mux.HandleFunc("PATCH /api/prompt-builder/templates/{id}", s.requireAuth(s.patchBuilderTemplate))
 	s.mux.HandleFunc("DELETE /api/prompt-builder/templates/{id}", s.requireAuth(s.deleteBuilderTemplate))
+	s.mux.HandleFunc("GET /api/ssh/profiles", s.requireAuth(s.listSSHProfiles))
+	s.mux.HandleFunc("POST /api/ssh/profiles", s.requireAuth(s.createSSHProfile))
+	s.mux.HandleFunc("GET /api/ssh/profiles/{id}", s.requireAuth(s.getSSHProfile))
+	s.mux.HandleFunc("PATCH /api/ssh/profiles/{id}", s.requireAuth(s.patchSSHProfile))
+	s.mux.HandleFunc("DELETE /api/ssh/profiles/{id}", s.requireAuth(s.deleteSSHProfile))
+	s.mux.HandleFunc("POST /api/ssh/profiles/{id}/connect", s.requireAuth(s.connectSSHProfile))
+	s.mux.HandleFunc("POST /api/ssh/profiles/{id}/trust", s.requireAuth(s.trustSSHProfile))
 	s.mux.HandleFunc("GET /api/alerts", s.requireAuth(s.listAlerts))
 	s.mux.HandleFunc("POST /api/alerts/{id}/ack", s.requireAuth(s.ackAlert))
 	s.mux.HandleFunc("GET /api/workspaces", s.requireAuth(s.listWorkspaces))

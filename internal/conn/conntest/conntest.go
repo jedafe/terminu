@@ -1,11 +1,12 @@
-// In-process SSH server fixture. Not a mock of conn — a real x/crypto/ssh
-// server speaking the real protocol, so client behavior is verified
-// against the wire truth: handshakes, host-key presentation, auth
-// negotiation, channel/pty/exec semantics, and real remote bytes. Exec
-// commands run through the host's real /bin/sh, which makes the quoting
-// layer's round-trip identity an actual POSIX-shell proof rather than a
-// fixture-shaped assertion.
-package conn
+// Package conntest is the in-process SSH server fixture. Not a mock —
+// a real x/crypto/ssh server speaking the real protocol, so client
+// behavior is verified against the wire truth: handshakes, host-key
+// presentation, auth negotiation, channel/pty/exec semantics, and real
+// remote bytes. Exec commands run through the host's real /bin/sh,
+// which makes quoting-layer round-trip identity an actual POSIX-shell
+// proof rather than a fixture-shaped assertion. Shared between conn's
+// own tests and the server package's route-level integration tests.
+package conntest
 
 import (
 	"bytes"
@@ -21,7 +22,7 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
-type testSSHServer struct {
+type Server struct {
 	t         *testing.T
 	listener  net.Listener
 	hostKey   ssh.Signer
@@ -37,7 +38,7 @@ type testSSHServer struct {
 	winRows  int // most recent window-change height
 }
 
-func newTestSSHServer(t *testing.T) *testSSHServer {
+func NewServer(t *testing.T) *Server {
 	t.Helper()
 	_, hostKeyBytes, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -47,13 +48,13 @@ func newTestSSHServer(t *testing.T) *testSSHServer {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := &testSSHServer{t: t, hostKey: signer}
+	s := &Server{t: t, hostKey: signer}
 	return s
 }
 
-// regenHostKey swaps the server's identity — the changed-key path needs
+// RegenHostKey swaps the server's identity — the changed-key path needs
 // a same-address server presenting a different key.
-func (s *testSSHServer) regenHostKey(t *testing.T) {
+func (s *Server) RegenHostKey(t *testing.T) {
 	_, keyBytes, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -67,7 +68,7 @@ func (s *testSSHServer) regenHostKey(t *testing.T) {
 	s.mu.Unlock()
 }
 
-func (s *testSSHServer) start(t *testing.T) {
+func (s *Server) Start(t *testing.T) {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -77,12 +78,12 @@ func (s *testSSHServer) start(t *testing.T) {
 	go s.acceptLoop()
 }
 
-func (s *testSSHServer) addr() (string, int) {
+func (s *Server) Addr() (string, int) {
 	a := s.listener.Addr().(*net.TCPAddr)
 	return "127.0.0.1", a.Port
 }
 
-func (s *testSSHServer) close() {
+func (s *Server) Close() {
 	if s.listener != nil {
 		s.listener.Close()
 	}
@@ -93,10 +94,45 @@ func (s *testSSHServer) close() {
 	s.mu.Unlock()
 }
 
-// killConns drops live client connections without stopping the listener —
+// SetPassword configures the one accepted password (empty rejects all).
+func (s *Server) SetPassword(pw string) {
+	s.mu.Lock()
+	s.password = pw
+	s.mu.Unlock()
+}
+
+// SetAcceptKey configures the one accepted public key.
+func (s *Server) SetAcceptKey(key ssh.PublicKey) {
+	s.mu.Lock()
+	s.acceptKey = key
+	s.mu.Unlock()
+}
+
+// ExecCmds returns every exec command string received, in order.
+func (s *Server) ExecCmds() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.execCmds...)
+}
+
+// PtyDims reports the most recent pty-req geometry the wire carried.
+func (s *Server) PtyDims() (int, int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.ptyCols, s.ptyRows
+}
+
+// WinDims reports the most recent window-change geometry.
+func (s *Server) WinDims() (int, int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.winCols, s.winRows
+}
+
+// KillConns drops live client connections without stopping the listener —
 // the transport-death test needs the server to vanish mid-session while
 // the address stays technically reachable.
-func (s *testSSHServer) killConns() {
+func (s *Server) KillConns() {
 	s.mu.Lock()
 	for _, c := range s.conns {
 		c.Close()
@@ -105,7 +141,7 @@ func (s *testSSHServer) killConns() {
 	s.mu.Unlock()
 }
 
-func (s *testSSHServer) acceptLoop() {
+func (s *Server) acceptLoop() {
 	for {
 		conn, err := s.listener.Accept()
 		if err != nil {
@@ -118,16 +154,22 @@ func (s *testSSHServer) acceptLoop() {
 	}
 }
 
-func (s *testSSHServer) serverConfig() *ssh.ServerConfig {
+func (s *Server) serverConfig() *ssh.ServerConfig {
 	cfg := &ssh.ServerConfig{
 		PasswordCallback: func(meta ssh.ConnMetadata, pass []byte) (*ssh.Permissions, error) {
-			if s.password != "" && string(pass) == s.password {
+			s.mu.Lock()
+			want := s.password
+			s.mu.Unlock()
+			if want != "" && string(pass) == want {
 				return nil, nil
 			}
 			return nil, fmt.Errorf("password rejected")
 		},
 		PublicKeyCallback: func(meta ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
-			if s.acceptKey != nil && bytes.Equal(key.Marshal(), s.acceptKey.Marshal()) {
+			s.mu.Lock()
+			accept := s.acceptKey
+			s.mu.Unlock()
+			if accept != nil && bytes.Equal(key.Marshal(), accept.Marshal()) {
 				return nil, nil
 			}
 			return nil, fmt.Errorf("key rejected")
@@ -139,7 +181,7 @@ func (s *testSSHServer) serverConfig() *ssh.ServerConfig {
 	return cfg
 }
 
-func (s *testSSHServer) handleConn(conn net.Conn) {
+func (s *Server) handleConn(conn net.Conn) {
 	cfg := s.serverConfig()
 	_, chans, reqs, err := ssh.NewServerConn(conn, cfg)
 	if err != nil {
@@ -155,7 +197,7 @@ func (s *testSSHServer) handleConn(conn net.Conn) {
 	}
 }
 
-func (s *testSSHServer) handleSession(newCh ssh.NewChannel) {
+func (s *Server) handleSession(newCh ssh.NewChannel) {
 	ch, reqs, err := newCh.Accept()
 	if err != nil {
 		return

@@ -152,7 +152,7 @@ func TestRegistryPipeline(t *testing.T) {
 			if e.Type != "agent.state" || e.SessionID != rec.ID {
 				continue
 			}
-			if e.State != domain.StateWaitingForInput {
+			if e.State != string(domain.StateWaitingForInput) {
 				continue // fg-only emits ride agent.state too — wait for the transition
 			}
 			if e.Kind != domain.WaitConfirm || e.Confidence != domain.ConfidenceMedium {
