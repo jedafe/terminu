@@ -461,7 +461,13 @@ func (s *ptySession) start() {
 func (s *ptySession) readLoop() {
 	defer close(s.readDone)
 	defer s.persistScrollback()
-	buf := make([]byte, 32*1024)
+	// Chunk cap is a wire contract, not a performance knob: frames are
+	// seq-prefix(8) + payload, and common websocket clients default to a
+	// 32 KiB read limit (coder/websocket and others) — a full 32 KiB read
+	// would produce frames those clients reject as "message too big".
+	// 16 KiB chunks keep every frame comfortably under the limit while
+	// batching bulk output efficiently. See websocket-message-catalog.md.
+	buf := make([]byte, 16*1024)
 	for {
 		n, err := s.tio.Read(buf)
 		if n > 0 {
