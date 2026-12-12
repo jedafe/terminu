@@ -47,6 +47,9 @@ type Config struct {
 	HostUser                    string // user spawned sessions switch to (host/nsenter modes)
 	HostHome                    string // optional explicit home for that user (needed for nonstandard nsenter homes)
 	SSHKnownHosts               string
+	SSHConnectTimeoutSec        int
+	SSHKeepaliveSec             int
+	SSHPSIntervalSec            int
 	LogLevel                    string
 	SecretsKey                  string
 	WSMaxFrameKB                int
@@ -129,6 +132,9 @@ func Load() (*Config, error) {
 		WSMaxFrameKB:                64,
 		WSCompression:               "message",
 		PromptBuilderMCPConfigMaxKB: 256,
+		SSHConnectTimeoutSec:        10,
+		SSHKeepaliveSec:             30,
+		SSHPSIntervalSec:            5,
 		RateReadPerMin:              300,
 		RateMutatePerMin:            120,
 	}
@@ -169,6 +175,9 @@ func Load() (*Config, error) {
 	c.HostUser = getenv("TU_HOST_USER", c.HostUser)
 	c.HostHome = getenv("TU_HOST_HOME", c.HostHome)
 	c.SSHKnownHosts = getenv("TU_SSH_KNOWN_HOSTS", filepath.Join(c.DataDir, "known_hosts"))
+	c.SSHConnectTimeoutSec = getint("TU_SSH_CONNECT_TIMEOUT_S", c.SSHConnectTimeoutSec)
+	c.SSHKeepaliveSec = getint("TU_SSH_KEEPALIVE_S", c.SSHKeepaliveSec)
+	c.SSHPSIntervalSec = getint("TU_SSH_PS_INTERVAL_S", c.SSHPSIntervalSec)
 	c.LogLevel = getenv("TU_LOG_LEVEL", c.LogLevel)
 	c.SecretsKey = getenv("TU_SECRETS_KEY", c.SecretsKey)
 	c.WSMaxFrameKB = getint("TU_WS_MAX_FRAME_KB", c.WSMaxFrameKB)
@@ -189,6 +198,15 @@ func Load() (*Config, error) {
 	}
 	if c.PromptBuilderMCPConfigMaxKB < 1 {
 		return nil, fmt.Errorf("TU_PROMPT_BUILDER_MCP_CONFIG_MAX_KB must be positive, got %d", c.PromptBuilderMCPConfigMaxKB)
+	}
+	if c.SSHConnectTimeoutSec < 1 {
+		return nil, fmt.Errorf("TU_SSH_CONNECT_TIMEOUT_S must be positive, got %d", c.SSHConnectTimeoutSec)
+	}
+	if c.SSHKeepaliveSec < 1 {
+		return nil, fmt.Errorf("TU_SSH_KEEPALIVE_S must be positive, got %d", c.SSHKeepaliveSec)
+	}
+	if c.SSHPSIntervalSec < 1 {
+		return nil, fmt.Errorf("TU_SSH_PS_INTERVAL_S must be positive, got %d", c.SSHPSIntervalSec)
 	}
 	if strings.TrimSpace(c.SessionSecret) == "" {
 		return nil, fmt.Errorf("TU_SESSION_SECRET is required")
@@ -309,6 +327,12 @@ func (c *Config) setToml(key, val string) {
 		c.HostHome = val
 	case "ssh.known_hosts":
 		c.SSHKnownHosts = val
+	case "ssh.connect_timeout_s":
+		c.SSHConnectTimeoutSec, _ = strconv.Atoi(val)
+	case "ssh.keepalive_s":
+		c.SSHKeepaliveSec, _ = strconv.Atoi(val)
+	case "ssh.ps_interval_s":
+		c.SSHPSIntervalSec, _ = strconv.Atoi(val)
 	case "log.level":
 		c.LogLevel = val
 	case "secrets.key":

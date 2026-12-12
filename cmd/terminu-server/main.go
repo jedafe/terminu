@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -22,6 +23,7 @@ import (
 	"github.com/jedafe/terminu/internal/db"
 	"github.com/jedafe/terminu/internal/db/gen"
 	"github.com/jedafe/terminu/internal/registry"
+	"github.com/jedafe/terminu/internal/secrets"
 	"github.com/jedafe/terminu/internal/server"
 	"github.com/jedafe/terminu/internal/session"
 )
@@ -52,6 +54,15 @@ func run() error {
 		return fmt.Errorf("db: %w", err)
 	}
 	defer func(d *sql.DB) { _ = d.Close() }(d)
+
+	// §09: opening the secret store at boot is the honest-failure contract —
+	// stored secrets without a matching TU_SECRETS_KEY stop the boot here
+	// rather than surfacing as mysteriously broken SSH profiles later.
+	// Phase 06's profile CRUD consumes the store; the open itself is the
+	// validation even before the first consumer wires in.
+	if _, err := secrets.Open(filepath.Join(cfg.DataDir, "secrets.json"), cfg.SecretsKey); err != nil {
+		return fmt.Errorf("secrets: %w", err)
+	}
 
 	q := gen.New(d)
 	bus := session.NewEventBus()

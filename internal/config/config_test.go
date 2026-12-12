@@ -165,3 +165,51 @@ prompt.builder_mcp_config_max_kb = "128"
 		t.Fatalf("toml prompt builder config = %v/%d", cfg.PromptBuilderEnabled, cfg.PromptBuilderMCPConfigMaxKB)
 	}
 }
+
+func TestLoadSSHKnobs(t *testing.T) {
+	t.Setenv("TU_SESSION_SECRET", "test-secret")
+	t.Setenv("TU_DATA_DIR", t.TempDir())
+	t.Setenv("TU_SSH_CONNECT_TIMEOUT_S", "20")
+	t.Setenv("TU_SSH_KEEPALIVE_S", "45")
+	t.Setenv("TU_SSH_PS_INTERVAL_S", "8")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.SSHConnectTimeoutSec != 20 || cfg.SSHKeepaliveSec != 45 || cfg.SSHPSIntervalSec != 8 {
+		t.Fatalf("ssh config = %d/%d/%d", cfg.SSHConnectTimeoutSec, cfg.SSHKeepaliveSec, cfg.SSHPSIntervalSec)
+	}
+	for _, tc := range []struct{ key, val string }{
+		{"TU_SSH_CONNECT_TIMEOUT_S", "0"},
+		{"TU_SSH_KEEPALIVE_S", "0"},
+		{"TU_SSH_PS_INTERVAL_S", "0"},
+	} {
+		t.Setenv("TU_SSH_CONNECT_TIMEOUT_S", "10")
+		t.Setenv("TU_SSH_KEEPALIVE_S", "30")
+		t.Setenv("TU_SSH_PS_INTERVAL_S", "5")
+		t.Setenv(tc.key, tc.val)
+		if _, err := Load(); err == nil {
+			t.Fatalf("%s=%s accepted, want validation error", tc.key, tc.val)
+		}
+	}
+}
+
+func TestLoadTomlSSHKeys(t *testing.T) {
+	dir := t.TempDir()
+	body := []byte(`session.secret = "test-secret"
+ssh.connect_timeout_s = "15"
+ssh.keepalive_s = "40"
+ssh.ps_interval_s = "7"
+`)
+	if err := os.WriteFile(filepath.Join(dir, "terminu.toml"), body, 0o600); err != nil {
+		t.Fatalf("write toml: %v", err)
+	}
+	t.Setenv("TU_DATA_DIR", dir)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.SSHConnectTimeoutSec != 15 || cfg.SSHKeepaliveSec != 40 || cfg.SSHPSIntervalSec != 7 {
+		t.Fatalf("toml ssh config = %d/%d/%d", cfg.SSHConnectTimeoutSec, cfg.SSHKeepaliveSec, cfg.SSHPSIntervalSec)
+	}
+}
