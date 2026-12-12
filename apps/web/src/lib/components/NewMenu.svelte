@@ -4,7 +4,7 @@
      profiles view. A dropdown, not an in-panel block. -->
 <script lang="ts">
 	import { api, ApiError, type LaunchProfile } from '$lib/api';
-	import { profiles, refreshProfiles } from '$lib/stores';
+	import { profiles, refreshProfiles, refreshSSHProfiles, sshProfiles, spawnTarget } from '$lib/stores';
 
 	let {
 		onspawn,
@@ -25,9 +25,11 @@
 		(pr.variants?.length ?? 0) > 0 || (pr.resume_cmd?.length ?? 0) > 0;
 	const argvText = (pr: LaunchProfile) => (pr.argv ?? []).join(' ') || pr.shell;
 
-	// Profiles are lazy — the menu fetches only when opened.
+	// Profiles are lazy — the menu fetches only when opened. SSH targets
+	// ride the same lazy fetch: the picker shows what management saved.
 	$effect(() => {
 		void refreshProfiles();
+		void refreshSSHProfiles();
 	});
 
 	async function pick(fn: () => Promise<void> | void) {
@@ -44,6 +46,17 @@
 <!-- svelte-ignore a11y_no_static_element_interactions — click-away scrim -->
 <div class="newback" onpointerdown={onclose} oncontextmenu={(e) => e.preventDefault()}></div>
 <div class="newmenu" role="menu">
+	{#if $sshProfiles.length > 0}
+		<div class="tgtrow">
+			<span class="tgtlabel">target</span>
+			<select class="tgtsel" bind:value={$spawnTarget}>
+				<option value="local">local</option>
+				{#each $sshProfiles as p (p.id)}
+					<option value="ssh:{p.id}">{p.name} — {p.user}@{p.host}</option>
+				{/each}
+			</select>
+		</div>
+	{/if}
 	<div class="ghead"><span>shell</span></div>
 	<button class="cx" role="menuitem" onclick={() => void pick(() => onspawn('/bin/bash'))}>bash</button>
 	<button class="cx" role="menuitem" onclick={() => void pick(() => onspawn('/bin/zsh'))}>zsh</button>
@@ -194,5 +207,27 @@
 		border: 1px solid #5c2438;
 		color: #ff8080;
 		font: 11px ui-monospace, monospace;
+	}
+	.tgtrow {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+		padding: 6px 10px;
+		border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+	}
+	.tgtlabel {
+		font-size: 11px;
+		opacity: 0.55;
+	}
+	.tgtsel {
+		flex: 1;
+		background: #0d1117;
+		border: 1px solid #22304a;
+		border-radius: 7px;
+		color: #d7e1f0;
+		font: 12px ui-monospace, monospace;
+		padding: 6px 8px;
+		min-height: 36px;
+		outline: none;
 	}
 </style>

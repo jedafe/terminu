@@ -4,6 +4,7 @@
      this panel only carries "manage profiles…". -->
 <script lang="ts">
 	import { api, ApiError, type LaunchProfile, type Session } from '$lib/api';
+	import SSHProfiles from '$lib/components/SSHProfiles.svelte';
 	import {
 		orderedSessions,
 		sessions,
@@ -13,7 +14,10 @@
 		refreshProfiles,
 		leftView,
 		grid
-	} from '$lib/stores';
+	,
+	refreshSSHProfiles,
+	sshProfiles
+} from '$lib/stores';
 	import {
 		isLive,
 		isFinished,
@@ -64,6 +68,12 @@
 		typeof matchMedia !== 'undefined' && matchMedia('(pointer: coarse)').matches;
 
 	const unacked = $derived($alerts.filter((a) => !a.acked_at));
+	// Remote sessions carry their target in the row — an operator must
+	// never guess which machine a terminal runs on (§08 honesty).
+	const sshName = (s: Session) => {
+		const p = $sshProfiles.find((x) => String(x.id) === s.target?.id);
+		return p ? `⌁ ${p.name}` : '⌁ ssh';
+	};
 	const needs = $derived($orderedSessions.filter(needsYou));
 	const running = $derived($orderedSessions.filter((s) => isLive(s) && !needsYou(s)));
 	const finished = $derived($orderedSessions.filter(isFinished));
@@ -72,9 +82,11 @@
 	// list; spawning itself lives in the topbar + menu (NewMenu).
 	let err = $state('');
 	const argvText = (pr: LaunchProfile) => (pr.argv ?? []).join(' ') || pr.shell;
-	// The profiles view needs the list — it's lazy (fetched on view entry).
+	// The profiles/ssh views need their lists — lazy on view entry.
 	$effect(() => {
 		if ($leftView === 'profiles') void refreshProfiles();
+		if ($leftView === 'ssh') void refreshSSHProfiles();
+		if ($leftView === 'sessions') void refreshSSHProfiles(); // target badges resolve names here too
 	});
 	async function pick(fn: () => Promise<void> | void) {
 		err = '';
@@ -153,7 +165,13 @@
 </script>
 
 <div class="pwrap">
-	{#if $leftView === 'profiles'}
+	{#if $leftView === 'ssh'}
+		<div class="dhead">
+			<button class="tb" onclick={() => leftView.set('sessions')}>‹ back</button>
+			<span>ssh targets</span>
+		</div>
+		<SSHProfiles />
+	{:else if $leftView === 'profiles'}
 		<div class="dhead">
 			<button class="tb" onclick={() => leftView.set('sessions')}>‹ back</button>
 			<span>profiles</span>
@@ -223,7 +241,10 @@
 	{:else}
 		<div class="dhead">
 			<span>sessions</span>
-			<button class="tb" onclick={() => leftView.set('profiles')}>profiles</button>
+			<span class="dnav">
+				<button class="tb" onclick={() => leftView.set('ssh')}>ssh</button>
+				<button class="tb" onclick={() => leftView.set('profiles')}>profiles</button>
+			</span>
 		</div>
 
 		<div class="ghead"><span>layout</span></div>
@@ -317,6 +338,7 @@
 		<span class="smain">
 			<span class="stop">
 				<span class="sname">{label(s)}</span>
+				{#if s.target?.kind === 'ssh'}<span class="badge ssh" title="ssh target">{sshName(s)}</span>{/if}
 				{#if toolBadge(s)}<span class="badge">{toolBadge(s)}</span>{/if}
 				{#if pinUnv(s.id)}<span
 						class="badge unv"
@@ -369,6 +391,10 @@
 		font: 12px ui-monospace, monospace;
 		letter-spacing: 0.15em;
 		flex-shrink: 0;
+	}
+	.dnav {
+		display: flex;
+		gap: 4px;
 	}
 	.tb {
 		min-width: 44px;
@@ -477,6 +503,9 @@
 		border-radius: 5px;
 		padding: 1px 6px;
 		background: #0e1a26;
+	}
+	.badge.ssh {
+		color: #6cb6ff;
 	}
 	.badge.unv {
 		color: #d0a24a;

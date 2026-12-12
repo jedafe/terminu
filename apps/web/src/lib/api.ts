@@ -130,6 +130,26 @@ export const api = {
 		req<LaunchResult>('/api/agents/launch', {
 			method: 'POST',
 			body: JSON.stringify({ profile_id: profileId, ...opts })
+		}),
+	// §08 SSH target profiles — CRUD plus the connect-test/trust pair.
+	// Secret material is write-only in: responses carry has_key/
+	// has_password presence booleans, never the material itself.
+	sshProfiles: () =>
+		req<{ profiles: SSHProfile[] }>('/api/ssh/profiles'),
+	createSSHProfile: (p: SSHProfileInput) =>
+		req<SSHProfile>('/api/ssh/profiles', { method: 'POST', body: JSON.stringify(p) }),
+	updateSSHProfile: (id: number, p: Partial<SSHProfileInput>) =>
+		req<SSHProfile>(`/api/ssh/profiles/${id}`, { method: 'PATCH', body: JSON.stringify(p) }),
+	deleteSSHProfile: (id: number, dropSecrets = false) =>
+		req<{ deleted: boolean }>(`/api/ssh/profiles/${id}${dropSecrets ? '?drop_secrets=true' : ''}`, { method: 'DELETE' }),
+	connectSSHProfile: (id: number) =>
+		req<SSHConnectResult>(`/api/ssh/profiles/${id}/connect`, { method: 'POST' }),
+	trustSSHProfile: (id: number, d: SSHTrustDecision) =>
+		req<{ trusted: boolean; host_port: string }>(`/api/ssh/profiles/${id}/trust`, {
+			method: 'POST',
+			// key_type is part of the server's verification claim — the
+			// key material must prove all three fields, so all three go.
+			body: JSON.stringify({ key: d.key, fingerprint: d.fingerprint, key_type: d.key_type })
 		})
 };
 
@@ -399,12 +419,75 @@ export interface LaunchOpts {
 	cwd?: string;
 	cols?: number;
 	rows?: number;
+	// ssh:<profile_id> selects a remote target — the same uniform
+	// acceptance as direct spawns (§08); absent means local.
+	target?: string;
 }
 
 export interface LaunchResult {
 	session: Session;
 	profile_id: number;
 	argv: string[];
+}
+
+// ---------- §08 SSH targets ----------
+
+export interface SSHProfile {
+	id: number;
+	name: string;
+	host: string;
+	port: number;
+	user: string;
+	auth_kind: 'agent' | 'key' | 'password';
+	shell?: string;
+	secret_ref?: string;
+	has_key?: boolean;
+	has_password?: boolean;
+	created_at: string;
+	updated_at: string;
+}
+
+// key/password are write-only secret material — present means
+// store-and-use, absent means untouched. secret_ref deliberately shares
+// an already-stored secret across profiles (§08).
+export interface SSHProfileInput {
+	name: string;
+	host: string;
+	port?: number;
+	user: string;
+	auth_kind: 'agent' | 'key' | 'password';
+	key?: string;
+	password?: string;
+	secret_ref?: string;
+	shell?: string;
+}
+
+export interface SSHConnectResult {
+	profile_id: number;
+	state: string;
+	reason: string;
+}
+
+// The 409 trust-decision material — detail of host_key_unknown /
+// host_key_changed errors. The UI renders this verbatim: the operator
+// verifies the fingerprint out-of-band before trusting, and a changed
+// key shows both fingerprints so the mismatch is visible.
+export interface SSHTrustDecision {
+	key_type: string;
+	fingerprint: string;
+	stored_fingerprint?: string;
+	key: string;
+	host_port: string;
+}
+
+// isTrustError narrows an ApiError to a trust-decision 409 — the spawn/
+// connect paths both surface it, and the trust prompt keys off it.
+export function trustDecisionOf(e: unknown): { changed: boolean; detail: SSHTrustDecision } | null {
+	if (!(e instanceof ApiError)) return null;
+	if (e.code !== 'host_key_unknown' && e.code !== 'host_key_changed') return null;
+	const d = e.detail as SSHTrustDecision | undefined;
+	if (!d || typeof d.fingerprint !== 'string' || typeof d.key !== 'string') return null;
+	return { changed: e.code === 'host_key_changed', detail: d };
 }
 
 // ---------- §06 adapters ----------

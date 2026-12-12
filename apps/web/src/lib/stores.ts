@@ -1,6 +1,6 @@
 // App state: session registry + pane layout (views over sessions).
 import { writable, derived, get } from 'svelte/store';
-import { api, type Alert, type LaunchProfile, type Session, type Workspace } from './api';
+import { api, type Alert, type LaunchProfile, type Session, type SSHProfile, type SSHTrustDecision, type Workspace } from './api';
 import { subscribeEvents, type PromptFrame } from './ws';
 
 export const sessions = writable<Session[]>([]);
@@ -85,6 +85,37 @@ export async function refreshAgents() {
 }
 
 // §05 launch profiles — the +new menu's agent group.
+// §08 SSH target profiles — the management view + target picker share
+// one lazy list.
+export const sshProfiles = writable<SSHProfile[]>([]);
+export async function refreshSSHProfiles() {
+	try {
+		const r = await api.sshProfiles();
+		sshProfiles.set(r.profiles ?? []);
+	} catch {
+		sshProfiles.set([]);
+	}
+}
+
+// The host-trust prompt is global modal state: any path that spawns,
+// launches, or connect-tests can hit a trust 409, and every one of
+// them funnels here rather than reimplementing the decision. retry is
+// the original operation — after acceptance it reruns verbatim, which
+// is exactly the operator flow §08 specifies (trust, then retry).
+export interface TrustPrompt {
+	profileId: number;
+	changed: boolean;
+	detail: SSHTrustDecision;
+	retry?: () => Promise<void> | void;
+}
+export const trustPrompt = writable<TrustPrompt | null>(null);
+
+// The spawn menu's target selection — 'local' or 'ssh:<profile_id>' —
+// applying to shell spawns and profile launches uniformly (§08). Lives
+// in a store because the menu and the spawn handlers are different
+// components; reset to local is deliberate operator action, not memory.
+export const spawnTarget = writable<string>('local');
+
 export const profiles = writable<LaunchProfile[]>([]);
 export async function refreshProfiles() {
 	profiles.set(await api.profiles().catch(() => []));
@@ -187,7 +218,7 @@ export function sanitizePanels(v: unknown): { left: PanelSide; right: PanelSide 
 
 // Panel views are ephemeral — never persisted.
 export const rightView = writable<'session' | 'commands' | 'builder'>('session');
-export const leftView = writable<'sessions' | 'profiles'>('sessions');
+export const leftView = writable<'sessions' | 'profiles' | 'ssh'>('sessions');
 // The commands view's content mode: 'session' = live-context
 // cheat-sheet for the armed session (§04); an app name = that app's
 // manifest list from the ⌘ apps modal (session-free browsing).

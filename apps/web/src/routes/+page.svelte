@@ -5,7 +5,9 @@
 	import { onMount, tick } from 'svelte';
 	import { get } from 'svelte/store';
 	import interact from 'interactjs';
-	import { api, ApiError, type Session } from '$lib/api';
+	import { api, ApiError, type Session ,
+		trustDecisionOf
+	} from '$lib/api';
 	import {
 		me,
 		sessions,
@@ -38,6 +40,9 @@
 		openCommands,
 		openAppCommands,
 		openBuilder
+	,
+		spawnTarget,
+		trustPrompt
 	} from '$lib/stores';
 	import { isLive, isFinished, needsYouId, pinUnv, tabLabel } from '$lib/sessionfmt';
 	import TerminalSurface from '$lib/components/TerminalSurface.svelte';
@@ -47,6 +52,7 @@
 	import RightPanel from '$lib/components/RightPanel.svelte';
 	import BuilderPanel from '$lib/components/BuilderPanel.svelte';
 	import NewMenu from '$lib/components/NewMenu.svelte';
+	import TrustPrompt from '$lib/components/TrustPrompt.svelte';
 	import AppsModal from '$lib/components/AppsModal.svelte';
 	import AgentGalleryModal from '$lib/components/AgentGalleryModal.svelte';
 
@@ -550,8 +556,32 @@
 	}
 
 	async function spawn(shell?: string) {
-		const s = await api.spawn({ cols: 120, rows: 30, shell });
+		const target = get(spawnTarget);
+		const s = await api.spawn({ cols: 120, rows: 30, shell, target: target === 'local' ? undefined : target });
 		await spawned(s);
+	}
+
+	// The trust gate is uniform across spawn/launch/connect-test (§08):
+	// a 409 with decision material opens the global prompt, the menu
+	// error is swallowed because the modal now owns the continuation,
+	// and acceptance retries the verbatim operation.
+	async function withTrustRetry(target: string, op: () => Promise<void>): Promise<void> {
+		try {
+			await op();
+		} catch (e) {
+			const td = trustDecisionOf(e);
+			const pid = target.startsWith('ssh:') ? parseInt(target.slice(4), 10) : NaN;
+			if (td && !Number.isNaN(pid)) {
+				trustPrompt.set({
+					profileId: pid,
+					changed: td.changed,
+					detail: td.detail,
+					retry: () => withTrustRetry(target, op)
+				});
+				return;
+			}
+			throw e;
+		}
 	}
 
 	// Shared spawn landing — profile launches arrive as a fresh session
@@ -569,14 +599,18 @@
 	// Spawn/launch rejections surface in the spawn menu — these are
 	// the onspawn/onlaunch bodies, errors must propagate.
 	function onspawn(shell?: string) {
-		return spawn(shell);
+		return withTrustRetry(get(spawnTarget), () => spawn(shell));
 	}
 	function onlaunch(id: number, o?: { variant?: string; resume?: boolean }) {
-		return launchProf(id, o?.resume, o?.variant);
+		return withTrustRetry(get(spawnTarget), () => launchProf(id, o?.resume, o?.variant));
 	}
 
 	async function launchProf(id: number, resume = false, variant?: string) {
-		const res = await api.launchProfile(id, { resume, variant, cols: 120, rows: 30 });
+		const target = get(spawnTarget);
+		const res = await api.launchProfile(id, {
+			resume, variant, cols: 120, rows: 30,
+			target: target === 'local' ? undefined : target
+		});
 		await spawned(res.session);
 	}
 
@@ -962,6 +996,7 @@
 			kbdOn={coarsePtr() ? kbdArmed : kbdOpen}
 		/>
 	{/if}
+	<TrustPrompt />
 </div>
 
 <style>
