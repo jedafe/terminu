@@ -143,5 +143,9 @@ no active consumer in observe-only v1 unless noted.
 | `TU_DOCKER_SOCKET` | `/var/run/docker.sock` | Deferred infrastructure pane |
 | `TU_SFTP_ENABLED` | `false` | Deferred SFTP endpoint |
 | `TU_SFTP_PORT` | `2022` | Deferred SFTP endpoint |
-| `TU_SSH_KNOWN_HOSTS` | `$TU_DATA_DIR/known_hosts` | Deferred SSH targets |
+| `TU_SSH_KNOWN_HOSTS` | `$TU_DATA_DIR/known_hosts` | SSH host-trust store (TOFU) |
+| `TU_SSH_CONNECT_TIMEOUT_S` | `10` | SSH dial timeout — bounds unreachable-host failure |
+| `TU_SSH_KEEPALIVE_S` | `30` | SSH keepalive probe cadence — with the probe timeout, bounds silent-partition detection |
+| `TU_SSH_PS_INTERVAL_S` | `5` | Remote process-scrape interval per active profile |
+| `TU_AUDIT_PROBE_RETENTION_DAYS` | `90` | Retention for successful daemon-probe audit rows; `0` = strict append-only |
 | `TU_SECRETS_KEY` | reserved | Deferred encrypted secret-store consumer |

@@ -134,6 +134,14 @@ func run() error {
 		errCh <- hs.ListenAndServe()
 	}()
 
+	// §09's retention carve-out: successful ssh.ps_scrape rows are the
+	// one retention-managed audit class; the prune writes its own
+	// evidence row each pass. Zero retention days is strict append-only.
+	janitorCtx, stopJanitor := context.WithCancel(context.Background())
+	defer stopJanitor()
+	broker.StartProbeRetention(janitorCtx, q, br, "ssh.ps_scrape",
+		cfg.AuditProbeRetentionDays, func(f string, a ...any) { slog.Info(fmt.Sprintf(f, a...)) })
+
 	sig := make(chan os.Signal, 2)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
 	select {

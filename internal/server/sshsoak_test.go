@@ -8,6 +8,7 @@ package server
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -283,9 +284,21 @@ func TestSSHGroupFailureNeverDuplicates(t *testing.T) {
 			}
 			time.Sleep(40 * time.Millisecond)
 		}
-		ev := stateLogEvidence(t, rig, sessID)
-		if !strings.Contains(ev, "ssh transport lost") {
-			t.Fatalf("%s evidence %q missing transport-lost", sessID, ev)
+		// The row update and the evidence write are separate queries in
+		// the death path — a poll can observe the error row in the gap
+		// before the evidence lands. Poll the terminal truth: the
+		// evidence is guaranteed to follow, never precede absence.
+		var ev string
+		evDeadline := time.Now().Add(3 * time.Second)
+		for {
+			ev = stateLogEvidence(t, rig, sessID)
+			if strings.Contains(ev, "ssh transport lost") {
+				break
+			}
+			if time.Now().After(evDeadline) {
+				t.Fatalf("%s evidence %q missing transport-lost", sessID, ev)
+			}
+			time.Sleep(30 * time.Millisecond)
 		}
 	}
 
@@ -502,5 +515,156 @@ func TestSSHBackpressureSlowConsumer(t *testing.T) {
 		}
 	case <-time.After(15 * time.Second):
 		t.Fatal("slow consumer never dropped — backpressure reached the transport")
+	}
+}
+
+// TestSSHTransportDeathMidFlood is the coverage remainder the 6.08 deep
+// review left open: transport death while the session is actively
+// flooding — backpressure and death interacting. The proofs: death
+// detection does not depend on a quiet transport, the attached client
+// receives terminal truth (eof, null exit code) inside a bounded window
+// rather than hanging on a stream that silently stopped, frame flow
+// ends at death, and the dead session never re-executes.
+func TestSSHTransportDeathMidFlood(t *testing.T) {
+	rig := newSSHRig(t)
+	id := trustedProfile(t, rig)
+
+	flood := `["sh","-c","awk 'BEGIN{i=0; while(1){print \"floodline-\"i\"-abcdefghijklmnopqrstuvwxyz\"; i++}}'"]`
+	sessID, st := spawnArgvSession(t, rig, id, flood)
+	if sessID == "" {
+		t.Fatalf("flood spawn failed, status %d", st)
+	}
+
+	ctx := context.Background()
+	wsBase := "ws" + strings.TrimPrefix(rig.srv.URL, "http")
+	conn, _, err := websocket.Dial(ctx, wsBase+"/ws/session/"+sessID, &websocket.DialOptions{
+		HTTPHeader: http.Header{"Cookie": []string{rig.cookie}},
+	})
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.CloseNow()
+	if err := conn.Write(ctx, websocket.MessageText, []byte(`{"type":"attach","last_seq":0}`)); err != nil {
+		t.Fatalf("attach: %v", err)
+	}
+
+	// The reader: collects data frame counts and the first ctl frame —
+	// the terminal truth the death must deliver.
+	type ctlResult struct {
+		kind string
+		body string
+	}
+	ctl := make(chan ctlResult, 1)
+	dataFrames := make(chan int, 1)
+	go func() {
+		count := 0
+		for {
+			mt, body, err := conn.Read(ctx)
+			if err != nil {
+				// Connection teardown is itself terminal — report it as
+				// a close so the assertions can treat either honest end.
+				ctl <- ctlResult{kind: "close", body: err.Error()}
+				dataFrames <- count
+				return
+			}
+			if mt == websocket.MessageBinary {
+				count++
+				continue
+			}
+			// hello and detection frames are non-terminal — the proof
+			// needs the frame that ENDS the stream.
+			if strings.Contains(string(body), `"type":"hello"`) ||
+				strings.Contains(string(body), `"type":"state"`) ||
+				strings.Contains(string(body), `"type":"prompt"`) {
+				continue
+			}
+			ctl <- ctlResult{kind: "ctl", body: string(body)}
+			dataFrames <- count
+			return
+		}
+	}()
+
+	// Let the flood establish — production must actually be flowing when
+	// death lands, or the test proves nothing about the interaction.
+	haveFrames := false
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && !haveFrames {
+		select {
+		case <-ctl:
+			t.Fatal("ctl arrived before the kill — harness broken")
+		default:
+		}
+		if len(rig.sshd.ExecCmds()) > 0 {
+			// frames are binary — presence proven below by count > 0 at end;
+			// here just give the flood a moment to saturate.
+			time.Sleep(300 * time.Millisecond)
+			haveFrames = true
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !haveFrames {
+		t.Fatal("flood never started")
+	}
+
+	// Mid-flood death: silence the fixture with production in flight.
+	preKill := len(rig.sshd.ExecCmds())
+	rig.sshd.KillConns()
+
+	// Bounded terminal truth: the eof (or an honest connection end) must
+	// arrive — death detection cannot depend on a quiet transport.
+	var end ctlResult
+	select {
+	case end = <-ctl:
+	case <-time.After(10 * time.Second):
+		t.Fatal("no terminal truth within 10s of mid-flood death — the client would hang forever")
+	}
+	frames := <-dataFrames
+	if frames == 0 {
+		t.Fatal("zero data frames before death — flood evidence is vacuous")
+	}
+	if end.kind == "ctl" {
+		var parsed struct {
+			Type     string `json:"type"`
+			ExitCode *int   `json:"exit_code"`
+		}
+		if err := json.Unmarshal([]byte(end.body), &parsed); err != nil {
+			t.Fatalf("ctl frame unparseable: %v — %q", err, end.body)
+		}
+		if parsed.Type != "eof" {
+			t.Fatalf("terminal ctl = %q, want eof — death must end the stream honestly", parsed.Type)
+		}
+		if parsed.ExitCode != nil {
+			t.Fatalf("eof carried exit code %v — invented truth on transport death", *parsed.ExitCode)
+		}
+		t.Logf("mid-flood death delivered eof with null exit after %d data frames", frames)
+	} else {
+		t.Logf("mid-flood death ended the connection outright after %d data frames — also honest termination", frames)
+	}
+
+	// Row truth: error state, no invented exit code.
+	var rowState string
+	var rowExit any
+	deadline = time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		_, env := rig.do(t, "GET", "/api/sessions/"+sessID, "")
+		data := env["data"].(map[string]any)
+		rowState, _ = data["state"].(string)
+		rowExit = data["exit_code"]
+		if rowState == "error" {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if rowState != "error" {
+		t.Fatalf("post-death state = %q, want error", rowState)
+	}
+	if rowExit != nil {
+		t.Fatalf("death invented exit code %v", rowExit)
+	}
+
+	// Never a respawn: no exec beyond what existed pre-kill.
+	time.Sleep(300 * time.Millisecond)
+	if got := len(rig.sshd.ExecCmds()); got != preKill {
+		t.Fatalf("exec count grew %d → %d after death — respawned remote PTY", preKill, got)
 	}
 }

@@ -190,6 +190,10 @@ func (s *Server) handleConn(conn net.Conn) {
 	if err != nil {
 		return // handshake failure is the test's business, not the server's
 	}
+	// DiscardRequests replies failure to want-reply global requests —
+	// protocol-honest for a fixture that implements no global-request
+	// semantics: a failure round-trip is still liveness, exactly what a
+	// generic SSH server gives the keepalive probe.
 	go ssh.DiscardRequests(reqs)
 	for ch := range chans {
 		if ch.ChannelType() != "session" {

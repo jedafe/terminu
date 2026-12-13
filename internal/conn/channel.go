@@ -27,22 +27,134 @@ type Conn struct {
 	dead   bool
 	reason string
 	done   chan struct{}
+
+	probeMu      sync.Mutex
+	probeWait    *probeFlight // non-nil while a liveness probe is in flight
+	probeTimeout time.Duration
+	lastProbe    time.Time // last completed probe — the input-probe cache
+}
+
+// probeFlight is the singleflight rendezvous for one liveness probe:
+// the owner publishes alive then closes done; concurrent waiters share
+// the outcome rather than doubling wire traffic.
+type probeFlight struct {
+	done  chan struct{}
+	alive bool
 }
 
 func newConn(client *ssh.Client, mgr *Manager, id string, keepalive time.Duration) *Conn {
 	if keepalive <= 0 {
 		keepalive = 30 * time.Second // the catalog default — never a panic
 	}
-	c := &Conn{client: client, mgr: mgr, id: id, done: make(chan struct{})}
+	c := &Conn{client: client, mgr: mgr, id: id, done: make(chan struct{}),
+		probeTimeout: probeTimeoutFor(keepalive)}
 	go c.watch(keepalive)
 	return c
+}
+
+// probeTimeoutFor derives the liveness-probe timeout from the cadence.
+// The timeout is what turns the cadence into a real bound: SendRequest
+// blocks until reply or connection death, so without it a blackholed
+// peer is detectable only at TCP retransmission timeout (minutes on
+// stock kernels) — the catalog's detection-bound claim would be a lie.
+// A live peer answers a keepalive in milliseconds even across a WAN,
+// so cadence/2 (clamped to [100ms, 5s]) is conservative by orders of
+// magnitude, never aggressive.
+func probeTimeoutFor(keepalive time.Duration) time.Duration {
+	half := keepalive / 2
+	if half < 100*time.Millisecond {
+		return 100 * time.Millisecond
+	}
+	if half > 5*time.Second {
+		return 5 * time.Second
+	}
+	return half
+}
+
+// probeRoundtrip runs one keepalive@openssh.com exchange with the
+// timeout applied. The probe goroutine can hang only until connection
+// death — die() closes the client, which errors the pending request —
+// so a timeout never leaks past the death it reports.
+func (c *Conn) probeRoundtrip(timeout time.Duration) bool {
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := c.client.SendRequest("keepalive@openssh.com", true, nil)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		// A failure reply still means the peer is alive — anything that
+		// round-trips is liveness. Only an error or silence is death.
+		return err == nil
+	case <-time.After(timeout):
+		return false
+	}
+}
+
+// probeLiveness is the singleflight probe: concurrent callers (the
+// cadence watch, input-driven probes) share one wire exchange.
+func (c *Conn) probeLiveness(timeout time.Duration) bool {
+	c.probeMu.Lock()
+	if c.probeWait != nil {
+		flight := c.probeWait
+		c.probeMu.Unlock()
+		<-flight.done
+		return flight.alive
+	}
+	flight := &probeFlight{done: make(chan struct{})}
+	c.probeWait = flight
+	c.probeMu.Unlock()
+
+	alive := c.probeRoundtrip(timeout)
+
+	c.probeMu.Lock()
+	flight.alive = alive
+	c.probeWait = nil
+	c.lastProbe = time.Now()
+	c.probeMu.Unlock()
+	close(flight.done)
+	return alive
+}
+
+// inputProbeCache is the freshness window for input-triggered probing.
+// The probe exists so a paragraph typed into a dead transport dies with
+// the first keystrokes rather than the whole paragraph — detection
+// granularity beyond a second is imperceptible for that purpose, since
+// the keystroke already written before detection is lost either way.
+// Without the cache every keystroke would cost a wire exchange: typing
+// is a high-frequency event, probing is not worth that noise.
+const inputProbeCache = time.Second
+
+// probeAsync is the input-driven liveness trigger: typing into a session
+// is exactly when death matters — bytes written into an undetected dead
+// transport vanish silently. Singleflight dedupes concurrent probes and
+// the freshness cache collapses keystroke bursts, so input cannot
+// probe-flood the wire.
+func (c *Conn) probeAsync(timeout time.Duration) {
+	c.probeMu.Lock()
+	inflight := c.probeWait != nil
+	fresh := time.Since(c.lastProbe) < inputProbeCache
+	c.probeMu.Unlock()
+	if inflight || fresh {
+		return
+	}
+	go func() {
+		if !c.probeLiveness(timeout) {
+			c.die("transport lost: keepalive probe failed after input")
+		}
+	}()
 }
 
 // watch owns liveness: protocol keepalives bound dead-transport
 // detection, and client.Wait catches transport death however it comes —
 // TCP reset, sshd restart, network loss. Whichever fires first is the
 // death cause; the connection then fails honestly and permanently.
+// Detection of a fully silent partition is bounded by
+// cadence+probe-timeout because probes are timed — never by the
+// kernel's retransmission behavior, which is minutes-scale and outside
+// our control.
 func (c *Conn) watch(keepalive time.Duration) {
+	timeout := probeTimeoutFor(keepalive)
 	waitErr := make(chan error, 1)
 	go func() { waitErr <- c.client.Wait() }()
 	ticker := time.NewTicker(keepalive)
@@ -53,10 +165,8 @@ func (c *Conn) watch(keepalive time.Duration) {
 			c.die(fmt.Sprintf("transport lost: %v", err))
 			return
 		case <-ticker.C:
-			// keepalive@openssh.com with wantreply — a dead transport
-			// errors here even when no data is flowing.
-			if _, _, err := c.client.SendRequest("keepalive@openssh.com", true, nil); err != nil {
-				c.die(fmt.Sprintf("transport lost: keepalive: %v", err))
+			if !c.probeLiveness(timeout) {
+				c.die("transport lost: keepalive probe failed or timed out")
 				return
 			}
 		}
@@ -289,8 +399,21 @@ func (c *Conn) openPTY(command string, cols, rows int) (*Channel, error) {
 	return ch, nil
 }
 
-func (ch *Channel) Read(p []byte) (int, error)  { return ch.stdout.Read(p) }
-func (ch *Channel) Write(p []byte) (int, error) { return ch.stdin.Write(p) }
+func (ch *Channel) Read(p []byte) (int, error) { return ch.stdout.Read(p) }
+
+// Write carries client input to the remote process — and input is the
+// sharpest honesty moment: bytes written into an undetected dead
+// transport vanish with no echo and no error the operator can act on.
+// Every write therefore also triggers a deduped async liveness probe —
+// the silent-partition window collapses to near-zero for the exact case
+// where a human is actively typing into the session.
+func (ch *Channel) Write(p []byte) (int, error) {
+	n, err := ch.stdin.Write(p)
+	if err == nil {
+		ch.conn.probeAsync(ch.conn.probeTimeout)
+	}
+	return n, err
+}
 
 // Resize forwards the client geometry as an SSH window-change request —
 // the remote PTY sees exactly what a local PTY would.

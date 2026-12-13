@@ -102,3 +102,92 @@ describe('SessionClient live flag', () => {
 		c.detach();
 	});
 });
+
+describe('SessionClient reconnect backoff', () => {
+	beforeEach(install);
+	afterEach(restore);
+
+	// Time control: the stability-window logic reads Date.now — the test
+	// drives it directly. Backoff timers are captured, never run.
+	function withTime<T>(fn: (advance: (ms: number) => void, delays: number[]) => T): T {
+		const realNow = Date.now;
+		const realTimeout = globalThis.setTimeout;
+		let now = realNow();
+		const delays: number[] = [];
+		Date.now = () => now;
+		(globalThis as Record<string, unknown>).setTimeout = (cb: () => void, ms: number) => {
+			delays.push(ms);
+			return 0 as unknown as ReturnType<typeof setTimeout>;
+		};
+		try {
+			return fn((ms) => { now += ms; }, delays);
+		} finally {
+			Date.now = realNow;
+			globalThis.setTimeout = realTimeout;
+		}
+	}
+
+	function attachAndHello(ws: FakeWS) {
+		ws.onopen!();
+		ws.ctl({ type: 'hello', next_seq: 1 });
+	}
+
+	it('a dropped-before-stable connection keeps backoff escalating — the flood-loop contract', () => {
+		withTime((advance, delays) => {
+			const c = client([]);
+			c.connect();
+			// Each reattach: connect fast, dropped fast — the flood shape.
+			for (let i = 0; i < 5; i++) {
+				const ws = FakeWS.instances[i];
+				attachAndHello(ws);
+				advance(800); // well inside the 5s stability window
+				ws.onclose!();
+				c.connect(); // what the backoff timer will do when it fires
+			}
+			// Never a reset: the delays must strictly follow BACKOFF.
+			expect(delays).toEqual([500, 1000, 2000, 4000, 8000]);
+			c.detach();
+		});
+	});
+
+	it('a connection surviving the stability window resets the backoff', () => {
+		withTime((advance, delays) => {
+			const c = client([]);
+			c.connect();
+			// First: two fast drops — backoff escalates.
+			for (let i = 0; i < 2; i++) {
+				const ws = FakeWS.instances[i];
+				attachAndHello(ws);
+				advance(500);
+				ws.onclose!();
+				c.connect();
+			}
+			expect(delays).toEqual([500, 1000]);
+			// Now a connection that survives past the window, then drops.
+			const ws = FakeWS.instances[2];
+			attachAndHello(ws);
+			advance(6000);
+			ws.onclose!();
+			// Reset earned: back to the start of the ladder.
+			expect(delays[2]).toBe(500);
+			c.detach();
+		});
+	});
+
+	it('a close before hello never resets — the attach never even established', () => {
+		withTime((advance, delays) => {
+			const c = client([]);
+			c.connect();
+			for (let i = 0; i < 3; i++) {
+				const ws = FakeWS.instances[i];
+				ws.onopen!();
+				// No hello — dropped mid-handshake.
+				advance(200);
+				ws.onclose!();
+				c.connect();
+			}
+			expect(delays).toEqual([500, 1000, 2000]);
+			c.detach();
+		});
+	});
+});

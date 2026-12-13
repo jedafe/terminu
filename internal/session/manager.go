@@ -355,7 +355,10 @@ func (m *Manager) SpawnPlanned(ctx context.Context, plan *SpawnPlan) (*domain.Se
 			SessionID: rec.ID, State: string(domain.StateError),
 			Evidence: sql.NullString{String: err.Error(), Valid: true}})
 		rec.State = domain.StateError
-		return rec, fmt.Errorf("spawn: %w", err)
+		// Snapshot semantics even here: the returned record is always a
+		// copy the caller owns, never the session-live object.
+		out := *rec
+		return &out, fmt.Errorf("spawn: %w", err)
 	}
 	rec.State = domain.StateWorking
 	_ = m.setState(ctx, rec.ID, domain.StateWorking, "", "", "")
@@ -379,7 +382,14 @@ func (m *Manager) SpawnPlanned(ctx context.Context, plan *SpawnPlan) (*domain.Se
 	m.reg.watch(ps) // detection consumer starts with the PTY
 	ps.start()      // goroutines launch only once the session is reachable
 	m.events.Pub(Event{Type: "session.added", Session: ps.Rec()})
-	return rec, nil
+	// The returned record must be the copy primitive, not plan.rec: the
+	// registry mutates the live record's State/ExitCode under ps.mu from
+	// its own goroutine, and a handler JSON-encoding the live object
+	// races those writes — the exact data race the detector caught in
+	// the SSH soak (SpawnPlanned response vs setRecState). Rec() copies
+	// under the lock; what the caller gets is an honest snapshot of the
+	// record at spawn-return time.
+	return ps.Rec(), nil
 }
 
 // onExitTransportDead is the §08 honest-death path: the SSH transport

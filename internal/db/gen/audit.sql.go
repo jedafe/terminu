@@ -47,6 +47,28 @@ func (q *Queries) ListAudit(ctx context.Context, limit int64) ([]AuditLog, error
 	return items, nil
 }
 
+const pruneProbeAudit = `-- name: PruneProbeAudit :execrows
+DELETE FROM audit_log
+WHERE action = ? AND (result = 'ok' OR result = 'started') AND at < ?
+`
+
+type PruneProbeAuditParams struct {
+	Action string `json:"action"`
+	At     string `json:"at"`
+}
+
+// Retention carve-out per section 09: ok and started rows of one named
+// daemon-probe class older than the cutoff are deletable. Error rows
+// carry real information and are never pruned; neither are operator
+// actions, other classes, or the prune evidence rows themselves.
+func (q *Queries) PruneProbeAudit(ctx context.Context, arg PruneProbeAuditParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, pruneProbeAudit, arg.Action, arg.At)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const writeAudit = `-- name: WriteAudit :exec
 INSERT INTO audit_log (actor, actor_id, action, target, argv, result) VALUES (?, ?, ?, ?, ?, ?)
 `

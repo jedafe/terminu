@@ -50,6 +50,7 @@ type Config struct {
 	SSHConnectTimeoutSec        int
 	SSHKeepaliveSec             int
 	SSHPSIntervalSec            int
+	AuditProbeRetentionDays     int
 	LogLevel                    string
 	SecretsKey                  string
 	WSMaxFrameKB                int
@@ -135,6 +136,7 @@ func Load() (*Config, error) {
 		SSHConnectTimeoutSec:        10,
 		SSHKeepaliveSec:             30,
 		SSHPSIntervalSec:            5,
+		AuditProbeRetentionDays:     90,
 		RateReadPerMin:              300,
 		RateMutatePerMin:            120,
 	}
@@ -178,6 +180,7 @@ func Load() (*Config, error) {
 	c.SSHConnectTimeoutSec = getint("TU_SSH_CONNECT_TIMEOUT_S", c.SSHConnectTimeoutSec)
 	c.SSHKeepaliveSec = getint("TU_SSH_KEEPALIVE_S", c.SSHKeepaliveSec)
 	c.SSHPSIntervalSec = getint("TU_SSH_PS_INTERVAL_S", c.SSHPSIntervalSec)
+	c.AuditProbeRetentionDays = getint("TU_AUDIT_PROBE_RETENTION_DAYS", c.AuditProbeRetentionDays)
 	c.LogLevel = getenv("TU_LOG_LEVEL", c.LogLevel)
 	c.SecretsKey = getenv("TU_SECRETS_KEY", c.SecretsKey)
 	c.WSMaxFrameKB = getint("TU_WS_MAX_FRAME_KB", c.WSMaxFrameKB)
@@ -207,6 +210,9 @@ func Load() (*Config, error) {
 	}
 	if c.SSHPSIntervalSec < 1 {
 		return nil, fmt.Errorf("TU_SSH_PS_INTERVAL_S must be positive, got %d", c.SSHPSIntervalSec)
+	}
+	if c.AuditProbeRetentionDays < 0 {
+		return nil, fmt.Errorf("TU_AUDIT_PROBE_RETENTION_DAYS must be zero (strict append-only) or positive, got %d", c.AuditProbeRetentionDays)
 	}
 	if strings.TrimSpace(c.SessionSecret) == "" {
 		return nil, fmt.Errorf("TU_SESSION_SECRET is required")
@@ -333,6 +339,8 @@ func (c *Config) setToml(key, val string) {
 		c.SSHKeepaliveSec, _ = strconv.Atoi(val)
 	case "ssh.ps_interval_s":
 		c.SSHPSIntervalSec, _ = strconv.Atoi(val)
+	case "audit.probe_retention_days":
+		c.AuditProbeRetentionDays, _ = strconv.Atoi(val)
 	case "log.level":
 		c.LogLevel = val
 	case "secrets.key":

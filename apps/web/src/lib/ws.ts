@@ -41,6 +41,14 @@ export interface PromptFrame {
 
 const BACKOFF = [500, 1000, 2000, 4000, 8000, 15000];
 
+// A connection surviving this long earned its backoff reset. Shorter
+// lives keep the backoff escalating — under a continuous output flood
+// every reattach is dropped again within seconds, and resetting on
+// hello would pin the reconnect loop at its fastest interval forever,
+// each attempt paying full-snapshot cost. 5s is comfortably past any
+// drop-loop lifetime and comfortably inside any real session's use.
+const STABLE_MS = 5000;
+
 export class SessionClient {
 	private ws: WebSocket | null = null;
 	private lastSeq = 0;
@@ -48,6 +56,7 @@ export class SessionClient {
 	private closed = false;
 	private live = false;
 	private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+	private helloAt = 0;
 
 	constructor(
 		private sessionId: string,
@@ -82,7 +91,11 @@ export class SessionClient {
 			const msg = JSON.parse(e.data as string);
 			switch (msg.type) {
 				case 'hello':
-					this.tries = 0;
+					// The backoff does not reset here — a hello proves the
+					// attach handshake completed, not that the connection is
+					// stable. Resetting on hello is what makes flood-drop
+					// loops pin at maximum reconnect rate.
+					this.helloAt = Date.now();
 					this.live = true;
 					this.ev.open(msg.next_seq);
 					break;
@@ -110,6 +123,14 @@ export class SessionClient {
 		ws.onclose = () => {
 			this.ev.close();
 			if (this.closed) return;
+			// The stability window decides the reset: a connection that
+			// lived long enough to be useful starts the backoff over; one
+			// dropped inside the window — or before hello even arrived —
+			// keeps escalating, which is exactly the flood-loop behavior.
+			if (this.helloAt && Date.now() - this.helloAt >= STABLE_MS) {
+				this.tries = 0;
+			}
+			this.helloAt = 0;
 			const delay = BACKOFF[Math.min(this.tries++, BACKOFF.length - 1)];
 			this.reconnectTimer = setTimeout(() => this.connect(), delay);
 		};
