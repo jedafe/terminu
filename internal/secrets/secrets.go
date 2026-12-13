@@ -115,6 +115,103 @@ func Open(path, keyB64 string) (*Store, error) {
 	return s, nil
 }
 
+// OpenWithRotation is the boot entry point when master-key rotation is
+// configured (TU_SECRETS_KEY_ROTATE_FROM alongside TU_SECRETS_KEY). The
+// store is resealed under the new key before anything serves — every
+// entry and the sentinel, fresh nonces, one atomic persist — and the
+// bool reports whether a rotation actually ran so boot can audit it.
+//
+// The pair is deliberately idempotent: a store already answering the
+// new key means rotation completed on an earlier boot, so this boots
+// fine and reports rotated=false — forgetting to unset the old key is
+// a warning, never a fatality. A store answering neither key fails
+// honestly. Without rotateFromB64 this is exactly Open.
+func OpenWithRotation(path, keyB64, rotateFromB64 string) (*Store, bool, error) {
+	if rotateFromB64 == "" {
+		st, err := Open(path, keyB64)
+		return st, false, err
+	}
+	if keyB64 == "" {
+		return nil, false, fmt.Errorf("%w: TU_SECRETS_KEY_ROTATE_FROM requires TU_SECRETS_KEY — rotation needs a target key", ErrBadKey)
+	}
+	if keyB64 == rotateFromB64 {
+		return nil, false, fmt.Errorf("%w: TU_SECRETS_KEY_ROTATE_FROM equals TU_SECRETS_KEY — rotation needs two distinct keys", ErrBadKey)
+	}
+	// Already rotated? The new key answering the sentinel is proof the
+	// rotation completed — boot normally, never re-run.
+	if st, err := Open(path, keyB64); err == nil {
+		return st, false, nil
+	}
+	// Open under the old key. Every failure mode of that open — missing
+	// key obligations, wrong key, corruption — is the honest boot-fatal
+	// shape already; a store that does not exist yet is an empty valid
+	// store under the old key, which the rotation below reduces out of.
+	st, err := Open(path, rotateFromB64)
+	if err != nil {
+		return nil, false, fmt.Errorf("rotation source key does not open the store: %w", err)
+	}
+	if !st.hasKey {
+		// Cannot happen today — Open with a non-empty key always sets
+		// hasKey — but the invariant this rotation relies on is stated,
+		// not assumed.
+		return nil, false, fmt.Errorf("%w: rotation source key produced a keyless store", ErrBadKey)
+	}
+	newRaw, err := base64.StdEncoding.DecodeString(keyB64)
+	if err != nil || len(newRaw) != 32 {
+		return nil, false, fmt.Errorf("%w: TU_SECRETS_KEY must be base64-encoded 32 bytes (openssl rand -base64 32)", ErrBadKey)
+	}
+	var newKey [32]byte
+	copy(newKey[:], newRaw)
+	rotated, err := st.rotateTo(newKey)
+	if err != nil {
+		return nil, false, err
+	}
+	return st, rotated, nil
+}
+
+// rotateTo reseals the sentinel and every entry under newKey with fresh
+// nonces and persists atomically. The plaintexts are unsealed under the
+// old key BEFORE the swap — a wrong or corrupt entry fails the rotation
+// before anything is rewritten, never half-rotated. persist failure
+// leaves the on-disk store under the old key (the operator's env pair
+// still matches it, so the next boot retries cleanly); success flips
+// the store atomically. Reports whether any resealing was needed at
+// all — a store with no sentinel yet carries nothing to rotate.
+func (s *Store) rotateTo(newKey [32]byte) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.file.Check == nil && len(s.file.Entries) == 0 {
+		s.key = newKey
+		return false, nil // an empty pre-key store carries no obligations
+	}
+	plain := map[string][]byte{}
+	if s.file.Check != nil {
+		p, ok := s.unsealEntry(*s.file.Check)
+		if !ok || string(p) != sentinelPlain {
+			return false, fmt.Errorf("%w: rotation source key fails the sentinel — wrong old key or corrupted store", ErrBadKey)
+		}
+	}
+	for ref, entry := range s.file.Entries {
+		p, ok := s.unsealEntry(entry)
+		if !ok {
+			return false, fmt.Errorf("secret %s failed authentication under the rotation source key — store corrupted", ref)
+		}
+		plain[ref] = p
+	}
+	s.key = newKey
+	if s.file.Check != nil {
+		check := s.seal([]byte(sentinelPlain))
+		s.file.Check = &check
+	}
+	for ref, p := range plain {
+		s.file.Entries[ref] = s.seal(p)
+	}
+	if err := s.persist(); err != nil {
+		return false, fmt.Errorf("rotation persist failed — store on disk still answers the old key, retry is safe: %w", err)
+	}
+	return len(plain) > 0 || s.file.Check != nil, nil
+}
+
 // Enabled reports whether Put/Get can run — the key is configured.
 func (s *Store) Enabled() bool { return s.hasKey }
 

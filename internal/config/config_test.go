@@ -213,3 +213,30 @@ ssh.ps_interval_s = "7"
 		t.Fatalf("toml ssh config = %d/%d/%d", cfg.SSHConnectTimeoutSec, cfg.SSHKeepaliveSec, cfg.SSHPSIntervalSec)
 	}
 }
+
+func TestRotationPairValidation(t *testing.T) {
+	// Rotate-from without a target key is nonsensical config — fail the
+	// boot at validation, not deep inside store opening.
+	t.Setenv("TU_SESSION_SECRET", "test-secret")
+	t.Setenv("TU_DATA_DIR", t.TempDir())
+	t.Setenv("TU_SECRETS_KEY", "")
+	t.Setenv("TU_SECRETS_KEY_ROTATE_FROM", "some-old-key")
+	if _, err := Load(); err == nil {
+		t.Fatal("rotate-from without TU_SECRETS_KEY must fail validation")
+	}
+
+	t.Setenv("TU_SECRETS_KEY", "same-key")
+	t.Setenv("TU_SECRETS_KEY_ROTATE_FROM", "same-key")
+	if _, err := Load(); err == nil {
+		t.Fatal("rotation onto the same key must fail validation")
+	}
+
+	t.Setenv("TU_SECRETS_KEY_ROTATE_FROM", "distinct-old-key")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("distinct rotation pair must load: %v", err)
+	}
+	if cfg.SecretsKeyRotateFrom != "distinct-old-key" {
+		t.Fatalf("rotate-from = %q", cfg.SecretsKeyRotateFrom)
+	}
+}

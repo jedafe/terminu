@@ -69,6 +69,14 @@ func NormalizeHostPort(host string, port int) string {
 	return knownhosts.Normalize(net.JoinHostPort(host, fmt.Sprintf("%d", port)))
 }
 
+// NormalizeHostPortString canonicalizes an already-joined hostport the
+// same way — caller-supplied forms like "host:22" collapse to the
+// standard bare-host shape the file actually stores, so a revocation
+// can never miss the entry it means by shape alone.
+func NormalizeHostPortString(hostPort string) string {
+	return knownhosts.Normalize(hostPort)
+}
+
 // Callback builds the ssh.HostKeyCallback for dialing. Verification is
 // the pinned library's; this layer's job is classification — unknown vs
 // changed — with the presented key carried either way.
@@ -179,6 +187,108 @@ func (ts *TrustStore) HasDifferentKey(hostPort string, key ssh.PublicKey) bool {
 		}
 	}
 	return false
+}
+
+// TrustEntry is one plain known_hosts line projected for the operator:
+// where, what type, and the fingerprint they verified. The key material
+// itself is a public key — not sensitive — but the fingerprint is the
+// operator-meaningful identity, so it is what the surface carries.
+type TrustEntry struct {
+	HostPort    string `json:"host_port"`
+	KeyType     string `json:"key_type"`
+	Fingerprint string `json:"fingerprint"`
+}
+
+// List projects every plain entry in the store. Hashed, wildcard,
+// marker, and comment lines are outside this surface — the second
+// return counts them so a listing never silently underrepresents the
+// file the operator could inspect by hand.
+func (ts *TrustStore) List() ([]TrustEntry, int, error) {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	out := []TrustEntry{}
+	nonstandard := 0
+	data, err := os.ReadFile(ts.path)
+	if errors.Is(err, os.ErrNotExist) {
+		return out, 0, nil
+	}
+	if err != nil {
+		return nil, 0, err
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if line == "" {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 3 || strings.HasPrefix(fields[0], "@") ||
+			strings.HasPrefix(fields[0], "|") || strings.ContainsAny(fields[0], "*?") {
+			nonstandard++
+			continue
+		}
+		key, _, _, _, err := ssh.ParseAuthorizedKey([]byte(line))
+		if err != nil {
+			nonstandard++
+			continue
+		}
+		out = append(out, TrustEntry{
+			HostPort:    fields[0],
+			KeyType:     key.Type(),
+			Fingerprint: ssh.FingerprintSHA256(key),
+		})
+	}
+	return out, nonstandard, nil
+}
+
+// Revoke removes every plain entry for hostPort — all key types, since
+// revocation impugns the host, not one algorithm — and returns how many
+// entries were removed. Zero is a truthful answer the route maps to
+// host_not_trusted. The rewrite is atomic (tmp+rename), the same crash
+// contract as Trust. Operator-authored hashed/wildcard/marker entries
+// are never touched: they are the operator's own file craft, outside
+// this surface exactly as they are outside re-trust replacement.
+func (ts *TrustStore) Revoke(hostPort string) (int, error) {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	data, err := os.ReadFile(ts.path)
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	kept := []string{}
+	removed := 0
+	for _, line := range strings.Split(string(data), "\n") {
+		if line == "" {
+			continue
+		}
+		fields := strings.Fields(line)
+		plain := len(fields) >= 3 && !strings.HasPrefix(fields[0], "@") &&
+			!strings.HasPrefix(fields[0], "|") && !strings.ContainsAny(fields[0], "*?")
+		if plain && fields[0] == hostPort {
+			removed++
+			continue
+		}
+		kept = append(kept, line)
+	}
+	if removed == 0 {
+		return 0, nil
+	}
+	content := strings.Join(kept, "\n")
+	if content != "" {
+		content += "\n"
+	}
+	tmp := ts.path + ".tmp"
+	if err := os.MkdirAll(filepath.Dir(ts.path), 0o750); err != nil {
+		return 0, err
+	}
+	if err := os.WriteFile(tmp, []byte(content), 0o600); err != nil {
+		return 0, err
+	}
+	if err := os.Rename(tmp, ts.path); err != nil {
+		return 0, err
+	}
+	return removed, nil
 }
 
 // entryMatches reports whether a known_hosts line is a plain (unhashed,

@@ -405,3 +405,109 @@ func TestOpenShellInteractiveRoundTrip(t *testing.T) {
 	}
 	ch.Close()
 }
+
+// TestTrustStoreListAndRevoke pins the revocation-surface primitives at
+// the store level: plain entries list with verified fingerprints,
+// nonstandard lines count honestly rather than silently vanishing,
+// revocation removes exactly the target host's entries, and revoking
+// what was never trusted is a truthful zero.
+func TestTrustStoreListAndRevoke(t *testing.T) {
+	dir := t.TempDir()
+	ts := NewTrustStore(filepath.Join(dir, "known_hosts"))
+
+	// Two hosts, one with two key types — plus operator-authored craft
+	// the surface must count but never touch.
+	srv := conntest.NewServer(t)
+	srv.Start(t)
+	defer srv.Close()
+	host, port := srv.Addr()
+	hp := NormalizeHostPort(host, port)
+
+	keyA, keyB := generateHostKey(t), generateHostKey(t)
+	if err := ts.Trust(hp, keyA, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := ts.Trust(hp, keyB, false); err != nil {
+		t.Fatal(err)
+	}
+	other := generateHostKey(t)
+	if err := ts.Trust("other.example.com:22", other, false); err != nil {
+		t.Fatal(err)
+	}
+	// Operator-authored lines: hashed, wildcard, comment-ish marker.
+	f, err := os.OpenFile(ts.path, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.WriteString("|1|hashedhost.example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n")
+	f.WriteString("*.wildcard.example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n")
+	f.Close()
+
+	entries, nonstandard, err := ts.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 3 {
+		t.Fatalf("entries = %d, want 3 plain entries", len(entries))
+	}
+	if nonstandard != 2 {
+		t.Fatalf("nonstandard = %d, want the hashed+wildcard counted", nonstandard)
+	}
+	fps := map[string]bool{}
+	for _, e := range entries {
+		if e.HostPort == hp {
+			fps[e.Fingerprint] = true
+		}
+	}
+	if !fps[ssh.FingerprintSHA256(keyA)] || !fps[ssh.FingerprintSHA256(keyB)] {
+		t.Fatalf("listed fingerprints %v missing key A %q or key B %q",
+			fps, ssh.FingerprintSHA256(keyA), ssh.FingerprintSHA256(keyB))
+	}
+
+	// Revocation removes exactly the target host's entries — both key
+	// types — and nothing else.
+	removed, err := ts.Revoke(hp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if removed != 2 {
+		t.Fatalf("removed = %d, want both key types of the one host", removed)
+	}
+	entries, _, _ = ts.List()
+	// known_hosts normalizes port-22 entries to the bare host — the
+	// stored form, and therefore the listed form, is the standard one.
+	if len(entries) != 1 || entries[0].HostPort != "other.example.com" {
+		t.Fatalf("after revoke entries = %v, want only the other host", entries)
+	}
+
+	// Craft survives revocation — it is the operator's own file, never
+	// silently touched.
+	data, _ := os.ReadFile(ts.path)
+	if !strings.Contains(string(data), "wildcard") || !strings.Contains(string(data), "|1|") {
+		t.Fatal("operator-authored entries must survive revocation untouched")
+	}
+
+	// Revoking the unknown is a truthful zero, and the file itself is
+	// not rewritten to no effect.
+	removed, err = ts.Revoke(hp)
+	if err != nil || removed != 0 {
+		t.Fatalf("re-revoke = %d %v, want truthful zero", removed, err)
+	}
+	removed, err = ts.Revoke("never-trusted.example.com")
+	if err != nil || removed != 0 {
+		t.Fatalf("unknown revoke = %d %v, want zero", removed, err)
+	}
+}
+
+func generateHostKey(t *testing.T) ssh.PublicKey {
+	t.Helper()
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, err := ssh.NewPublicKey(priv.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pub
+}

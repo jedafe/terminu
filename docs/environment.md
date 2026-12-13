@@ -149,3 +149,4 @@ no active consumer in observe-only v1 unless noted.
 | `TU_SSH_PS_INTERVAL_S` | `5` | Remote process-scrape interval per active profile |
 | `TU_AUDIT_PROBE_RETENTION_DAYS` | `90` | Retention for successful daemon-probe audit rows; `0` = strict append-only |
 | `TU_SECRETS_KEY` | required once secrets exist | Base64-encoded 32-byte key (`openssl rand -base64 32`) for the encrypted secret store holding SSH credentials; boot is fatal if secrets exist without it or with the wrong key — never silently dropped |
+| `TU_SECRETS_KEY_ROTATE_FROM` | unset | Boot-time master-key rotation: set alongside a NEW `TU_SECRETS_KEY` with the OLD key here — the store is resealed under the new key before serving, audited as `secrets.rotate`. Idempotent: once rotated, boot warns to unset it rather than failing |

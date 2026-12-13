@@ -59,9 +59,14 @@ func run() error {
 	// §09: opening the secret store at boot is the honest-failure contract —
 	// stored secrets without a matching TU_SECRETS_KEY stop the boot here
 	// rather than surfacing as mysteriously broken SSH profiles later.
-	secretStore, err := secrets.Open(filepath.Join(cfg.DataDir, "secrets.json"), cfg.SecretsKey)
+	// TU_SECRETS_KEY_ROTATE_FROM reseals the store under the new key before
+	// anything serves; the rotation is audit-evidenced once the broker is up.
+	secretStore, rotated, err := secrets.OpenWithRotation(filepath.Join(cfg.DataDir, "secrets.json"), cfg.SecretsKey, cfg.SecretsKeyRotateFrom)
 	if err != nil {
 		return fmt.Errorf("secrets: %w", err)
+	}
+	if cfg.SecretsKeyRotateFrom != "" && !rotated {
+		slog.Warn("secrets key rotation pair set but store already answers the new key — unset TU_SECRETS_KEY_ROTATE_FROM")
 	}
 
 	q := gen.New(d)
@@ -75,6 +80,18 @@ func run() error {
 		return fmt.Errorf("auth seed: %w", err)
 	}
 	br := broker.New(q)
+	if rotated {
+		// Key rotation is a security event — the audit row is written as
+		// soon as the broker exists. No key material anywhere near the
+		// argv: the fact of rotation is the evidence, never the keys.
+		if err := br.Audit(ctx, broker.Op{
+			Actor: auth.SystemPrincipal, Action: "secrets.rotate",
+			Target: "secrets", Risk: broker.RiskControlled,
+		}, "ok"); err != nil {
+			return fmt.Errorf("secrets rotation audit: %w", err)
+		}
+		slog.Info("secrets store re-encrypted under the new TU_SECRETS_KEY — unset TU_SECRETS_KEY_ROTATE_FROM")
+	}
 
 	// §04: command registry — builtin + custom sources sync to the
 	// table, shadow resolution rebuilds the search index.

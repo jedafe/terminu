@@ -15,6 +15,7 @@ import (
 	"encoding/pem"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -22,6 +23,8 @@ import (
 	"time"
 
 	"golang.org/x/crypto/ssh"
+
+	"github.com/jedafe/terminu/internal/conn"
 )
 
 // TestSSHGateKeyAuthTrustAndConnect is gate line 1 end-to-end through
@@ -298,4 +301,113 @@ func TestSSHSecretsNeverLandInTablesOrLogs(t *testing.T) {
 		}
 	}
 	t.Logf("scanned files: %v; log bytes: %d", scanned, logBuf.Len())
+}
+
+// TestSSHTrustRevocationLifecycle is the trust surface end-to-end:
+// entries are inspectable, revocation removes them, live transports to
+// the host drop with the trust that vouched for them, re-revocation is
+// an honest 404, and the sharpest proof — a fresh connect hits the
+// trust gate again rather than sailing through on a cached transport.
+func TestSSHTrustRevocationLifecycle(t *testing.T) {
+	rig := newSSHRig(t)
+	host, port := rig.sshd.Addr()
+	body := fmt.Sprintf(`{"name":"rev-box","host":"%s","port":%d,"user":"operator","auth_kind":"password","password":"pw"}`,
+		host, port)
+	status, env := rig.do(t, "POST", "/api/ssh/profiles", body)
+	if status != 201 {
+		t.Fatalf("create %d: %v", status, env)
+	}
+	id := rig.profileID(t, env)
+	rig.sshd.SetPassword("pw")
+
+	// Trust the host through the real decision flow.
+	status, env = rig.do(t, "POST", fmt.Sprintf("/api/ssh/profiles/%d/connect", id), "")
+	if status != 409 {
+		t.Fatalf("untrusted connect = %d, want 409", status)
+	}
+	detail := env["error"].(map[string]any)["detail"].(map[string]any)
+	trustBody := fmt.Sprintf(`{"key_type":%s,"fingerprint":%s,"key":%s}`,
+		jsonString(detail["key_type"].(string)),
+		jsonString(detail["fingerprint"].(string)),
+		jsonString(detail["key"].(string)))
+	status, _ = rig.do(t, "POST", fmt.Sprintf("/api/ssh/profiles/%d/trust", id), trustBody)
+	if status != 200 {
+		t.Fatalf("trust = %d", status)
+	}
+	status, _ = rig.do(t, "POST", fmt.Sprintf("/api/ssh/profiles/%d/connect", id), "")
+	if status != 200 {
+		t.Fatalf("connect after trust = %d", status)
+	}
+
+	// The list surface: the entry is inspectable with the fingerprint
+	// the operator verified — never silently underrepresented.
+	status, env = rig.do(t, "GET", "/api/ssh/trust", "")
+	if status != 200 {
+		t.Fatalf("list trust = %d", status)
+	}
+	data := env["data"].(map[string]any)
+	entries := data["entries"].([]any)
+	hostPort := conn.NormalizeHostPort(host, port)
+	found := false
+	for _, e := range entries {
+		entry := e.(map[string]any)
+		if entry["host_port"] == hostPort {
+			found = true
+			if entry["fingerprint"] != detail["fingerprint"] {
+				t.Fatalf("listed fingerprint %v != verified %v", entry["fingerprint"], detail["fingerprint"])
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("trusted host missing from list: %v in %v", hostPort, entries)
+	}
+
+	// Revoke: entries removed, the live transport dropped with them.
+	status, env = rig.do(t, "DELETE", "/api/ssh/trust/"+url.PathEscape(hostPort), "")
+	if status != 200 {
+		t.Fatalf("revoke = %d: %v", status, env)
+	}
+	data = env["data"].(map[string]any)
+	if data["entries_removed"].(float64) != 1 {
+		t.Fatalf("entries_removed = %v, want 1", data["entries_removed"])
+	}
+	dropped := data["transports_dropped"].([]any)
+	if len(dropped) != 1 || dropped[0] != "rev-box" {
+		t.Fatalf("transports_dropped = %v, want [rev-box] — revocation must kill the pipe it no longer vouches for", dropped)
+	}
+
+	// Re-revocation is an honest 404, never a lying success.
+	status, env = rig.do(t, "DELETE", "/api/ssh/trust/"+url.PathEscape(hostPort), "")
+	if status != 404 {
+		t.Fatalf("re-revoke = %d, want 404", status)
+	}
+	if env["error"].(map[string]any)["code"] != "host_not_trusted" {
+		t.Fatalf("re-revoke code = %v", env["error"])
+	}
+
+	// The sharpest proof: a fresh connect hits the trust gate again.
+	// Had the transport survived — or the entries — this would sail
+	// through at 200 without any verification at all.
+	status, env = rig.do(t, "POST", fmt.Sprintf("/api/ssh/profiles/%d/connect", id), "")
+	if status != 409 {
+		t.Fatalf("connect after revocation = %d, want the trust gate 409 — revocation or transport-drop failed", status)
+	}
+	if env["error"].(map[string]any)["code"] != "host_key_unknown" {
+		t.Fatalf("post-revocation code = %v, want host_key_unknown", env["error"])
+	}
+
+	// Revocation is a security decision — brokered, audit-paired.
+	rows, err := rig.q.ListAudit(context.Background(), 200)
+	if err != nil {
+		t.Fatal(err)
+	}
+	revokeRows := 0
+	for _, row := range rows {
+		if row.Action == "ssh.trust_revoke" {
+			revokeRows++
+		}
+	}
+	if revokeRows < 2 {
+		t.Fatalf("ssh.trust_revoke audit rows = %d, want at least the started+ok pair", revokeRows)
+	}
 }

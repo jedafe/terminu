@@ -53,6 +53,7 @@ type Config struct {
 	AuditProbeRetentionDays     int
 	LogLevel                    string
 	SecretsKey                  string
+	SecretsKeyRotateFrom        string
 	WSMaxFrameKB                int
 	WSCompression               string // off | message | context — permessage-deflate mode
 	// Rate tiers (§10) — per-IP fixed-window limits. The terminal data
@@ -183,12 +184,19 @@ func Load() (*Config, error) {
 	c.AuditProbeRetentionDays = getint("TU_AUDIT_PROBE_RETENTION_DAYS", c.AuditProbeRetentionDays)
 	c.LogLevel = getenv("TU_LOG_LEVEL", c.LogLevel)
 	c.SecretsKey = getenv("TU_SECRETS_KEY", c.SecretsKey)
+	c.SecretsKeyRotateFrom = getenv("TU_SECRETS_KEY_ROTATE_FROM", c.SecretsKeyRotateFrom)
 	c.WSMaxFrameKB = getint("TU_WS_MAX_FRAME_KB", c.WSMaxFrameKB)
 	c.RateReadPerMin = getint("TU_RATE_READ_PER_MIN", c.RateReadPerMin)
 	c.RateMutatePerMin = getint("TU_RATE_MUTATE_PER_MIN", c.RateMutatePerMin)
 	c.TrustedProxy = getenv("TU_TRUSTED_PROXY", c.TrustedProxy)
 	c.WSCompression = getenv("TU_WS_COMPRESSION", c.WSCompression)
 
+	if c.SecretsKeyRotateFrom != "" && c.SecretsKey == "" {
+		return nil, fmt.Errorf("TU_SECRETS_KEY_ROTATE_FROM requires TU_SECRETS_KEY — rotation needs a target key")
+	}
+	if c.SecretsKeyRotateFrom != "" && c.SecretsKeyRotateFrom == c.SecretsKey {
+		return nil, fmt.Errorf("TU_SECRETS_KEY_ROTATE_FROM must differ from TU_SECRETS_KEY — rotation needs two distinct keys")
+	}
 	switch c.LocalTargetMode {
 	case "host", "nsenter", "container":
 	default:
@@ -345,6 +353,8 @@ func (c *Config) setToml(key, val string) {
 		c.LogLevel = val
 	case "secrets.key":
 		c.SecretsKey = val
+	case "secrets.key_rotate_from":
+		c.SecretsKeyRotateFrom = val
 	case "ws.max_frame_kb":
 		c.WSMaxFrameKB, _ = strconv.Atoi(val)
 	case "ws.compression":

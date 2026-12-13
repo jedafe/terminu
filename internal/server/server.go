@@ -242,6 +242,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("DELETE /api/ssh/profiles/{id}", s.requireAuth(s.deleteSSHProfile))
 	s.mux.HandleFunc("POST /api/ssh/profiles/{id}/connect", s.requireAuth(s.connectSSHProfile))
 	s.mux.HandleFunc("POST /api/ssh/profiles/{id}/trust", s.requireAuth(s.trustSSHProfile))
+	s.mux.HandleFunc("GET /api/ssh/trust", s.requireAuth(s.listSSHTrust))
+	s.mux.HandleFunc("DELETE /api/ssh/trust/{hostPort}", s.requireAuth(s.revokeSSHTrust))
 	s.mux.HandleFunc("GET /api/secrets", s.requireAuth(s.listSecrets))
 	s.mux.HandleFunc("DELETE /api/secrets/{ref}", s.requireAuth(s.deleteSecret))
 	s.mux.HandleFunc("GET /api/alerts", s.requireAuth(s.listAlerts))

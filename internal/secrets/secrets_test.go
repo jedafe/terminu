@@ -214,3 +214,116 @@ func TestEntriesWithoutSentinelFailsHonestly(t *testing.T) {
 		t.Fatalf("err = %v, want ErrBadKey classification", err)
 	}
 }
+
+// TestKeyRotationLifecycle is the rotation evidence end-to-end: entries
+// written under key A survive rotation onto key B byte-exact, the old
+// key stops opening the store, the rotation is idempotent against a
+// forgotten ROTATE_FROM, and a wrong source key fails honestly with
+// nothing rewritten.
+func TestKeyRotationLifecycle(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "secrets.json")
+	keyA := testKey(t)
+	keyB := testKey(t)
+
+	s, err := Open(path, keyA)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	ref1, err := s.Put([]byte("first-secret-material"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref2, err := s.Put([]byte("second-secret-material"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Rotate A → B.
+	s2, rotated, err := OpenWithRotation(path, keyB, keyA)
+	if err != nil {
+		t.Fatalf("rotation open: %v", err)
+	}
+	if !rotated {
+		t.Fatal("rotation with a populated store must report rotated=true")
+	}
+	got1, err := s2.Get(ref1)
+	if err != nil || string(got1) != "first-secret-material" {
+		t.Fatalf("ref1 after rotation: %q %v", got1, err)
+	}
+	got2, err := s2.Get(ref2)
+	if err != nil || string(got2) != "second-secret-material" {
+		t.Fatalf("ref2 after rotation: %q %v", got2, err)
+	}
+
+	// The old key no longer opens the store; the new one does — proof
+	// the reseal happened rather than a bookkeeping lie.
+	if _, err := Open(path, keyA); !errors.Is(err, ErrBadKey) {
+		t.Fatalf("old key after rotation: err %v, want ErrBadKey", err)
+	}
+	if _, err := Open(path, keyB); err != nil {
+		t.Fatalf("new key must open the rotated store: %v", err)
+	}
+
+	// Idempotency: the operator forgets to unset ROTATE_FROM — the next
+	// boot answers the new key already and must boot fine, unrotated.
+	s3, rotatedAgain, err := OpenWithRotation(path, keyB, keyA)
+	if err != nil {
+		t.Fatalf("forgotten-pair boot must succeed: %v", err)
+	}
+	if rotatedAgain {
+		t.Fatal("already-rotated store must not report a second rotation")
+	}
+	if got, _ := s3.Get(ref1); string(got) != "first-secret-material" {
+		t.Fatal("entries must survive the idempotent re-open untouched")
+	}
+}
+
+func TestRotationWrongSourceKeyFailsHonestly(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "secrets.json")
+	keyA := testKey(t)
+	s, err := Open(path, keyA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Put([]byte("material")); err != nil {
+		t.Fatal(err)
+	}
+	// Neither the new key nor the claimed source key opens the store.
+	_, _, err = OpenWithRotation(path, testKey(t), testKey(t))
+	if err == nil {
+		t.Fatal("rotation with a wrong source key must fail")
+	}
+	// And nothing was rewritten: the real key still opens everything.
+	if _, err := Open(path, keyA); err != nil {
+		t.Fatalf("failed rotation must leave the store untouched: %v", err)
+	}
+}
+
+func TestRotationValidationShapes(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "secrets.json")
+	keyA, keyB := testKey(t), testKey(t)
+	if _, _, err := OpenWithRotation(path, "", keyA); err == nil {
+		t.Fatal("rotation without a target key must fail")
+	}
+	if _, _, err := OpenWithRotation(path, keyA, keyA); err == nil {
+		t.Fatal("rotation onto the same key must fail")
+	}
+	// Empty store, nothing to rotate: valid no-op booting under the new key.
+	s, rotated, err := OpenWithRotation(path, keyB, keyA)
+	if err != nil {
+		t.Fatalf("empty-store rotation must boot fine: %v", err)
+	}
+	if rotated {
+		t.Fatal("empty store has nothing to rotate")
+	}
+	ref, err := s.Put([]byte("post-rotation-write"))
+	if err != nil {
+		t.Fatalf("put after empty rotation must use the new key: %v", err)
+	}
+	if _, err := Open(path, keyB); err != nil {
+		t.Fatal("post-rotation writes must answer the new key")
+	}
+	if got, _ := s.Get(ref); string(got) != "post-rotation-write" {
+		t.Fatal("round-trip after empty rotation broken")
+	}
+}
