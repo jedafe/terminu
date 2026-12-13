@@ -38,16 +38,18 @@ func TestProbeRetentionExactlyCarvesOut(t *testing.T) {
 	b := New(q)
 
 	day := 24 * time.Hour
-	seedAuditAt(t, d, "ssh.ps_scrape", "started", 100*day) // aged started, beyond grace → DELETED
+	seedAuditAt(t, d, "ssh.ps_scrape", "started", 100*day) // aged started → DELETED
 	seedAuditAt(t, d, "ssh.ps_scrape", "ok", 100*day)      // aged ok → DELETED
-	// The atomicity invariant: a started row beyond the bare cutoff but
-	// inside the completion grace is KEPT, because its pair's outcome
-	// can still be inside the window — completed pairs never split.
-	// 90 days + 30 minutes is beyond cutoff, inside cutoff+1h grace.
-	seedAuditAt(t, d, "ssh.ps_scrape", "started", 90*day+30*time.Minute) // in grace → KEPT
-	// ...and an ok row of exactly that age prunes normally (no grace on
-	// outcomes — they are the pair's completion, never its start).
-	seedAuditAt(t, d, "ssh.ps_scrape", "ok", 90*day+30*time.Minute) // aged ok → DELETED
+	// The boundary-straddle invariant: one shared cutoff, and the started
+	// row is always the older one — so when a pair DOES straddle the
+	// line, the started row prunes and the self-describing outcome
+	// survives. The harmful direction — a lone started row reading as a
+	// hung probe — is structurally impossible. The margins here are wide
+	// of the cutoff so wall-clock drift cannot flip them; real pairs
+	// straddle within milliseconds, which is why splitting is a
+	// near-never event rather than a per-pair window.
+	seedAuditAt(t, d, "ssh.ps_scrape", "started", 90*day+time.Hour) // just-beyond started → DELETED
+	seedAuditAt(t, d, "ssh.ps_scrape", "ok", 90*day-time.Hour)      // just-inside outcome → KEPT (benign survivor)
 	seedAuditAt(t, d, "ssh.ps_scrape", "ok", 10*day)                // inside window → kept
 	seedAuditAt(t, d, "ssh.ps_scrape", "started", 10*day)           // inside window → kept
 	seedAuditAt(t, d, "ssh.ps_scrape", "error", 100*day)            // errors are forensic → kept
@@ -77,11 +79,11 @@ func TestProbeRetentionExactlyCarvesOut(t *testing.T) {
 			}
 		}
 	}
-	if counts["ssh.ps_scrape|ok"] != 1 {
-		t.Errorf("ok scrape rows = %d, want exactly the in-window one — outcomes prune without grace", counts["ssh.ps_scrape|ok"])
+	if counts["ssh.ps_scrape|ok"] != 2 {
+		t.Errorf("ok scrape rows = %d, want the in-window one plus the straddled boundary survivor — the benign split direction", counts["ssh.ps_scrape|ok"])
 	}
-	if counts["ssh.ps_scrape|started"] != 2 {
-		t.Errorf("started scrape rows = %d, want the in-window one plus the in-grace one — completed pairs never split at the boundary", counts["ssh.ps_scrape|started"])
+	if counts["ssh.ps_scrape|started"] != 1 {
+		t.Errorf("started scrape rows = %d, want exactly the in-window one — a lone surviving started row must never appear", counts["ssh.ps_scrape|started"])
 	}
 	if counts["ssh.ps_scrape|error"] != 1 {
 		t.Errorf("error scrape rows = %d, want 1 — errors are never pruned", counts["ssh.ps_scrape|error"])

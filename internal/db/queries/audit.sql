@@ -14,11 +14,13 @@ DELETE FROM audit_log
 WHERE action = ? AND result = 'ok' AND at < ?;
 
 -- name: PruneProbeAuditStarted :execrows
--- Same carve-out for started rows, with a completion grace: brokered
--- pairs finish within milliseconds, so a started row beyond
--- cutoff+grace guarantees its completed outcome is also beyond cutoff
--- -- completed pairs prune atomically, never split at the boundary.
--- Orphaned started rows (crash mid-probe) prune with the same delay,
--- which section 09 sanctions for this class.
+-- Same carve-out for started rows at the SAME cutoff as outcomes.
+-- A pair's rows are written milliseconds apart, so one shared cutoff
+-- splits a pair only when the line lands inside that millisecond gap
+-- -- effectively never -- and when it does the started row prunes first
+-- because it is always the older one, leaving the self-describing ok
+-- row. The harmful direction, a lone started row reading as a hang,
+-- cannot be produced by pruning. Orphaned started rows (crash
+-- mid-probe) prune at the same cutoff, which section 09 sanctions.
 DELETE FROM audit_log
 WHERE action = ? AND result = 'started' AND at < ?;

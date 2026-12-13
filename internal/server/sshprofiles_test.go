@@ -700,9 +700,14 @@ func TestSSHSecretsManagementSurface(t *testing.T) {
 	}
 	entries := env["data"].(map[string]any)["secrets"].([]any)
 	usage := map[string]int{}
+	prevRef := ""
 	for _, e := range entries {
 		entry := e.(map[string]any)
 		ref := entry["ref"].(string)
+		if prevRef != "" && ref < prevRef {
+			t.Fatalf("refs not sorted — map-order jitter is operator-visible: %q after %q", ref, prevRef)
+		}
+		prevRef = ref
 		usage[ref] = len(entry["profiles"].([]any))
 		raw := fmt.Sprintf("%v", entry)
 		if strings.Contains(raw, "PRIVATE KEY") {

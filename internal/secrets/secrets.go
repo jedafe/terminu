@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"sync"
 	"time"
 
@@ -179,7 +180,9 @@ func (s *Store) Delete(ref string) error {
 	return s.persist()
 }
 
-// Refs lists current refs — metadata for garbage collection, never content.
+// Refs lists current refs — metadata for garbage collection, never
+// content. Sorted: map iteration order would randomize every listing,
+// which is jitter the operator can see and flakiness tests inherit.
 func (s *Store) Refs() []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -187,6 +190,7 @@ func (s *Store) Refs() []string {
 	for ref := range s.file.Entries {
 		out = append(out, ref)
 	}
+	sort.Strings(out)
 	return out
 }
 

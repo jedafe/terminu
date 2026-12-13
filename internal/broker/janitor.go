@@ -23,27 +23,23 @@ import (
 // correctly as a string.
 const auditTSFormat = "2006-01-02T15:04:05.000Z"
 
-// pairCompletionGrace is the extra aging a started row must reach before
-// pruning. Brokered pairs finish within milliseconds, so a started row
-// beyond cutoff+grace guarantees its completed outcome is also beyond
-// cutoff — completed pairs prune atomically, never split. An hour is
-// geologically conservative against milliseconds and irrelevant against
-// a 90-day window.
-const pairCompletionGrace = time.Hour
-
 // PruneProbeAuditOnce applies one retention pass for the named probe
 // class and writes the evidence row — including a zero-count pass,
 // because the evidence that retention ran is itself the contract. The
 // count travels in the audit argv as structured data, never the message.
+// Both row kinds share one cutoff: a pair's rows are milliseconds apart
+// with the started row always older, so pruning can never leave a lone
+// started row reading as a hung probe — the one split it can produce
+// (a boundary-straddling pair, effectively never) leaves the
+// self-describing outcome instead.
 func PruneProbeAuditOnce(ctx context.Context, q *gen.Queries, b *Broker, action string, retentionDays int) error {
 	now := time.Now().UTC()
 	cutoff := now.AddDate(0, 0, -retentionDays).Format(auditTSFormat)
-	graceCutoff := now.AddDate(0, 0, -retentionDays).Add(-pairCompletionGrace).Format(auditTSFormat)
 	nOk, err := q.PruneProbeAuditOK(ctx, gen.PruneProbeAuditOKParams{Action: action, At: cutoff})
 	if err != nil {
 		return fmt.Errorf("prune %s ok rows: %w", action, err)
 	}
-	nStarted, err := q.PruneProbeAuditStarted(ctx, gen.PruneProbeAuditStartedParams{Action: action, At: graceCutoff})
+	nStarted, err := q.PruneProbeAuditStarted(ctx, gen.PruneProbeAuditStartedParams{Action: action, At: cutoff})
 	if err != nil {
 		return fmt.Errorf("prune %s started rows: %w", action, err)
 	}

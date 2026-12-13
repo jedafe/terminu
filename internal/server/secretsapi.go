@@ -8,11 +8,18 @@ package server
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"net/http"
 
 	"github.com/jedafe/terminu/internal/broker"
 )
+
+// errSecretInUse marks the closure-level binding discovery — a profile
+// bound the ref in the race window. It maps to the same honest 409 the
+// pre-check produces; the operator cannot and need not distinguish
+// "was bound" from "became bound mid-request".
+var errSecretInUse = fmt.Errorf("secret in use")
 
 type secretRefOut struct {
 	Ref      string             `json:"ref"`
@@ -83,9 +90,36 @@ func (s *Server) deleteSecret(w http.ResponseWriter, r *http.Request) {
 		Argv: []string{ref},
 	}
 	err = s.br.Execute(r.Context(), op, func() error {
+		// Re-check binding inside the audited mutation: a concurrent
+		// profile write in the window since the first check must never
+		// collect a secret out from under a fresh reference. Single-admin
+		// makes the race near-impossible — the re-check shrinks it to
+		// the deletion itself rather than the request's lifetime.
+		rows, err := s.q.ListSSHProfilesBySecretRef(r.Context(), sql.NullString{String: ref, Valid: true})
+		if err != nil {
+			return err
+		}
+		if len(rows) > 0 {
+			return fmt.Errorf("%w: bound by %d profile(s) since the request began", errSecretInUse, len(rows))
+		}
 		return store.Delete(ref)
 	})
 	if err != nil {
+		if errors.Is(err, errSecretInUse) {
+			// The race-edge refusal carries the same actionable shape
+			// as the pre-check: the binding is now stable, so naming
+			// the profiles is one cheap read in a vanishingly rare path.
+			names := []string{}
+			if rows, rerr := s.q.ListSSHProfilesBySecretRef(r.Context(), sql.NullString{String: ref, Valid: true}); rerr == nil {
+				for _, row := range rows {
+					names = append(names, row.Name)
+				}
+			}
+			writeErrDetail(w, 409, "secret_in_use",
+				"secret became referenced during the request — collection refused",
+				map[string]any{"profiles": names})
+			return
+		}
 		s.writeSSHOpErr(w, err)
 		return
 	}
