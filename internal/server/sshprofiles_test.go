@@ -97,6 +97,7 @@ func newSSHRig(t *testing.T) *sshTestRig {
 	}
 	smgr.SetBroker(s.br) // the constructor path wires this — rigs must mirror it or daemon probes run unaudited-invisible
 	s.SetSSH(mgr)
+	s.SetSecrets(store)
 	s.routes()
 	httpSrv := httptest.NewServer(s.Handler())
 	t.Cleanup(httpSrv.Close)

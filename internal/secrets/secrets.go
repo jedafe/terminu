@@ -45,11 +45,24 @@ type sealed struct {
 
 // fileFormat is the on-disk shape: versioned, a key-check sentinel so a
 // wrong key fails at open rather than at first use, and per-entry sealed
-// boxes. The file itself is mode 0600 throughout.
+// boxes. The file itself is mode 0600 throughout. Rotations is the
+// store's own rotation history — the audit row in the database is the
+// operational trail, but a rotation whose audit write fails (boot-fatal
+// though that is) must never become forensically invisible: the artifact
+// carries its own evidence, timestamps and entry counts, never keys.
 type fileFormat struct {
-	Version int               `json:"version"`
-	Check   *sealed           `json:"check,omitempty"`
-	Entries map[string]sealed `json:"entries"`
+	Version   int               `json:"version"`
+	Check     *sealed           `json:"check,omitempty"`
+	Entries   map[string]sealed `json:"entries"`
+	Rotations []rotationRecord  `json:"rotations,omitempty"`
+}
+
+// rotationRecord is one reseal event: when, and how many entries were
+// carried across. Key material never appears here — the fact and shape
+// of the rotation is the evidence.
+type rotationRecord struct {
+	At      string `json:"at"`
+	Entries int    `json:"entries"`
 }
 
 // sentinelPlain is the known plaintext of the key-check entry. Its
@@ -206,6 +219,10 @@ func (s *Store) rotateTo(newKey [32]byte) (bool, error) {
 	for ref, p := range plain {
 		s.file.Entries[ref] = s.seal(p)
 	}
+	s.file.Rotations = append(s.file.Rotations, rotationRecord{
+		At:      time.Now().UTC().Format(time.RFC3339),
+		Entries: len(plain),
+	})
 	if err := s.persist(); err != nil {
 		return false, fmt.Errorf("rotation persist failed — store on disk still answers the old key, retry is safe: %w", err)
 	}

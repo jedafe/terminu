@@ -84,23 +84,27 @@
 	let arming = $state(0);
 	let dropSecrets = $state(false);
 	let notice = $state('');
-	async function del(id: number) {
+	async function del(p: SSHProfile) {
 		err = '';
 		notice = '';
 		try {
 			const askedDrop = dropSecrets;
-			const r = await api.deleteSSHProfile(id, dropSecrets);
+			const r = await api.deleteSSHProfile(p.id, dropSecrets);
 			arming = 0;
 			dropSecrets = false;
-			if (editId === id) resetForm();
+			if (editId === p.id) resetForm();
 			// The response's secrets_dropped is the truth the operator
 			// needs most when it differs from what they asked for: a
 			// shared secret survives, and believing it gone is false
-			// confidence.
+			// confidence. A profile with no stored secret must not read
+			// as "kept because shared" — that answer is for a secret
+			// that exists.
 			if (askedDrop) {
-				notice = r.secrets_dropped
-					? 'profile deleted — stored secret deleted too'
-					: 'profile deleted — secret kept: still shared with another profile';
+				notice = !p.secret_ref
+					? 'profile deleted — no stored secret to drop'
+					: r.secrets_dropped
+						? 'profile deleted — stored secret deleted too'
+						: 'profile deleted — secret kept: still shared with another profile';
 			}
 			await refreshSSHProfiles();
 		} catch (e) {
@@ -190,7 +194,7 @@
 		</button>
 		<button class="cx sm" title="edit" onclick={() => editProfile(p)}>✎</button>
 		{#if arming === p.id}
-			<button class="cx sm danger" title="confirm delete" onclick={() => void del(p.id)}>sure?</button>
+			<button class="cx sm danger" title="confirm delete" onclick={() => void del(p)}>sure?</button>
 		{:else}
 			<button class="cx sm" title="delete" onclick={() => (arming = p.id)}>✕</button>
 		{/if}

@@ -276,6 +276,35 @@ func TestKeyRotationLifecycle(t *testing.T) {
 	if got, _ := s3.Get(ref1); string(got) != "first-secret-material" {
 		t.Fatal("entries must survive the idempotent re-open untouched")
 	}
+
+	// The artifact is self-evidencing: exactly one rotation record with
+	// the entry count — forensic truth independent of the audit trail,
+	// and the idempotent re-open must NOT have appended a phantom second.
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var disk struct {
+		Rotations []struct {
+			At      string `json:"at"`
+			Entries int    `json:"entries"`
+		} `json:"rotations"`
+	}
+	if err := json.Unmarshal(data, &disk); err != nil {
+		t.Fatal(err)
+	}
+	if len(disk.Rotations) != 1 {
+		t.Fatalf("rotation records = %d, want exactly 1 — no phantom entries from the idempotent re-open", len(disk.Rotations))
+	}
+	if disk.Rotations[0].Entries != 2 {
+		t.Fatalf("rotation record entries = %d, want 2", disk.Rotations[0].Entries)
+	}
+	if disk.Rotations[0].At == "" {
+		t.Fatal("rotation record carries no timestamp")
+	}
+	if strings.Contains(string(data), "first-secret-material") {
+		t.Fatal("plaintext in the store file — the reseal must never leak")
+	}
 }
 
 func TestRotationWrongSourceKeyFailsHonestly(t *testing.T) {

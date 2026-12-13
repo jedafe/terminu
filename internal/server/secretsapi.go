@@ -13,6 +13,7 @@ import (
 	"net/http"
 
 	"github.com/jedafe/terminu/internal/broker"
+	"github.com/jedafe/terminu/internal/secrets"
 )
 
 // errSecretInUse marks the closure-level binding discovery — a profile
@@ -20,6 +21,20 @@ import (
 // pre-check produces; the operator cannot and need not distinguish
 // "was bound" from "became bound mid-request".
 var errSecretInUse = fmt.Errorf("secret in use")
+
+// SetSecrets wires the store — the setter pattern matching SetSSH,
+// since tests construct Server as a struct literal.
+func (s *Server) SetSecrets(store *secrets.Store) { s.secretStore = store }
+
+// secretsUnwired is the guard for the surface's own dependency — never
+// the SSH manager's, which is a separate wiring concern entirely.
+func (s *Server) secretsUnwired(w http.ResponseWriter) bool {
+	if s.secretStore == nil {
+		writeErr(w, 500, "internal", "secrets store not wired")
+		return true
+	}
+	return false
+}
 
 type secretRefOut struct {
 	Ref      string             `json:"ref"`
@@ -35,7 +50,10 @@ type secretProfileUse struct {
 // profiles referencing it. Orphaned entries — zero profiles — are the
 // rotation/rebind residue this surface exists to make collectable.
 func (s *Server) listSecrets(w http.ResponseWriter, r *http.Request) {
-	store := s.sshConn.Secrets()
+	if s.secretsUnwired(w) {
+		return
+	}
+	store := s.secretStore
 	out := []secretRefOut{}
 	for _, ref := range store.Refs() {
 		rows, err := s.q.ListSSHProfilesBySecretRef(r.Context(), sql.NullString{String: ref, Valid: true})
@@ -58,8 +76,11 @@ func (s *Server) listSecrets(w http.ResponseWriter, r *http.Request) {
 // profiles — deleting those would brick their next connect silently,
 // which is exactly what this surface may never do.
 func (s *Server) deleteSecret(w http.ResponseWriter, r *http.Request) {
+	if s.secretsUnwired(w) {
+		return
+	}
 	ref := r.PathValue("ref")
-	store := s.sshConn.Secrets()
+	store := s.secretStore
 	if !store.Has(ref) {
 		writeErr(w, 404, "secrets_unknown", "no secret with that ref")
 		return

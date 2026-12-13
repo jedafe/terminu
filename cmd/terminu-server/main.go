@@ -137,6 +137,7 @@ func run() error {
 
 	srv := server.New(cfg, q, authSvc, br, mgr, bus, reg)
 	srv.SetSSH(sshMgr)
+	srv.SetSecrets(secretStore)
 
 	addr := cfg.Bind + ":" + strconv.Itoa(cfg.Port)
 	hs := &http.Server{

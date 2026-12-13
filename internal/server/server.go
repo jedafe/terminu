@@ -22,6 +22,7 @@ import (
 	"github.com/jedafe/terminu/internal/db/gen"
 	"github.com/jedafe/terminu/internal/domain"
 	"github.com/jedafe/terminu/internal/registry"
+	"github.com/jedafe/terminu/internal/secrets"
 	"github.com/jedafe/terminu/internal/session"
 )
 
@@ -39,6 +40,12 @@ type Server struct {
 	// (tests construct Server as a struct literal, so injection is a
 	// setter, matching the broker/manager pattern).
 	sshConn *conn.Manager
+
+	// secretStore is the §09 store in its own right — wired by SetSecrets.
+	// It is NOT reached through the SSH manager: secrets serve SSH today
+	// but are infrastructure for S3 creds and API keys tomorrow, so the
+	// secrets surface must not die when SSH transport wiring does.
+	secretStore *secrets.Store
 
 	// catalogProfileMu serializes gallery match-or-materialize so two
 	// concurrent first launches of one entry cannot both insert a profile.

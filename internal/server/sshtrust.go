@@ -52,6 +52,17 @@ func (s *Server) revokeSSHTrust(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "bad_request", "host_port required")
 		return
 	}
+	// Honesty about what this surface does not model, read upfront:
+	// revocation never touches nonstandard lines, so the pre-revocation
+	// count IS the post-revocation count — no failure-mode question of
+	// reading it after the mutation. A wildcard among them could still
+	// verify this host even with every plain entry gone, and the
+	// response must not let "revoked" overclaim that machine state.
+	_, nonstandard, err := s.sshConn.TrustStore().List()
+	if err != nil {
+		s.internalErr(w, err)
+		return
+	}
 	op := broker.Op{
 		Actor: principal(r), Action: "ssh.trust_revoke",
 		Target: "ssh_trust", Risk: broker.RiskControlled,
@@ -59,7 +70,14 @@ func (s *Server) revokeSSHTrust(w http.ResponseWriter, r *http.Request) {
 	}
 	removed := 0
 	dropped := []string{}
-	err := s.br.Execute(r.Context(), op, func() error {
+	err = s.br.Execute(r.Context(), op, func() error {
+		// Fallible reads BEFORE the irreversible write: an enumeration
+		// failure must leave the trust store untouched, never a
+		// half-executed revocation the audit row calls an error.
+		rows, err := s.q.ListSSHProfiles(r.Context())
+		if err != nil {
+			return err
+		}
 		n, err := s.sshConn.TrustStore().Revoke(hostPort)
 		if err != nil {
 			return err
@@ -71,11 +89,8 @@ func (s *Server) revokeSSHTrust(w http.ResponseWriter, r *http.Request) {
 		// Every profile resolving to this host loses its live transport
 		// with the trust that vouched for it. Profiles are few and the
 		// mapping is derivable only here — host-keyed trust meets
-		// profile-keyed transports.
-		rows, err := s.q.ListSSHProfiles(r.Context())
-		if err != nil {
-			return err
-		}
+		// profile-keyed transports. Drop is infallible by signature —
+		// the ordering leaves no partial-failure window.
 		for _, row := range rows {
 			if conn.NormalizeHostPort(row.Host, int(row.Port)) != hostPort {
 				continue
@@ -98,5 +113,6 @@ func (s *Server) revokeSSHTrust(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, 200, map[string]any{
 		"revoked": true, "entries_removed": removed, "transports_dropped": dropped,
+		"nonstandard_entries": nonstandard,
 	})
 }
