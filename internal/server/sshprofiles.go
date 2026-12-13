@@ -236,7 +236,11 @@ func (s *Server) patchSSHProfile(w http.ResponseWriter, r *http.Request) {
 	op := broker.Op{
 		Actor: principal(r), Action: "ssh.profile.update",
 		Target: fmt.Sprintf("ssh:%d", existing.ID), Risk: broker.RiskControlled,
-		Argv: []string{row.Name, row.Host},
+		// Whether secret material rotated is the security-relevant half
+		// of an update — record the fact as a bare token (the key=value
+		// shape is redactor-redacted by deliberate design), never the
+		// material.
+		Argv: []string{row.Name, row.Host, rotationToken(in.Key != nil || in.Password != nil)},
 	}
 	err = s.br.Execute(r.Context(), op, func() error {
 		ref, err := s.storeSSHSecret(in)
@@ -284,7 +288,13 @@ func (s *Server) deleteSSHProfile(w http.ResponseWriter, r *http.Request) {
 	op := broker.Op{
 		Actor: principal(r), Action: "ssh.profile.delete",
 		Target: fmt.Sprintf("ssh:%d", existing.ID), Risk: broker.RiskControlled,
-		Argv: []string{existing.Name, existing.Host},
+		// The drop request is the irreversible half of this mutation —
+		// an audit row that cannot distinguish drop from keep is not
+		// forensic evidence of what the operator actually did. Bare
+		// tokens, never key=value: the broker redactor deliberately
+		// redacts every KEY=value shape (env assignments ride argv in
+		// the spawn path), and a boolean is not worth weakening that.
+		Argv: []string{existing.Name, existing.Host, dropToken(drop)},
 	}
 	err = s.br.Execute(r.Context(), op, func() error {
 		if err := s.q.DeleteSSHProfile(r.Context(), existing.ID); err != nil {
@@ -310,6 +320,22 @@ func (s *Server) deleteSSHProfile(w http.ResponseWriter, r *http.Request) {
 	}
 	s.sshConn.Drop(fmt.Sprintf("%d", existing.ID))
 	writeJSON(w, 200, map[string]any{"deleted": true})
+}
+
+// dropToken/rotationToken render mutation semantics as positional audit
+// tokens — presence-shaped forensics the blunt argv redactor cannot eat.
+func dropToken(drop bool) string {
+	if drop {
+		return "drop-secrets"
+	}
+	return "keep-secrets"
+}
+
+func rotationToken(rotated bool) string {
+	if rotated {
+		return "rotation"
+	}
+	return "metadata-only"
 }
 
 func (s *Server) writeSSHOpErr(w http.ResponseWriter, err error) {

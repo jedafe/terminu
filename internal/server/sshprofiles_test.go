@@ -42,6 +42,7 @@ type sshTestRig struct {
 	bus    *session.EventBus
 	store  *secrets.Store
 	smgr   *session.Manager
+	dir    string // the rig's data dir — secrets/db/known_hosts all live here
 }
 
 func newSSHRig(t *testing.T) *sshTestRig {
@@ -118,7 +119,7 @@ func newSSHRig(t *testing.T) *sshTestRig {
 	sshd := conntest.NewServer(t)
 	sshd.Start(t)
 	t.Cleanup(sshd.Close)
-	return &sshTestRig{srv: httpSrv, q: q, db: d, sshd: sshd, cookie: cookie, bus: bus, store: store, smgr: smgr}
+	return &sshTestRig{srv: httpSrv, q: q, db: d, sshd: sshd, cookie: cookie, bus: bus, store: store, smgr: smgr, dir: dir}
 }
 
 func (rig *sshTestRig) do(t *testing.T, method, path, body string) (int, map[string]any) {
@@ -223,6 +224,14 @@ func TestSSHProfileCRUDAndRedaction(t *testing.T) {
 		t.Fatalf("patch lost secret or name: %v", data)
 	}
 
+	// PATCH with fresh key material — the rotation path, so the audit
+	// assertions below cover both token shapes truthfully.
+	status, env = rig.do(t, "PATCH", fmt.Sprintf("/api/ssh/profiles/%d", id),
+		fmt.Sprintf(`{"key":%s}`, jsonString(testKeyPEM(t))))
+	if status != 200 {
+		t.Fatalf("rotation patch status %d: %v", status, env)
+	}
+
 	// Duplicate name: clean 400, and the failed attempt's freshly minted
 	// secret is rolled back — never orphaned garbage in the store.
 	before := len(rig.store.Refs())
@@ -248,6 +257,47 @@ func TestSSHProfileCRUDAndRedaction(t *testing.T) {
 	errData := env["error"].(map[string]any)
 	if errData["code"] != "ssh_profile_not_found" {
 		t.Fatalf("delete lookup code = %v", errData["code"])
+	}
+
+	// Gate line 5: every mutation writes its broker audit pair. Assert
+	// each kind this test exercised — create, update, delete — and that
+	// the security-relevant semantics ride the argv as bare tokens the
+	// redactor cannot eat: rotation on update, keep/drop on delete.
+	rows, err := rig.q.ListAudit(context.Background(), 200)
+	if err != nil {
+		t.Fatalf("list audit: %v", err)
+	}
+	seen := map[string]int{}
+	var metaOnlyRows, rotationRows int
+	for _, r := range rows {
+		if r.Result != "ok" {
+			continue
+		}
+		seen[r.Action]++
+		if r.Action == "ssh.profile.update" {
+			if strings.Contains(r.Argv, "metadata-only") {
+				metaOnlyRows++
+			} else if strings.Contains(r.Argv, "rotation") {
+				rotationRows++
+			} else {
+				t.Errorf("update audit argv missing rotation semantics: %s", r.Argv)
+			}
+		}
+		if r.Action == "ssh.profile.delete" {
+			if !strings.Contains(r.Argv, "keep-secrets") && !strings.Contains(r.Argv, "drop-secrets") {
+				t.Errorf("delete audit argv missing drop semantics: %s", r.Argv)
+			}
+		}
+	}
+	// Both shapes exercised above: the rename was metadata-only, the
+	// key patch a rotation — the tokens must tell them apart truthfully.
+	if metaOnlyRows == 0 || rotationRows == 0 {
+		t.Errorf("rotation token shapes incomplete: metadata-only=%d rotation=%d", metaOnlyRows, rotationRows)
+	}
+	for _, action := range []string{"ssh.profile.create", "ssh.profile.update", "ssh.profile.delete"} {
+		if seen[action] == 0 {
+			t.Errorf("no completed audit row for %s — gate line 5 fails", action)
+		}
 	}
 }
 
@@ -503,6 +553,29 @@ func TestSSHDropSecretsSharingSemantics(t *testing.T) {
 	status, env = rig.do(t, "POST", "/api/ssh/profiles", body)
 	if status != 400 {
 		t.Fatalf("dropped ref reuse status %d, want 400", status)
+	}
+
+	// The audit rows must show the drop request — a delete that dropped
+	// secrets is forensically indistinguishable from one that kept them
+	// without it (gate line 5: the mutation's irreversible half is what
+	// audit exists to remember).
+	rows, err := rig.q.ListAudit(context.Background(), 200)
+	if err != nil {
+		t.Fatalf("list audit: %v", err)
+	}
+	// Count the outcome rows — the brokered pair writes started+ok for
+	// one operation, and operations are the forensic unit.
+	dropFlagged := 0
+	for _, r := range rows {
+		if r.Action == "ssh.profile.delete" && r.Result == "ok" && strings.Contains(r.Argv, "drop-secrets") {
+			dropFlagged++
+		}
+		if r.Action == "ssh.profile.delete" && strings.Contains(r.Argv, "PRIVATE KEY") {
+			t.Fatal("delete audit argv carries key material — audit is never a leak path")
+		}
+	}
+	if dropFlagged != 2 {
+		t.Fatalf("drop-flagged delete audit operations = %d, want 2 — the mutation's irreversible half must be visible", dropFlagged)
 	}
 }
 
