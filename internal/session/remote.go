@@ -6,6 +6,8 @@ package session
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"strconv"
 	"time"
@@ -29,15 +31,20 @@ func (r *remoteTermio) Write(p []byte) (int, error) { return r.ch.Write(p) }
 func (r *remoteTermio) Resize(cols, rows int) error { return r.ch.Resize(cols, rows) }
 
 // Wait maps channel completion onto exit truth. A real exit status —
-// including nonzero — is a real exit. Anything else (transport death,
-// missing status, channel failure) is transport death: there is no
-// honest code, and the state machine must not invent one.
-func (r *remoteTermio) Wait() (int, bool) {
+// including nonzero — is a real exit. An error after a locally initiated
+// close is operator termination: x/crypto cannot distinguish that close
+// from transport failure on its own, but the channel can. Any other error
+// (transport death, missing status, channel failure) is transport death:
+// there is no honest code, and the state machine must not invent one.
+func (r *remoteTermio) Wait() (int, exitOutcome) {
 	code, err := r.ch.Wait()
 	if err != nil {
-		return 0, true // no honest exit code — ssh transport lost
+		if r.ch.CloseInitiated() {
+			return 0, exitTerminated
+		}
+		return 0, exitTransportDead // no honest exit code — ssh transport lost
 	}
-	return code, false
+	return code, exitReal
 }
 
 // Terminate is the channel close — the SSH protocol carries no reliable
@@ -80,7 +87,28 @@ func (m *Manager) spawnSSH(ctx context.Context, plan *SpawnPlan) (*ptySession, e
 	// would — there is no spawn path that skips verification (§08).
 	c, err := m.sshConn.Connect(ctx, cp)
 	if err != nil {
+		if errors.Is(err, conn.ErrConnectInvalidated) {
+			return nil, fmt.Errorf("%w: %v", ErrTargetChanged, err)
+		}
 		return nil, err
+	}
+	// The row read above authorizes the dial attempt, not execution after
+	// it. A mutation or deletion can commit while the handshake is in
+	// flight; re-read after connect and never open a channel on the
+	// pre-mutation machine. On mismatch the conn manager drop is the same
+	// invalidation the mutation path performs — this closes the race where
+	// that drop ran before the dial had registered.
+	current, err := m.q.GetSSHProfile(ctx, pid)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			m.sshConn.Drop(cp.ID)
+			return nil, fmt.Errorf("%w: ssh profile %s", ErrTargetUnknown, rec.Target.ID)
+		}
+		return nil, err
+	}
+	if !cp.EndpointEquals(current.Host, int(current.Port), current.User) {
+		m.sshConn.Drop(cp.ID)
+		return nil, fmt.Errorf("%w: ssh profile %s", ErrTargetChanged, rec.Target.ID)
 	}
 	// argv was composed at plan time — interactive spawns carry their
 	// login-shell argv there too, so this path is uniform.

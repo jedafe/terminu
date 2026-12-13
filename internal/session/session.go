@@ -45,15 +45,27 @@ const killGrace = 3 * time.Second
 // conn.Channel. Everything above this seam — ring, screen model, gate,
 // client fan-out, scrollback persistence — is target-blind (§08: the
 // attach/detach/resync contract does not depend on the transport).
+// exitOutcome is the three-way truth the lifecycle needs. SSH channel
+// close is both the operator-termination mechanism and one possible
+// symptom of transport death, so a boolean exit/transport split cannot
+// represent the operator case honestly.
+type exitOutcome int
+
+const (
+	exitReal exitOutcome = iota
+	exitTransportDead
+	exitTerminated
+)
+
 type termio interface {
 	io.ReadWriter
 	// Resize forwards terminal dimensions — SIGWINCH locally, an SSH
 	// window-change request remotely.
 	Resize(cols, rows int) error
-	// Wait blocks for process death. transportDead distinguishes a real
-	// exit (any code) from transport loss, which has no honest exit
-	// code — inventing one would lie about how the process ended.
-	Wait() (code int, transportDead bool)
+	// Wait blocks for process death. exitReal carries a real exit status
+	// (any code); exitTransportDead and exitTerminated both carry no honest
+	// exit code — inventing one would lie about how the process ended.
+	Wait() (code int, outcome exitOutcome)
 	// Terminate asks the process to end. SSH carries no usable signal
 	// mechanism, so remotely this is the channel close — the remote
 	// process dies with its PTY, and §08 documents the orphan edge.
@@ -77,13 +89,23 @@ func (l *localTermio) Resize(cols, rows int) error {
 	return pty.Setsize(l.ptmx, &pty.Winsize{Cols: uint16(cols), Rows: uint16(rows)})
 }
 
-func (l *localTermio) Wait() (int, bool) {
+func (l *localTermio) Wait() (int, exitOutcome) {
 	err := l.cmd.Wait()
 	code := 0
 	if ee := (*exec.ExitError)(nil); errors.As(err, &ee) {
 		code = ee.ExitCode()
+		if code < 0 {
+			// Go reports signal death as -1 because the kernel wait status
+			// has no numeric exit code. Operators need the conventional
+			// shell-visible signal status instead of an implementation
+			// sentinel: 128+SIGTERM/SIGHUP/SIGKILL, matching what real
+			// shells and sshd report through the remote exit-status path.
+			if ws, ok := ee.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+				code = 128 + int(ws.Signal())
+			}
+		}
 	}
-	return code, false
+	return code, exitReal
 }
 
 func (l *localTermio) Terminate() error {
@@ -497,16 +519,19 @@ func (s *ptySession) readLoop() {
 // bindingFor makes re-binding impossible — a queued gate event consumed
 // in that window can't resurrect the bound entry unwatch clears.
 func (s *ptySession) waitLoop() {
-	code, transportDead := s.tio.Wait()
+	code, outcome := s.tio.Wait()
 	s.mu.Lock()
-	s.exited, s.exitCode, s.hasCode = true, code, !transportDead
+	s.exited, s.exitCode, s.hasCode = true, code, outcome == exitReal
 	s.mu.Unlock()
 	s.close()
-	if transportDead {
+	switch outcome {
+	case exitTransportDead:
 		s.mgr.onExitTransportDead(s)
-		return
+	case exitTerminated:
+		s.mgr.onExitTerminated(s)
+	default:
+		s.mgr.onExit(s, code)
 	}
-	s.mgr.onExit(s, code)
 }
 
 // broadcast fans a frame out to every attached client. A full client

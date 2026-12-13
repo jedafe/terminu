@@ -55,6 +55,15 @@ func NewServer(t *testing.T) *Server {
 	return s
 }
 
+// HostKey exposes the public half of the fixture identity. Tests use it
+// to record endpoint-exact trust decisions when traffic is intentionally
+// proxied rather than dialed directly.
+func (s *Server) HostKey() ssh.PublicKey {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.hostKey.PublicKey()
+}
+
 // RegenHostKey swaps the server's identity — the changed-key path needs
 // a same-address server presenting a different key.
 func (s *Server) RegenHostKey(t *testing.T) {

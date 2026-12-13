@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -37,9 +38,22 @@ const (
 // says why the server said no and never echoes key material.
 var ErrAuthFailed = errors.New("ssh auth failed")
 
+// ErrAuthUnavailable classifies local pre-dial authentication setup
+// failure: the agent socket is absent, the secret store is unconfigured,
+// or referenced material cannot be resolved. That is not sshd rejecting
+// credentials — the routes must never collapse it into ssh_auth_failed
+// or an opaque internal error.
+var ErrAuthUnavailable = errors.New("ssh auth unavailable")
+
 // ErrUnreachable classifies dial/transport-establishment failure —
 // the host never spoke SSH to us at all.
 var ErrUnreachable = errors.New("target unreachable")
+
+// ErrConnectInvalidated classifies a connect operation whose endpoint or
+// lifetime changed while its dial was in flight. The transport may have
+// handshaken successfully, but returning it would resurrect a machine the
+// operator already edited away, deleted, or revoked.
+var ErrConnectInvalidated = errors.New("profile endpoint changed or dropped during connect")
 
 // Profile is everything conn needs to establish a transport. Secret
 // material is referenced, never embedded — resolution happens exactly
@@ -51,6 +65,35 @@ type Profile struct {
 	User      string
 	AuthKind  string // key | agent | password
 	SecretRef string // opaque secrets-store ref; empty for agent auth
+}
+
+// endpointIdentity is the transport identity portion of a profile: the
+// peer and account the SSH handshake authenticates to. Credential material
+// deliberately is not part of it — §08 allows credential rotation to keep
+// an already-authenticated transport alive. Changing host, port, or user
+// is different: the existing transport is no longer a connection to the
+// profile's endpoint at all and must never be reused for it.
+type endpointIdentity struct {
+	hostPort string
+	user     string
+}
+
+func identityOf(p Profile) endpointIdentity {
+	// DNS names are case-insensitive; keep the rest of the normalized
+	// known_hosts shape exact so bracketed IPv6 and non-default ports stay
+	// distinct exactly as they are on the wire.
+	return endpointIdentity{
+		hostPort: NormalizeHostPort(strings.ToLower(p.Host), p.Port),
+		user:     p.User,
+	}
+}
+
+// EndpointEquals compares only transport identity, through the same
+// normalization the manager uses. Callers that read a profile before a
+// dial use it after the dial to prove the configured endpoint did not
+// move underneath the connect operation.
+func (p Profile) EndpointEquals(host string, port int, user string) bool {
+	return identityOf(p) == identityOf(Profile{Host: host, Port: port, User: user})
 }
 
 // Config carries the catalog-registered knobs.
@@ -70,13 +113,14 @@ type Manager struct {
 	onState func(profileID string, state ConnState, reason string)
 }
 
-// connEntry is the per-profile slot. ch is non-nil only in connected
+// connEntry is the per-profile slot. conn is non-nil only in connected
 // state; dialing deduplicates concurrent Connect callers.
 type connEntry struct {
-	state   ConnState
-	reason  string
-	conn    *Conn
-	dialing chan struct{} // non-nil while a dial is in flight
+	state    ConnState
+	reason   string
+	conn     *Conn
+	identity endpointIdentity
+	dialing  chan struct{} // non-nil while a dial is in flight
 }
 
 // NewManager wires the transport manager. onState may be nil; when set
@@ -87,16 +131,40 @@ func NewManager(store *secrets.Store, trust *TrustStore, cfg Config, onState fun
 }
 
 // Connect returns the live connection for the profile, dialing lazily on
-// first use. A previous failure does not poison the profile — the next
+// first use. Reuse is bound to the endpoint identity, not merely the
+// profile id: changing host, port, or user invalidates the old transport
+// because that pipe is no longer a connection to the endpoint the profile
+// now names. A previous failure does not poison the profile — the next
 // Connect retries from disconnected, honestly surfacing the new error.
 // Trust and auth errors are returned typed for the routes layer to map.
 func (m *Manager) Connect(ctx context.Context, p Profile) (*Conn, error) {
+	identity := identityOf(p)
+	var dialEntry *connEntry
 	for {
 		m.mu.Lock()
 		e, ok := m.conns[p.ID]
 		if !ok {
-			e = &connEntry{state: StateDisconnected}
+			e = &connEntry{state: StateDisconnected, identity: identity}
 			m.conns[p.ID] = e
+		}
+		if e.identity != identity {
+			// Endpoint mutation is transport invalidation. Evict the slot
+			// before closing so the old connection's death watcher cannot
+			// write a misleading failed state over the new endpoint, and so
+			// a dial finishing late cannot resurrect the old identity.
+			delete(m.conns, p.ID)
+			stale := e
+			staleConn, staleState := stale.conn, stale.state
+			e = &connEntry{state: StateDisconnected, identity: identity}
+			m.conns[p.ID] = e
+			m.mu.Unlock()
+			if staleConn != nil {
+				staleConn.close()
+			}
+			if staleState == StateConnecting || staleState == StateConnected {
+				m.emit(p.ID, StateDisconnected, "")
+			}
+			continue
 		}
 		if e.state == StateConnected && e.conn != nil && e.conn.alive() {
 			c := e.conn
@@ -104,12 +172,22 @@ func (m *Manager) Connect(ctx context.Context, p Profile) (*Conn, error) {
 			return c, nil
 		}
 		if e.dialing != nil {
-			// Another caller owns the dial — wait for it, then re-evaluate
-			// from the top: shared success or shared honest failure.
+			// Another caller owns the dial for this same endpoint — wait
+			// for it. The waiter belongs to that entry's generation: if a
+			// drop or endpoint mutation replaced it in the meantime, this
+			// stale operation must end rather than create a fresh entry for
+			// the old endpoint snapshot and resurrect the invalidated machine.
 			wait := e.dialing
+			owner := e
 			m.mu.Unlock()
 			select {
 			case <-wait:
+				m.mu.Lock()
+				current := m.conns[p.ID]
+				m.mu.Unlock()
+				if current != owner {
+					return nil, ErrConnectInvalidated
+				}
 				continue
 			case <-ctx.Done():
 				return nil, ctx.Err()
@@ -119,17 +197,21 @@ func (m *Manager) Connect(ctx context.Context, p Profile) (*Conn, error) {
 		e.reason = ""
 		e.conn = nil
 		e.dialing = make(chan struct{})
+		dialEntry = e
 		m.mu.Unlock()
 		m.emit(p.ID, StateConnecting, "")
 		break
 	}
 	c, reason, err := m.dial(ctx, p)
 	m.mu.Lock()
+	close(dialEntry.dialing)
+	dialEntry.dialing = nil
 	e, stillTracked := m.conns[p.ID]
-	if !stillTracked {
-		// Drop raced the dial: the profile's slot is gone, so this conn
-		// belongs to nobody. Close it rather than resurrecting a dropped
-		// connection — the same never-revive rule as transport death.
+	if !stillTracked || e != dialEntry {
+		// Drop or endpoint mutation raced the dial: this conn belongs to a
+		// transport identity the profile no longer occupies. Close it rather
+		// than resurrecting the stale endpoint — the same never-revive rule
+		// as transport death.
 		m.mu.Unlock()
 		if c != nil {
 			c.client.Close()
@@ -137,10 +219,8 @@ func (m *Manager) Connect(ctx context.Context, p Profile) (*Conn, error) {
 		if err != nil {
 			return nil, err
 		}
-		return nil, errors.New("profile dropped during connect")
+		return nil, ErrConnectInvalidated
 	}
-	close(e.dialing)
-	e.dialing = nil
 	if err != nil {
 		e.state = StateFailed
 		e.reason = reason
@@ -183,6 +263,48 @@ func (m *Manager) Drop(profileID string) {
 	}
 }
 
+// DropEndpoint tears down every live or in-flight transport bound to the
+// exact normalized host+port endpoint and returns the affected profile ids.
+// Trust revocation uses this manager-side identity match rather than a
+// database profile enumeration: a connect that began before revocation is
+// already represented here, while one that begins afterwards must pass the
+// post-revocation trust verifier. User is deliberately not part of the
+// match — host-key trust vouches for the machine endpoint, not one account
+// on it. Failed/disconnected entries keep their existing state because they
+// own no transport for revocation to impugn.
+func (m *Manager) DropEndpoint(hostPort string) []string {
+	hostPort = strings.ToLower(NormalizeHostPortString(hostPort))
+	type victim struct {
+		id   string
+		conn *Conn
+	}
+	victims := []victim{}
+	m.mu.Lock()
+	for id, e := range m.conns {
+		if e.identity.hostPort != hostPort {
+			continue
+		}
+		if e.state != StateConnecting && e.state != StateConnected {
+			continue
+		}
+		delete(m.conns, id)
+		victims = append(victims, victim{id: id, conn: e.conn})
+	}
+	m.mu.Unlock()
+	ids := make([]string, 0, len(victims))
+	for _, v := range victims {
+		ids = append(ids, v.id)
+		if v.conn != nil {
+			v.conn.close()
+		}
+	}
+	for _, v := range victims {
+		m.emit(v.id, StateDisconnected, "")
+	}
+	sort.Strings(ids)
+	return ids
+}
+
 // Secrets exposes the store for profile-mutation paths — write/replace/
 // explicit-drop are store operations; resolution stays inside dial.
 func (m *Manager) Secrets() *secrets.Store { return m.secrets }
@@ -206,7 +328,7 @@ func (m *Manager) dial(ctx context.Context, p Profile) (*Conn, string, error) {
 		defer cleanup()
 	}
 	if err != nil {
-		return nil, "secrets", err
+		return nil, "auth_unavailable", fmt.Errorf("%w: %v", ErrAuthUnavailable, err)
 	}
 	cfg := &ssh.ClientConfig{
 		User:            p.User,

@@ -2,16 +2,16 @@
 // .teos/sections/08-infrastructure-view.md — host verification.
 // The trust lifecycle surface: entries are inspectable and revocable.
 // Revocation impugns the peer's identity — unlike credential rotation,
-// which says nothing about identity — so live transports to the host
-// drop with it: keeping a pipe to a host the operator no longer
-// vouches for would be the lie. The loss of running channels on that
-// host is the honest cost of what revocation means.
+// which says nothing about identity — so live transports to the exact
+// host+port endpoint drop with it: keeping a pipe to an endpoint the
+// operator no longer vouches for would be the lie. The loss of running
+// channels on that endpoint is the honest cost of what revocation means.
 package server
 
 import (
 	"errors"
-	"fmt"
 	"net/http"
+	"strconv"
 
 	"github.com/jedafe/terminu/internal/broker"
 	"github.com/jedafe/terminu/internal/conn"
@@ -39,10 +39,11 @@ func (s *Server) listSSHTrust(w http.ResponseWriter, r *http.Request) {
 }
 
 // revokeSSHTrust answers DELETE /api/ssh/trust/{hostPort}: remove every
-// plain entry for the host and drop the live transports of every
-// profile pointing at it. Unknown hosts are an honest 404 — a silent
-// success would let the operator believe a host forgotten that the
-// store never knew, which is a different machine state entirely.
+// plain entry for the exact normalized endpoint and drop every live or
+// in-flight transport bound to it. Unknown endpoints are an
+// honest 404 — a silent success would let the operator believe an
+// endpoint forgotten that the store never knew, which is a different
+// machine state entirely.
 func (s *Server) revokeSSHTrust(w http.ResponseWriter, r *http.Request) {
 	if s.sshUnwired(w) {
 		return
@@ -71,9 +72,11 @@ func (s *Server) revokeSSHTrust(w http.ResponseWriter, r *http.Request) {
 	removed := 0
 	dropped := []string{}
 	err = s.br.Execute(r.Context(), op, func() error {
-		// Fallible reads BEFORE the irreversible write: an enumeration
-		// failure must leave the trust store untouched, never a
-		// half-executed revocation the audit row calls an error.
+		// Fallible profile read BEFORE the irreversible write: an enumeration
+		// failure must leave the trust store untouched. The read is for the
+		// human-readable response only — actual invalidation uses the conn
+		// manager's live endpoint identities, so a connect racing revocation
+		// cannot slip through a stale profile snapshot.
 		rows, err := s.q.ListSSHProfiles(r.Context())
 		if err != nil {
 			return err
@@ -86,19 +89,26 @@ func (s *Server) revokeSSHTrust(w http.ResponseWriter, r *http.Request) {
 			return errHostNotTrusted
 		}
 		removed = n
-		// Every profile resolving to this host loses its live transport
-		// with the trust that vouched for it. Profiles are few and the
-		// mapping is derivable only here — host-keyed trust meets
-		// profile-keyed transports. Drop is infallible by signature —
-		// the ordering leaves no partial-failure window.
+		ids := s.sshConn.DropEndpoint(hostPort)
+		byID := map[string]bool{}
+		for _, id := range ids {
+			byID[id] = true
+		}
+		named := map[string]bool{}
 		for _, row := range rows {
-			if conn.NormalizeHostPort(row.Host, int(row.Port)) != hostPort {
-				continue
-			}
-			state, _ := s.sshConn.State(fmt.Sprintf("%d", row.ID))
-			if state == conn.StateConnected || state == conn.StateConnecting {
-				s.sshConn.Drop(fmt.Sprintf("%d", row.ID))
+			id := strconv.FormatInt(row.ID, 10)
+			if byID[id] {
 				dropped = append(dropped, row.Name)
+				named[id] = true
+			}
+		}
+		// A profile created after the pre-write enumeration can still have
+		// had a pre-revocation connect in flight; DropEndpoint correctly
+		// catches it by transport identity. Do not erase that drop from the
+		// response merely because the name snapshot predates the profile.
+		for _, id := range ids {
+			if !named[id] {
+				dropped = append(dropped, "profile:"+id)
 			}
 		}
 		return nil

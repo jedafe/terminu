@@ -28,10 +28,14 @@ chmod +x terminu-server-linux-amd64
 
 ## Required boot configuration
 
-Three values bootstrap a fresh deployment:
+A fresh deployment needs the session/admin bootstrap values below. Configure
+`TU_SECRETS_KEY` at the same time in practice: native SSH key/password
+profiles cannot be saved or used without it, and existing encrypted secrets
+make boot fail if the key is absent or wrong.
 
 ```sh
 TU_SESSION_SECRET=<long random string>
+TU_SECRETS_KEY=<different long random string>
 TU_ADMIN_USER=<admin name>
 TU_ADMIN_PASSWORD=<first-boot password>
 ```
@@ -49,6 +53,19 @@ openssl rand -base64 32
 
 Store it durably in the deployment's environment file. Treat it as stable
 operational state: changing it invalidates existing login sessions.
+
+Generate `TU_SECRETS_KEY` separately — do not reuse the session secret:
+
+```sh
+openssl rand -base64 32
+```
+
+`TU_SECRETS_KEY` seals the encrypted secret store used by SSH private-key
+and password profiles. It is stable operational state too: without it those
+credential types cannot be saved or used, and a wrong key is a boot failure
+rather than silent secret loss. Keep it in your secret manager independently
+of the data-directory backup. Rotation uses `TU_SECRETS_KEY_ROTATE_FROM` as
+documented in [environment.md](environment.md).
 
 The complete configuration surface is in [environment.md](environment.md).
 
@@ -94,6 +111,7 @@ install -m 0755 terminu-server-linux-amd64 ~/.local/bin/terminu-server
 mkdir -p ~/.local/share/terminu
 
 TU_SESSION_SECRET="$(openssl rand -base64 32)" \
+TU_SECRETS_KEY="$(openssl rand -base64 32)" \
 TU_ADMIN_USER=me \
 TU_ADMIN_PASSWORD='choose-a-strong-first-boot-password' \
 TU_DATA_DIR="$HOME/.local/share/terminu" \
@@ -134,6 +152,7 @@ Create `/home/terminu/terminu.env`, mode `0600`, owner `terminu:terminu`:
 
 ```sh
 TU_SESSION_SECRET=<long random string>
+TU_SECRETS_KEY=<different long random string>
 TU_ADMIN_USER=<admin name>
 TU_ADMIN_PASSWORD=<first-boot password>
 TU_DATA_DIR=/home/terminu/data
@@ -219,6 +238,7 @@ docker run -d --name terminu \
   -p 127.0.0.1:7700:7700 \
   -v terminu-data:/data \
   -e TU_SESSION_SECRET='<long random string>' \
+  -e TU_SECRETS_KEY='<different long random string>' \
   -e TU_ADMIN_USER='<admin name>' \
   -e TU_ADMIN_PASSWORD='<first-boot password>' \
   ghcr.io/jedafe/terminu:latest
@@ -245,6 +265,7 @@ docker run -d --name terminu \
   -p 127.0.0.1:7700:7700 \
   -v terminu-data:/data \
   -e TU_SESSION_SECRET='<long random string>' \
+  -e TU_SECRETS_KEY='<different long random string>' \
   -e TU_ADMIN_USER='<admin name>' \
   -e TU_ADMIN_PASSWORD='<first-boot password>' \
   -e TU_LOCAL_TARGET_MODE=nsenter \
@@ -257,11 +278,52 @@ container packaging is a hard requirement.
 
 ## Reaching another machine
 
-v1 has no separate SSH-target control plane. Run Terminu on the machine it
-manages, or use ordinary `ssh` inside a terminal session. A launch profile
-whose argv is `["ssh", "-i", "/path/key", "user@host"]` makes a saved
-one-tap remote session. Detection on the far side is generic-tier because
-the local foreground process is `ssh`.
+Terminu has a native SSH-target control plane. Save a target as an SSH
+profile in the UI, complete the first-connection fingerprint decision, and
+then spawn shells or launch profiles at `ssh:<profile>`. Host verification
+is trust-on-first-use with no insecure-off switch: a changed host key stays
+a hard failure until you verify and explicitly re-trust it. Trusted entries
+can be inspected and revoked through the SSH trust API; revocation drops
+live transports to that exact host+port.
+
+Supported auth methods are:
+
+- `agent` — uses the daemon host's `SSH_AUTH_SOCK`. This works well for a
+  host/systemd placement where you deliberately run an agent for the
+  service account and pass its socket path in the environment. Containers
+  normally have no agent socket; mounting one in is an explicit security
+  decision because every Terminu operator who can use the profile can ask
+  that agent to authenticate. If the socket is absent, connect/spawn fails
+  with the actionable `ssh_auth_unavailable` error rather than a generic
+  internal error.
+- `key` — an unencrypted PEM/OpenSSH private key sealed in Terminu's
+  secret store. Passphrase-protected keys are not supported; use agent auth
+  for that workflow.
+- `password` — a password sealed in the same secret store.
+
+`key` and `password` profiles require `TU_SECRETS_KEY` to be configured.
+Secret material is write-only through the API, never returned in profile
+responses, and never written to audit rows.
+
+One SSH connection per profile multiplexes its session channels. Editing
+the profile name, shell, or credential binding does not by itself impugn
+an already-authenticated transport. Editing `host`, `port`, or `user` is
+different: it changes endpoint identity, closes the old transport, and
+requires the edited endpoint to pass its own trust gate before use.
+
+Remote lifecycle is deliberately honest. Client reconnects resync terminal
+output, but a dead SSH transport does not reconnect-and-respawn the remote
+process: its sessions become `error` with `ssh transport lost`. Deliberate
+operator termination is instead recorded as `ended` with evidence
+`terminated by operator`; if sshd truthfully reports the remote signal
+status it is preserved, otherwise no exit code is invented.
+
+Ordinary `ssh` inside a terminal session remains useful for ad hoc cases.
+A launch profile whose argv is `["ssh", "-i", "/path/key", "user@host"]`
+makes that form one-tap, but detection on the far side is generic-tier
+because the local foreground process is the ssh client. Native SSH targets
+are the path that participates in Terminu's profile trust, multiplexing,
+remote scrape, and lifecycle semantics.
 
 ## Upgrades, restarts, and backups
 
@@ -284,8 +346,10 @@ systemctl start terminu                 # or: docker start terminu
 ```
 
 `TU_DATA_DIR` contains `terminu.db` (SQLite WAL), scrollback, fixtures,
-and other local state. Do not copy a live database directory as your only
-backup mechanism.
+`known_hosts`, the encrypted `secrets.json`, and other local state. Do not
+copy a live database directory as your only backup mechanism. The secret
+store backup is useless without `TU_SECRETS_KEY`; retain that key in your
+secret manager with the same recovery discipline as the data itself.
 
 ## Audit log access
 
@@ -332,4 +396,6 @@ operations; its integrity is part of the security model.
 | Every client is rate-limited together | configure `TU_TRUSTED_PROXY` for the proxy address |
 | Host-mode spawn fails | `TU_HOST_USER`, sudoers, `sudo -n`, target-home traversal; run `scripts/ci/host-placement-smoke.sh` |
 | Container cannot see host files | expected in container mode; use host placement or explicit nsenter |
+| SSH connect/spawn returns `ssh_auth_unavailable` | configure `TU_SECRETS_KEY` for key/password auth, or provide a valid `SSH_AUTH_SOCK` for agent auth |
+| SSH host key changed | verify the new fingerprint out-of-band, then explicitly re-trust; never bypass the gate |
 | Shell is not the one expected | set `TU_DEFAULT_SHELL` explicitly |

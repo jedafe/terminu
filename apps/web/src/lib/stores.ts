@@ -97,6 +97,19 @@ export async function refreshSSHProfiles() {
 	}
 }
 
+// applySSHConnectionEvent merges a catalogued wire delta into the REST
+// snapshot. /ws/events has no replay, so the snapshot remains the
+// authority after reconnects and sequence gaps; events keep the open
+// client live without turning connectivity into a poll loop.
+export function applySSHConnectionEvent(profileID: string | number | undefined, state?: string, reason?: string) {
+	const id = typeof profileID === 'number' ? profileID : Number(profileID);
+	if (!Number.isInteger(id) || id < 1) return;
+	if (state !== 'disconnected' && state !== 'connecting' && state !== 'connected' && state !== 'failed') return;
+	sshProfiles.update((rows) =>
+		rows.map((p) => (p.id === id ? { ...p, conn_state: state, conn_reason: reason ?? '' } : p))
+	);
+}
+
 // The host-trust prompt is global modal state: any path that spawns,
 // launches, or connect-tests can hit a trust 409, and every one of
 // them funnels here rather than reimplementing the decision. retry is
@@ -609,6 +622,11 @@ export function wireEvents() {
 			});
 			return; // state change alone doesn't need a session refetch
 		}
+		if (e.type === 'ssh.connection') {
+			const ev = e as { profile_id?: string | number; state?: string; reason?: string };
+			applySSHConnectionEvent(ev.profile_id, ev.state, ev.reason);
+			return; // transport deltas update the profile snapshot in place
+		}
 		if (e.type === 'alert') {
 			void refreshAlerts();
 			return; // alert frames don't change the session rows
@@ -639,6 +657,7 @@ export function wireEvents() {
 			void refreshSessions().catch(() => {});
 			void refreshAgents().catch(() => {});
 			void refreshAlerts().catch(() => {});
+			void refreshSSHProfiles().catch(() => {});
 		}
 	);
 }

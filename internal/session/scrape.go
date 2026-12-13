@@ -162,6 +162,18 @@ func (s *scraper) scrape(ctx context.Context, profileID int64, ps *profileScrape
 	if err != nil {
 		return // transport down — sessions are dying honestly anyway
 	}
+	// Like spawn, the scrape must not cross a mutation/deletion boundary
+	// on the pre-mutation machine. The probe is daemon-originated, but it
+	// is still bytes executed at the endpoint and obeys the same race rule.
+	current, err := s.mgr.q.GetSSHProfile(ctx, profileID)
+	if err != nil {
+		s.mgr.sshConn.Drop(cp.ID)
+		return
+	}
+	if !cp.EndpointEquals(current.Host, int(current.Port), current.User) {
+		s.mgr.sshConn.Drop(cp.ID)
+		return
+	}
 	// Snapshot the channel set once per cycle: the table and the
 	// descriptors must be contemporary with each other or correlation
 	// compares different moments in time.

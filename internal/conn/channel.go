@@ -239,9 +239,10 @@ type Channel struct {
 	stdout io.Reader
 	conn   *Conn
 
-	mu     sync.Mutex
-	done   chan struct{}
-	result waitResult
+	mu             sync.Mutex
+	done           chan struct{}
+	result         waitResult
+	closeInitiated bool // local Close — deliberately terminated, not transport loss
 }
 
 type waitResult struct {
@@ -441,7 +442,23 @@ func (ch *Channel) Exited() bool {
 }
 
 // Close terminates the channel — the remote process receives the
-// channel's teardown exactly as a local PTY kill would deliver it.
+// channel's teardown exactly as a local PTY kill would deliver it. The
+// channel remembers that the close was initiated locally: x/crypto cannot
+// distinguish that outcome from a transport failure after the fact, but
+// the session lifecycle must never report an operator kill as network
+// death.
 func (ch *Channel) Close() error {
+	ch.mu.Lock()
+	ch.closeInitiated = true
+	ch.mu.Unlock()
 	return ch.sess.Close()
+}
+
+// CloseInitiated reports whether teardown began through this client's
+// Close — the operator-termination path — rather than the remote peer or
+// transport failing underneath the channel.
+func (ch *Channel) CloseInitiated() bool {
+	ch.mu.Lock()
+	defer ch.mu.Unlock()
+	return ch.closeInitiated
 }

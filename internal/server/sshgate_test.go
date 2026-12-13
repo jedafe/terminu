@@ -71,11 +71,8 @@ func TestSSHGateKeyAuthTrustAndConnect(t *testing.T) {
 	}
 	detail := errObj["detail"].(map[string]any)
 
-	// Explicit trust with the full three-field verification claim.
-	trustBody := fmt.Sprintf(`{"key_type":%s,"fingerprint":%s,"key":%s}`,
-		jsonString(detail["key_type"].(string)),
-		jsonString(detail["fingerprint"].(string)),
-		jsonString(detail["key"].(string)))
+	// Explicit trust with the full endpoint-exact verification claim.
+	trustBody := sshTrustBodyFromDetail(detail)
 	status, env = rig.do(t, "POST", fmt.Sprintf("/api/ssh/profiles/%d/trust", id), trustBody)
 	if status != 200 {
 		t.Fatalf("trust %d: %v", status, env)
@@ -178,10 +175,7 @@ func TestSSHSecretsNeverLandInTablesOrLogs(t *testing.T) {
 		status, env = rig.do(t, "POST", fmt.Sprintf("/api/ssh/profiles/%d/connect", id), "")
 		if status == 409 {
 			detail := env["error"].(map[string]any)["detail"].(map[string]any)
-			trustBody := fmt.Sprintf(`{"key_type":%s,"fingerprint":%s,"key":%s}`,
-				jsonString(detail["key_type"].(string)),
-				jsonString(detail["fingerprint"].(string)),
-				jsonString(detail["key"].(string)))
+			trustBody := sshTrustBodyFromDetail(detail)
 			status, env = rig.do(t, "POST", fmt.Sprintf("/api/ssh/profiles/%d/trust", id), trustBody)
 			if status != 200 {
 				t.Fatalf("trust %d: %v", status, env)
@@ -326,10 +320,7 @@ func TestSSHTrustRevocationLifecycle(t *testing.T) {
 		t.Fatalf("untrusted connect = %d, want 409", status)
 	}
 	detail := env["error"].(map[string]any)["detail"].(map[string]any)
-	trustBody := fmt.Sprintf(`{"key_type":%s,"fingerprint":%s,"key":%s}`,
-		jsonString(detail["key_type"].(string)),
-		jsonString(detail["fingerprint"].(string)),
-		jsonString(detail["key"].(string)))
+	trustBody := sshTrustBodyFromDetail(detail)
 	status, _ = rig.do(t, "POST", fmt.Sprintf("/api/ssh/profiles/%d/trust", id), trustBody)
 	if status != 200 {
 		t.Fatalf("trust = %d", status)

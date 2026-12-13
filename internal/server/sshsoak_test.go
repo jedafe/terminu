@@ -42,6 +42,25 @@ func stateLogEvidence(t *testing.T, rig *sshTestRig, sessionID string) string {
 	return ""
 }
 
+// waitStateLogEvidence polls for terminal evidence. The row update and the
+// append-only evidence write are deliberately separate queries in the exit
+// paths, so a test that polls the row can observe terminal state inside the
+// millisecond gap before the log insert. The evidence follows; waiting for
+// it tests the product contract without turning that ordering into a race.
+func waitStateLogEvidence(t *testing.T, rig *sshTestRig, sessionID, want string) string {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	ev := ""
+	for time.Now().Before(deadline) {
+		ev = stateLogEvidence(t, rig, sessionID)
+		if ev == want {
+			return ev
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	return ev
+}
+
 // spawnArgvSession launches one argv through the uniform path — a launch
 // profile carrying the argv, launched at the ssh target. Direct spawns
 // reject argv by design (6.04); the launch route is the operator's argv
@@ -175,10 +194,7 @@ func TestSSHAuthFailureHonest(t *testing.T) {
 		t.Fatalf("first connect status %d, want 409", status)
 	}
 	detail := env["error"].(map[string]any)["detail"].(map[string]any)
-	trustBody := fmt.Sprintf(`{"key_type":%s,"fingerprint":%s,"key":%s}`,
-		jsonString(detail["key_type"].(string)),
-		jsonString(detail["fingerprint"].(string)),
-		jsonString(detail["key"].(string)))
+	trustBody := sshTrustBodyFromDetail(detail)
 	status, _ = rig.do(t, "POST", fmt.Sprintf("/api/ssh/profiles/%d/trust", id), trustBody)
 	if status != 200 {
 		t.Fatalf("trust status %d", status)

@@ -1,8 +1,8 @@
 // Ref: .teos/sections/08-infrastructure-view.md — the TOFU decision surface.
 // The modal is the only path a host key enters the store through the UI:
 // its accept must send the full verification claim (key + fingerprint +
-// key_type — partial claims are server-rejected by design) and the retry
-// must fire only after acceptance, never on decline.
+// key_type + endpoint host_port — partial claims are server-rejected by
+// design), and the retry must fire only after acceptance, never on decline.
 import { fireEvent, render, screen } from '@testing-library/svelte';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { get } from 'svelte/store';
@@ -62,7 +62,8 @@ describe('TrustPrompt', () => {
 		expect(body).toEqual({
 			key: detail.key,
 			fingerprint: detail.fingerprint,
-			key_type: detail.key_type
+			key_type: detail.key_type,
+			host_port: detail.host_port
 		});
 		expect(get(trustPrompt)).toBeNull();
 	});

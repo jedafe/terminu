@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -70,6 +71,82 @@ func newHarness(t *testing.T) (*Manager, *secrets.Store, *conntest.Server, *even
 	srv.Start(t)
 	t.Cleanup(srv.Close)
 	return mgr, store, srv, rec
+}
+
+// pausingProxy accepts TCP immediately but withholds the backend byte
+// plane until opened. That makes dial completion deterministic in tests:
+// a handshake can be parked while the profile endpoint mutates, then
+// released to prove the stale dial cannot resurrect or corrupt the new
+// endpoint's slot.
+type pausingProxy struct {
+	ln       net.Listener
+	backend  string
+	release  chan struct{}
+	accepted chan struct{}
+	once     sync.Once
+}
+
+func startPausingProxy(t *testing.T, backend string) *pausingProxy {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("proxy listen: %v", err)
+	}
+	p := &pausingProxy{
+		ln: ln, backend: backend,
+		release: make(chan struct{}), accepted: make(chan struct{}, 8),
+	}
+	go p.acceptLoop()
+	t.Cleanup(func() {
+		p.open()
+		_ = ln.Close()
+	})
+	return p
+}
+
+func (p *pausingProxy) acceptLoop() {
+	for {
+		c, err := p.ln.Accept()
+		if err != nil {
+			return
+		}
+		p.accepted <- struct{}{}
+		go p.pipeAfterRelease(c)
+	}
+}
+
+func (p *pausingProxy) pipeAfterRelease(c net.Conn) {
+	<-p.release
+	up, err := net.DialTimeout("tcp", p.backend, 2*time.Second)
+	if err != nil {
+		_ = c.Close()
+		return
+	}
+	go func() {
+		_, _ = io.Copy(up, c)
+		_ = up.Close()
+	}()
+	_, _ = io.Copy(c, up)
+	_ = c.Close()
+	_ = up.Close()
+}
+
+func (p *pausingProxy) open() { p.once.Do(func() { close(p.release) }) }
+
+func (p *pausingProxy) addr() (string, int) {
+	host, portText, _ := net.SplitHostPort(p.ln.Addr().String())
+	var port int
+	_, _ = fmt.Sscanf(portText, "%d", &port)
+	return host, port
+}
+
+func awaitProxyAccept(t *testing.T, p *pausingProxy, what string) {
+	t.Helper()
+	select {
+	case <-p.accepted:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for %s proxy connection", what)
+	}
 }
 
 func passwordProfile(t *testing.T, store *secrets.Store, srv *conntest.Server, password string) Profile {
@@ -325,8 +402,7 @@ func trustServerKey(t *testing.T, mgr *Manager, srv *conntest.Server, p Profile)
 	if err != nil {
 		t.Fatal(err)
 	}
-	host, port := srv.Addr()
-	if err := mgr.trust.Trust(NormalizeHostPort(host, port), parsed, false); err != nil {
+	if err := mgr.trust.Trust(NormalizeHostPort(p.Host, p.Port), parsed, false); err != nil {
 		t.Fatalf("trust: %v", err)
 	}
 }
@@ -510,4 +586,272 @@ func generateHostKey(t *testing.T) ssh.PublicKey {
 		t.Fatal(err)
 	}
 	return pub
+}
+
+func TestEndpointMutationCannotReuseTransport(t *testing.T) {
+	mgr, store, srv, rec := newHarness(t)
+	srv.SetPassword("pw")
+	p := passwordProfile(t, store, srv, "pw")
+	trustServerKey(t, mgr, srv, p)
+	first, err := mgr.Connect(context.Background(), p)
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+
+	// The account is part of transport identity even when host and port are
+	// unchanged: an existing pipe authenticated as one user is not a pipe to
+	// another user's endpoint. Credential rotation deliberately is different —
+	// it changes future auth, not the identity this transport already has.
+	mutated := p
+	mutated.User = "other-operator"
+	second, err := mgr.Connect(context.Background(), mutated)
+	if err != nil {
+		t.Fatalf("connect mutated user: %v", err)
+	}
+	if second == first {
+		t.Fatal("endpoint mutation reused the old multiplexed transport")
+	}
+	if first.alive() {
+		t.Fatal("old endpoint transport survived mutation")
+	}
+	if !rec.contains("p1:disconnected") {
+		t.Fatal("endpoint invalidation did not emit the documented disconnected transition")
+	}
+}
+
+func TestAgentAuthUnavailableClassification(t *testing.T) {
+	mgr, _, _, _ := newHarness(t)
+	t.Setenv("SSH_AUTH_SOCK", "")
+	p := Profile{ID: "agentless", Host: "127.0.0.1", Port: 22, User: "operator", AuthKind: "agent"}
+	_, err := mgr.Connect(context.Background(), p)
+	if !errors.Is(err, ErrAuthUnavailable) {
+		t.Fatalf("agent without SSH_AUTH_SOCK = %v, want ErrAuthUnavailable", err)
+	}
+	if errors.Is(err, ErrAuthFailed) {
+		t.Fatal("local missing agent misclassified as remote credential rejection")
+	}
+	state, reason := mgr.State(p.ID)
+	if state != StateFailed || reason != "auth_unavailable" {
+		t.Fatalf("state = %s/%s, want failed/auth_unavailable", state, reason)
+	}
+}
+
+// doneProbeCtx observes when Connect reaches its waiter select. That makes
+// the dropped-dial waiter race deterministic: without this probe there is
+// no outward difference between "waiting on the in-flight dial" and a
+// goroutine that has simply not been scheduled yet.
+type doneProbeCtx struct {
+	context.Context
+	seen chan struct{}
+	once sync.Once
+}
+
+func (c *doneProbeCtx) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.seen) })
+	return c.Context.Done()
+}
+
+// TestConnectWaiterCannotResurrectDroppedProfile pins the generation rule
+// for shared dials: a waiter that joined the dropped dial belongs to that
+// invalidated generation and must fail, not recreate the old endpoint.
+func TestConnectWaiterCannotResurrectDroppedProfile(t *testing.T) {
+	mgr, store, srv, _ := newHarness(t)
+	srv.SetPassword("pw")
+	backendHost, backendPort := srv.Addr()
+	proxy := startPausingProxy(t, net.JoinHostPort(backendHost, fmt.Sprint(backendPort)))
+
+	p := passwordProfile(t, store, srv, "pw")
+	p.Host, p.Port = proxy.addr()
+	if err := mgr.trust.Trust(NormalizeHostPort(p.Host, p.Port), srv.HostKey(), false); err != nil {
+		t.Fatalf("trust proxy endpoint: %v", err)
+	}
+
+	firstErr := make(chan error, 1)
+	go func() {
+		_, err := mgr.Connect(context.Background(), p)
+		firstErr <- err
+	}()
+	awaitProxyAccept(t, proxy, "first dropped-profile")
+
+	probe := &doneProbeCtx{Context: context.Background(), seen: make(chan struct{})}
+	secondErr := make(chan error, 1)
+	go func() {
+		_, err := mgr.Connect(probe, p)
+		secondErr <- err
+	}()
+	select {
+	case <-probe.seen:
+	case <-time.After(2 * time.Second):
+		t.Fatal("second connect never reached the shared-dial wait")
+	}
+
+	// The waiter belongs to the dropped generation. It must not wake up,
+	// observe an empty manager slot, and dial the invalidated endpoint anew.
+	mgr.Drop(p.ID)
+	proxy.open()
+
+	for name, ch := range map[string]chan error{"owner": firstErr, "waiter": secondErr} {
+		select {
+		case err := <-ch:
+			if !errors.Is(err, ErrConnectInvalidated) {
+				t.Fatalf("%s connect error = %v, want connect-invalidated", name, err)
+			}
+		case <-time.After(4 * time.Second):
+			t.Fatalf("%s connect never finished", name)
+		}
+	}
+	if state, _ := mgr.State(p.ID); state != StateDisconnected {
+		t.Fatalf("post-drop state = %s, want disconnected", state)
+	}
+}
+
+// TestEndpointMutationDuringDialCannotResurrectStaleTransport is the
+// concurrency half of endpoint binding: a dial that began for the old
+// endpoint must fail closed when the profile mutates underneath it, must
+// not close the replacement dial's wait channel, and must never overwrite
+// the new endpoint identity even if it completes later.
+
+func TestEndpointMutationDuringDialCannotResurrectStaleTransport(t *testing.T) {
+	mgr, store, srv, _ := newHarness(t)
+	srv.SetPassword("pw")
+	backendHost, backendPort := srv.Addr()
+	proxy := startPausingProxy(t, net.JoinHostPort(backendHost, fmt.Sprint(backendPort)))
+
+	p := passwordProfile(t, store, srv, "pw")
+	p.Host, p.Port = proxy.addr()
+	if err := mgr.trust.Trust(NormalizeHostPort(p.Host, p.Port), srv.HostKey(), false); err != nil {
+		t.Fatalf("trust proxy endpoint: %v", err)
+	}
+
+	firstErr := make(chan error, 1)
+	go func() {
+		_, err := mgr.Connect(context.Background(), p)
+		firstErr <- err
+	}()
+	awaitProxyAccept(t, proxy, "stale-endpoint")
+
+	mutated := p
+	mutated.User = "other-operator"
+	type connectResult struct {
+		conn *Conn
+		err  error
+	}
+	secondResult := make(chan connectResult, 1)
+	go func() {
+		c, err := mgr.Connect(context.Background(), mutated)
+		secondResult <- connectResult{conn: c, err: err}
+	}()
+	awaitProxyAccept(t, proxy, "replacement-endpoint")
+	proxy.open()
+
+	select {
+	case err := <-firstErr:
+		if err == nil || !strings.Contains(err.Error(), "endpoint changed or dropped") {
+			t.Fatalf("stale dial error = %v, want endpoint changed/dropped failure", err)
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("stale dial never finished")
+	}
+	select {
+	case got := <-secondResult:
+		if got.err != nil {
+			t.Fatalf("replacement dial: %v", got.err)
+		}
+		if got.conn == nil || !got.conn.alive() {
+			t.Fatal("replacement dial did not produce a live connection")
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("replacement dial never finished — stale completion corrupted its slot")
+	}
+	state, reason := mgr.State(p.ID)
+	if state != StateConnected || reason != "" {
+		t.Fatalf("final state = %s/%s, want connected", state, reason)
+	}
+}
+
+func TestDropEndpointIsExactAndCannotBeRacedByInFlightDial(t *testing.T) {
+	mgr, store, srv, rec := newHarness(t)
+	srv.SetPassword("pw")
+	backendHost, backendPort := srv.Addr()
+	proxy := startPausingProxy(t, net.JoinHostPort(backendHost, fmt.Sprint(backendPort)))
+
+	p := passwordProfile(t, store, srv, "pw")
+	p.Host, p.Port = proxy.addr()
+	if err := mgr.trust.Trust(NormalizeHostPort(p.Host, p.Port), srv.HostKey(), false); err != nil {
+		t.Fatalf("trust proxy endpoint: %v", err)
+	}
+
+	firstErr := make(chan error, 1)
+	go func() {
+		_, err := mgr.Connect(context.Background(), p)
+		firstErr <- err
+	}()
+	awaitProxyAccept(t, proxy, "revocation-race")
+
+	// Revocation invalidates by transport identity, not by a database profile
+	// enumeration snapshot. The in-flight dial is already represented in the
+	// manager, so it is dropped even though no byte of the handshake completed.
+	endpoint := NormalizeHostPort(p.Host, p.Port)
+	dropped := mgr.DropEndpoint(endpoint)
+	if len(dropped) != 1 || dropped[0] != p.ID {
+		t.Fatalf("DropEndpoint ids = %v, want [%s]", dropped, p.ID)
+	}
+	proxy.open()
+	select {
+	case err := <-firstErr:
+		if err == nil || !strings.Contains(err.Error(), "endpoint changed or dropped") {
+			t.Fatalf("in-flight dial after endpoint drop = %v, want fail-closed error", err)
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("in-flight dial never finished after endpoint drop")
+	}
+	if !rec.contains("p1:disconnected") {
+		t.Fatal("endpoint drop did not emit disconnected")
+	}
+
+	// Exact means exact: a same-host different-port transport is a different
+	// trust endpoint and must survive revocation of the first one.
+	otherProxy := startPausingProxy(t, net.JoinHostPort(backendHost, fmt.Sprint(backendPort)))
+	other := p
+	other.ID = "p2"
+	other.Host, other.Port = otherProxy.addr()
+	otherProxy.open()
+	if err := mgr.trust.Trust(NormalizeHostPort(other.Host, other.Port), srv.HostKey(), false); err != nil {
+		t.Fatalf("trust other endpoint: %v", err)
+	}
+	second, err := mgr.Connect(context.Background(), other)
+	if err != nil {
+		t.Fatalf("connect other endpoint: %v", err)
+	}
+	mgr.DropEndpoint(endpoint)
+	if !second.alive() {
+		t.Fatal("endpoint revocation dropped a different port on the same host")
+	}
+	state, _ := mgr.State(other.ID)
+	if state != StateConnected {
+		t.Fatalf("other endpoint state = %s, want connected", state)
+	}
+}
+
+func TestEndpointIdentityNormalization(t *testing.T) {
+	lower := identityOf(Profile{Host: "example.com", Port: 22, User: "deploy"})
+	upper := identityOf(Profile{Host: "EXAMPLE.COM", Port: 22, User: "deploy"})
+	if lower != upper {
+		t.Fatalf("DNS case produced different transport identities: %#v vs %#v", lower, upper)
+	}
+	if lower.hostPort != "example.com" {
+		t.Fatalf("default-port identity = %q, want known_hosts bare-host shape", lower.hostPort)
+	}
+	if got := identityOf(Profile{Host: "example.com", Port: 2222, User: "deploy"}).hostPort; got != "[example.com]:2222" {
+		t.Fatalf("non-default-port identity = %q", got)
+	}
+	if got := identityOf(Profile{Host: "::1", Port: 22, User: "deploy"}).hostPort; got != "::1" {
+		t.Fatalf("IPv6 default-port identity = %q, want the known_hosts canonical shape", got)
+	}
+	if got := identityOf(Profile{Host: "::1", Port: 2222, User: "deploy"}).hostPort; got != "[::1]:2222" {
+		t.Fatalf("IPv6 non-default-port identity = %q, want bracketed port shape", got)
+	}
+	if identityOf(Profile{Host: "example.com", Port: 22, User: "root"}) == lower {
+		t.Fatal("user is not part of endpoint identity")
+	}
 }

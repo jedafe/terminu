@@ -80,8 +80,13 @@ func wsReadFramesN(t *testing.T, c *websocket.Conn, budget time.Duration, cap in
 // launch-profile path and returns its session id.
 func launchSSHArgv(t *testing.T, rig *sshTestRig, id int64, argvJSON string) string {
 	t.Helper()
+	return launchSSHArgvNamed(t, rig, id, "x", argvJSON)
+}
+
+func launchSSHArgvNamed(t *testing.T, rig *sshTestRig, id int64, name, argvJSON string) string {
+	t.Helper()
 	status, env := rig.do(t, "POST", "/api/agents/profiles",
-		fmt.Sprintf(`{"name":"x","tool":"","argv":%s}`, argvJSON))
+		fmt.Sprintf(`{"name":%s,"tool":"","argv":%s}`, jsonString(name), argvJSON))
 	if status != 201 {
 		t.Fatalf("create profile %d: %v", status, env)
 	}

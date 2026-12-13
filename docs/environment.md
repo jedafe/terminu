@@ -128,10 +128,27 @@ are not needed for production single-binary/container operation.
 | `TU_WEB_DEV_API_ORIGIN` | `http://127.0.0.1:7700` | Vite proxy target for `/api` and `/ws` |
 | `TU_WEB_DEV_ALLOWED_HOSTS` | empty | Extra comma-separated Vite dev-server hostnames |
 
+## SSH targets and secret store
+
+These knobs are active for native SSH targets. Agent auth additionally
+uses the process environment's standard `SSH_AUTH_SOCK` (not a `TU_*`
+knob); containers normally do not have one unless the operator explicitly
+provides it.
+
+| Variable | Default | Meaning |
+|---|---:|---|
+| `TU_SSH_KNOWN_HOSTS` | `$TU_DATA_DIR/known_hosts` | SSH host-trust store (TOFU) |
+| `TU_SSH_CONNECT_TIMEOUT_S` | `10` | SSH dial timeout — bounds unreachable-host failure |
+| `TU_SSH_KEEPALIVE_S` | `30` | SSH keepalive probe cadence — with the probe timeout, bounds silent-partition detection |
+| `TU_SSH_PS_INTERVAL_S` | `5` | Remote process-scrape interval per active profile |
+| `TU_AUDIT_PROBE_RETENTION_DAYS` | `90` | Retention for successful daemon-probe audit rows; `0` = strict append-only |
+| `TU_SECRETS_KEY` | required once secrets exist | Base64-encoded 32-byte key (`openssl rand -base64 32`) for the encrypted secret store holding SSH credentials; boot is fatal if secrets exist without it or with the wrong key — never silently dropped |
+| `TU_SECRETS_KEY_ROTATE_FROM` | unset | Boot-time master-key rotation: set alongside a NEW `TU_SECRETS_KEY` with the OLD key here — the store is resealed under the new key before serving, audited as `secrets.rotate`. Idempotent: once rotated, boot warns to unset it rather than failing |
+
 ## Deferred/post-v1 knobs
 
 These are registered so future phases do not change meaning, but they have
-no active consumer in observe-only v1 unless noted.
+no active consumer in the current release unless noted.
 
 | Variable | Default | Status |
 |---|---:|---|
@@ -143,10 +160,3 @@ no active consumer in observe-only v1 unless noted.
 | `TU_DOCKER_SOCKET` | `/var/run/docker.sock` | Deferred infrastructure pane |
 | `TU_SFTP_ENABLED` | `false` | Deferred SFTP endpoint |
 | `TU_SFTP_PORT` | `2022` | Deferred SFTP endpoint |
-| `TU_SSH_KNOWN_HOSTS` | `$TU_DATA_DIR/known_hosts` | SSH host-trust store (TOFU) |
-| `TU_SSH_CONNECT_TIMEOUT_S` | `10` | SSH dial timeout — bounds unreachable-host failure |
-| `TU_SSH_KEEPALIVE_S` | `30` | SSH keepalive probe cadence — with the probe timeout, bounds silent-partition detection |
-| `TU_SSH_PS_INTERVAL_S` | `5` | Remote process-scrape interval per active profile |
-| `TU_AUDIT_PROBE_RETENTION_DAYS` | `90` | Retention for successful daemon-probe audit rows; `0` = strict append-only |
-| `TU_SECRETS_KEY` | required once secrets exist | Base64-encoded 32-byte key (`openssl rand -base64 32`) for the encrypted secret store holding SSH credentials; boot is fatal if secrets exist without it or with the wrong key — never silently dropped |
-| `TU_SECRETS_KEY_ROTATE_FROM` | unset | Boot-time master-key rotation: set alongside a NEW `TU_SECRETS_KEY` with the OLD key here — the store is resealed under the new key before serving, audited as `secrets.rotate`. Idempotent: once rotated, boot warns to unset it rather than failing |

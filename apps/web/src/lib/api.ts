@@ -147,9 +147,15 @@ export const api = {
 	trustSSHProfile: (id: number, d: SSHTrustDecision) =>
 		req<{ trusted: boolean; host_port: string }>(`/api/ssh/profiles/${id}/trust`, {
 			method: 'POST',
-			// key_type is part of the server's verification claim — the
-			// key material must prove all three fields, so all three go.
-			body: JSON.stringify({ key: d.key, fingerprint: d.fingerprint, key_type: d.key_type })
+			// The decision is endpoint-exact: key material proves the
+			// fingerprint/key_type claims, and host_port proves this is the
+			// endpoint whose prompt the operator actually inspected.
+			body: JSON.stringify({
+				key: d.key,
+				fingerprint: d.fingerprint,
+				key_type: d.key_type,
+				host_port: d.host_port
+			})
 		})
 };
 
@@ -443,6 +449,8 @@ export interface SSHProfile {
 	secret_ref?: string;
 	has_key?: boolean;
 	has_password?: boolean;
+	conn_state?: string;
+	conn_reason?: string;
 	created_at: string;
 	updated_at: string;
 }
@@ -486,7 +494,15 @@ export function trustDecisionOf(e: unknown): { changed: boolean; detail: SSHTrus
 	if (!(e instanceof ApiError)) return null;
 	if (e.code !== 'host_key_unknown' && e.code !== 'host_key_changed') return null;
 	const d = e.detail as SSHTrustDecision | undefined;
-	if (!d || typeof d.fingerprint !== 'string' || typeof d.key !== 'string') return null;
+	if (
+		!d ||
+		typeof d.fingerprint !== 'string' ||
+		typeof d.key !== 'string' ||
+		typeof d.key_type !== 'string' ||
+		typeof d.host_port !== 'string'
+	) {
+		return null;
+	}
 	return { changed: e.code === 'host_key_changed', detail: d };
 }
 

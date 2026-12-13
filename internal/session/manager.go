@@ -77,12 +77,22 @@ var ErrNotFound = errors.New("session not found")
 var ErrLimit = errors.New("session limit reached")
 var ErrStillLive = errors.New("session still live — terminate before delete")
 
+// ErrTargetUnsupported marks deferred or malformed target kinds so the
+// HTTP layer answers 400 instead of a dead session row + 500.
+var ErrTargetUnsupported = errors.New("target unsupported")
+
+// ErrTargetUnknown marks a well-formed target reference whose configured
+// profile does not exist — still caller-fixable input, but truthfully
+// distinct from an unsupported target kind.
+var ErrTargetUnknown = errors.New("target unknown")
+
+// ErrTargetChanged marks a configured target whose endpoint moved while
+// the operation was connecting. The operation must fail rather than
+// execute on the pre-mutation machine; the caller may retry against the
+// new endpoint deliberately.
+var ErrTargetChanged = errors.New("target changed")
+
 // ErrExecutable marks a spawn whose binary can't resolve locally — a
-
-// ErrTargetUnsupported marks deferred target kinds (ssh/docker — ADR-007)
-// so the HTTP layer answers 400 instead of a dead session row + 500.
-var ErrTargetUnsupported = errors.New("target unsupported in v1")
-
 // caller-fixable problem (400), not an internal one. It wraps the binary
 // name so the client can say what was missing.
 var ErrExecutable = errors.New("executable not found")
@@ -171,9 +181,10 @@ func (m *Manager) PlanSpawn(req domain.SpawnRequest) (*SpawnPlan, error) {
 	if tgt.Kind == "" {
 		tgt.Kind = "local"
 	}
-	if tgt.Kind == "docker" {
-		// docker stays deferred (§08) — refuse before the row exists;
-		// spawning would only mint a dead error row and a misleading 500.
+	if tgt.Kind != "local" && tgt.Kind != "ssh" {
+		// docker and every unknown kind stay unsupported here — refuse
+		// before the row exists; spawning would only mint a dead error row
+		// or misreport caller-fixable input as an internal failure.
 		return nil, fmt.Errorf("%w: %s", ErrTargetUnsupported, tgt.Kind)
 	}
 	var sshProfile *gen.SshProfile
@@ -190,7 +201,10 @@ func (m *Manager) PlanSpawn(req domain.SpawnRequest) (*SpawnPlan, error) {
 		}
 		row, err := m.q.GetSSHProfile(context.Background(), pid)
 		if err != nil {
-			return nil, fmt.Errorf("%w: ssh profile %s", ErrTargetUnsupported, tgt.ID)
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil, fmt.Errorf("%w: ssh profile %s", ErrTargetUnknown, tgt.ID)
+			}
+			return nil, err
 		}
 		sshProfile = &row
 	}
@@ -345,8 +359,11 @@ func (m *Manager) SpawnPlanned(ctx context.Context, plan *SpawnPlan) (*domain.Se
 		SessionID: rec.ID, State: string(domain.StateStarting)})
 	ps, err := m.spawn(ctx, plan)
 	if err != nil {
-		_ = m.q.UpdateSessionState(ctx, gen.UpdateSessionStateParams{
-			State: string(domain.StateError), ID: rec.ID})
+		// A failed spawn is already terminal even though no process ever
+		// existed: keep ended_at and the absorbing-terminal invariant exact,
+		// with a NULL exit code because inventing one would lie.
+		_ = m.q.UpdateSessionExit(ctx, gen.UpdateSessionExitParams{
+			State: string(domain.StateError), ExitCode: sql.NullInt64{}, ID: rec.ID})
 		// A failed spawn is still a state transition the operator needs
 		// explained — trust refusal, missing binary, unreachable host.
 		// Transport errors never carry secret material (conn package
@@ -395,7 +412,7 @@ func (m *Manager) SpawnPlanned(ctx context.Context, plan *SpawnPlan) (*domain.Se
 // onExitTransportDead is the §08 honest-death path: the SSH transport
 // dropped underneath a live session, and no reconnect-and-respawn exists
 // to save it (ADR-012). The session transitions to error with the
-// evidence the operator needs — never a invented exit code, never a
+// evidence the operator needs — never an invented exit code, never a
 // silent resurrection. Client resync semantics are unchanged: the ring
 // and scrollback survive for inspection exactly like a local error.
 func (m *Manager) onExitTransportDead(s *ptySession) {
@@ -421,6 +438,35 @@ func (m *Manager) onExitTransportDead(s *ptySession) {
 	// The alert row has no evidence channel — the evidence lives in the
 	// state log entry above, which is where §03 says transitions carry it.
 	m.alert(s.rec.ID, fgName, prevSt, st, "", "")
+}
+
+// onExitTerminated records an operator-initiated remote termination when
+// the channel close produces no real exit status. The truthful shape is
+// `ended` with a NULL exit code — never `error` plus `ssh transport lost`,
+// which would make a deliberate operator act indistinguishable from
+// partition death. When real sshd does return a signal-derived status, the
+// normal exit path preserves that code instead; both paths share the same
+// state/evidence and neither is an alert transition.
+func (m *Manager) onExitTerminated(s *ptySession) {
+	m.mu.Lock()
+	delete(m.live, s.rec.ID)
+	m.mu.Unlock()
+	fgName := m.reg.fgName(s.rec.ID)
+	fgTool, _ := m.reg.Bound(s.rec.ID)
+	m.reg.unwatch(s.rec.ID)
+	ctx := context.Background()
+	st := domain.StateEnded
+	ec := sql.NullInt64{} // channel close carries no honest exit status
+	_ = m.q.UpdateSessionExit(ctx, gen.UpdateSessionExitParams{
+		State: string(st), ExitCode: ec, ID: s.rec.ID})
+	_ = m.setState(ctx, s.rec.ID, st, "", "", "terminated by operator")
+	s.mu.Lock()
+	s.rec.State = st
+	s.rec.ExitCode = nil
+	s.mu.Unlock()
+	s.notifyState(StateUpdate{State: st, At: time.Now()})
+	m.events.Pub(Event{Type: "session.exited", SessionID: s.rec.ID, Session: s.Rec()})
+	m.events.Pub(Event{Type: "agent.state", SessionID: s.rec.ID, Process: fgName, Tool: fgTool, State: string(st)})
 }
 
 // Attach returns the live PTY for a session id.
@@ -655,7 +701,15 @@ func (m *Manager) onExit(s *ptySession, code int) {
 	}
 	_ = m.q.UpdateSessionExit(ctx, gen.UpdateSessionExitParams{
 		State: string(st), ExitCode: ec, ID: s.rec.ID})
-	_ = m.setState(ctx, s.rec.ID, st, "", "", "")
+	evidence := ""
+	if killed {
+		// Even when the OS or real sshd reports the signal-derived exit
+		// status truthfully, the state log must say why the process ended —
+		// the operator's deliberate action — rather than leaving the row to
+		// read like an unexplained nonzero exit.
+		evidence = "terminated by operator"
+	}
+	_ = m.setState(ctx, s.rec.ID, st, "", "", evidence)
 	s.setRecDone(st, code)
 	s.notifyState(StateUpdate{State: st, At: time.Now()})
 	m.events.Pub(Event{Type: "session.exited", SessionID: s.rec.ID, Session: s.Rec()})

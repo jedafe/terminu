@@ -18,6 +18,21 @@ import (
 	"github.com/coder/websocket"
 )
 
+// sshTrustBody is the endpoint-exact trust decision payload. The server
+// rejects omission or mutation-crossed endpoint claims, so tests build the
+// body through the same shape the modal sends rather than trusting a bare
+// key assertion.
+func sshTrustBody(keyType, fingerprint, key, hostPort string) string {
+	return fmt.Sprintf(`{"key_type":%s,"fingerprint":%s,"key":%s,"host_port":%s}`,
+		jsonString(keyType), jsonString(fingerprint), jsonString(key), jsonString(hostPort))
+}
+
+func sshTrustBodyFromDetail(detail map[string]any) string {
+	return sshTrustBody(
+		detail["key_type"].(string), detail["fingerprint"].(string),
+		detail["key"].(string), detail["host_port"].(string))
+}
+
 // trustedProfile creates a password-auth profile for the rig's sshd and
 // completes the trust loop through the real API — the exact operator
 // sequence a first spawn depends on.
@@ -37,10 +52,7 @@ func trustedProfile(t *testing.T, rig *sshTestRig) int64 {
 		t.Fatalf("first connect status %d, want trust-gate 409", status)
 	}
 	detail := env["error"].(map[string]any)["detail"].(map[string]any)
-	trustBody := fmt.Sprintf(`{"key_type":%s,"fingerprint":%s,"key":%s}`,
-		jsonString(detail["key_type"].(string)),
-		jsonString(detail["fingerprint"].(string)),
-		jsonString(detail["key"].(string)))
+	trustBody := sshTrustBodyFromDetail(detail)
 	status, env = rig.do(t, "POST", fmt.Sprintf("/api/ssh/profiles/%d/trust", id), trustBody)
 	if status != 200 {
 		t.Fatalf("trust status %d: %v", status, env)
@@ -89,9 +101,13 @@ func TestSSHSpawnEndToEnd(t *testing.T) {
 	deadline := time.Now().Add(3 * time.Second)
 	var cmd string
 	for time.Now().Before(deadline) {
-		cmds := rig.sshd.ExecCmds()
-		if len(cmds) > 0 {
-			cmd = cmds[len(cmds)-1]
+		for _, candidate := range rig.sshd.ExecCmds() {
+			if strings.Contains(candidate, "'/bin/sh' '-l'") {
+				cmd = candidate
+				break
+			}
+		}
+		if cmd != "" {
 			break
 		}
 		time.Sleep(25 * time.Millisecond)
@@ -377,6 +393,9 @@ func TestSSHSpawnTrustGate(t *testing.T) {
 	if sess["exit_code"] != nil {
 		t.Fatalf("invented exit code %v — no process ever existed", sess["exit_code"])
 	}
+	if sess["ended_at"] == nil || sess["ended_at"] == "" {
+		t.Fatalf("terminal spawn-failure row missing ended_at: %v", sess)
+	}
 	var ev sql.NullString
 	var st string
 	row := rig.db.QueryRowContext(context.Background(),
@@ -399,6 +418,10 @@ func TestSSHSpawnValidation(t *testing.T) {
 	status, _ = rig.do(t, "POST", "/api/sessions", `{"target":"ssh:notanum","shell":"/bin/sh"}`)
 	if status != 400 {
 		t.Fatalf("malformed target status %d, want 400", status)
+	}
+	status, _ = rig.do(t, "POST", "/api/sessions", `{"target":"bogus:abc","shell":"/bin/sh"}`)
+	if status != 400 {
+		t.Fatalf("unknown target kind status %d, want 400", status)
 	}
 	// The docker deferral is unchanged — ssh support must not widen it.
 	status, _ = rig.do(t, "POST", "/api/sessions", `{"target":"docker:abc","shell":"/bin/sh"}`)

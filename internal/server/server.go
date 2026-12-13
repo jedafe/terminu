@@ -425,7 +425,7 @@ func (s *Server) writeSpawnError(w http.ResponseWriter, err error) {
 		writeErr(w, 409, "session_limit", "session limit reached")
 		return
 	}
-	if errors.Is(err, session.ErrExecutable) || errors.Is(err, session.ErrTargetUnsupported) {
+	if errors.Is(err, session.ErrExecutable) || errors.Is(err, session.ErrTargetUnsupported) || errors.Is(err, session.ErrTargetUnknown) || errors.Is(err, session.ErrTargetChanged) {
 		writeErr(w, 400, "bad_request", err.Error())
 		return
 	}

@@ -21,6 +21,7 @@ import (
 	"github.com/jedafe/terminu/internal/broker"
 	"github.com/jedafe/terminu/internal/conn"
 	"github.com/jedafe/terminu/internal/db/gen"
+	"github.com/jedafe/terminu/internal/secrets"
 )
 
 // sshProfileOut is the API shape — the only secret-shaped facts are the
@@ -38,6 +39,8 @@ type sshProfileOut struct {
 	HasKey      bool   `json:"has_key"`
 	HasPassword bool   `json:"has_password"`
 	Shell       string `json:"shell"`
+	ConnState   string `json:"conn_state"`
+	ConnReason  string `json:"conn_reason,omitempty"`
 	CreatedAt   string `json:"created_at"`
 	UpdatedAt   string `json:"updated_at"`
 }
@@ -57,6 +60,21 @@ func rowToSSHProfile(row gen.SshProfile) sshProfileOut {
 			out.HasPassword = true
 		}
 	}
+	return out
+}
+
+// sshProfileProjection adds the transport state to the redacted profile
+// row. Events are only deltas — without this REST snapshot a client that
+// opened after connect, or missed frames across an events-socket gap,
+// could never render connectivity truthfully without polling.
+func (s *Server) sshProfileProjection(row gen.SshProfile) sshProfileOut {
+	out := rowToSSHProfile(row)
+	state, reason := conn.StateDisconnected, ""
+	if s.sshConn != nil {
+		state, reason = s.sshConn.State(fmt.Sprintf("%d", row.ID))
+	}
+	out.ConnState = string(state)
+	out.ConnReason = reason
 	return out
 }
 
@@ -119,7 +137,7 @@ func (s *Server) listSSHProfiles(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]sshProfileOut, 0, len(rows))
 	for _, row := range rows {
-		out = append(out, rowToSSHProfile(row))
+		out = append(out, s.sshProfileProjection(row))
 	}
 	writeJSON(w, 200, map[string]any{"profiles": out})
 }
@@ -130,7 +148,7 @@ func (s *Server) getSSHProfile(w http.ResponseWriter, r *http.Request) {
 		s.writeSSHLookupErr(w, err)
 		return
 	}
-	writeJSON(w, 200, rowToSSHProfile(row))
+	writeJSON(w, 200, s.sshProfileProjection(row))
 }
 
 var errSSHBadID = errors.New("invalid ssh profile id")
@@ -211,7 +229,7 @@ func (s *Server) createSSHProfile(w http.ResponseWriter, r *http.Request) {
 		s.writeSSHOpErr(w, err)
 		return
 	}
-	writeJSON(w, 201, rowToSSHProfile(created))
+	writeJSON(w, 201, s.sshProfileProjection(created))
 }
 
 func (s *Server) patchSSHProfile(w http.ResponseWriter, r *http.Request) {
@@ -233,17 +251,20 @@ func (s *Server) patchSSHProfile(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, code, "bad_request", errMsg)
 		return
 	}
+	endpointChanged := sshEndpointIdentityChanged(existing, row)
+	endpoint := fmt.Sprintf("%s@%s:%d", row.User, row.Host, row.Port)
 	op := broker.Op{
 		Actor: principal(r), Action: "ssh.profile.update",
 		Target: fmt.Sprintf("ssh:%d", existing.ID), Risk: broker.RiskControlled,
-		// Whether the credential binding changed is the security-relevant
-		// half of an update: fresh material is a rotation, a secret_ref
-		// set/clear is a rebind — both change what authenticates next
-		// time, and metadata-only must mean exactly that. Bare tokens
-		// (the key=value shape is redactor-redacted by deliberate
-		// design), never the material.
-		Argv: []string{row.Name, row.Host, rotationToken(in)},
+		// Credential binding and endpoint identity are the security-relevant
+		// halves of an update: fresh material is a rotation, a secret_ref
+		// set/clear is a rebind, and host/port/user mutation invalidates the
+		// live transport. metadata-only must mean exactly that. Bare tokens
+		// (the key=value shape is redactor-redacted by deliberate design),
+		// never the material.
+		Argv: []string{row.Name, endpoint, rotationToken(in), endpointToken(endpointChanged)},
 	}
+	mutationCommitted := false
 	err = s.br.Execute(r.Context(), op, func() error {
 		ref, err := s.storeSSHSecret(in)
 		if err != nil {
@@ -266,8 +287,19 @@ func (s *Server) patchSSHProfile(w http.ResponseWriter, r *http.Request) {
 			// cleanup, not collection.
 			_ = s.sshConn.Secrets().Delete(ref)
 		}
+		if uerr == nil {
+			mutationCommitted = true
+		}
 		return uerr
 	})
+	if endpointChanged && mutationCommitted {
+		// Transport invalidation is tied to the committed endpoint mutation,
+		// not merely to a successful HTTP response. If the post-execution
+		// audit write fails, the operator must consult the audit trail before
+		// retrying — but the stale pipe still must never survive the endpoint
+		// change that did commit.
+		s.sshConn.Drop(fmt.Sprintf("%d", existing.ID))
+	}
 	if err != nil {
 		s.writeSSHOpErr(w, err)
 		return
@@ -277,7 +309,7 @@ func (s *Server) patchSSHProfile(w http.ResponseWriter, r *http.Request) {
 		s.internalErr(w, err)
 		return
 	}
-	writeJSON(w, 200, rowToSSHProfile(updated))
+	writeJSON(w, 200, s.sshProfileProjection(updated))
 }
 
 func (s *Server) deleteSSHProfile(w http.ResponseWriter, r *http.Request) {
@@ -299,10 +331,12 @@ func (s *Server) deleteSSHProfile(w http.ResponseWriter, r *http.Request) {
 		Argv: []string{existing.Name, existing.Host, dropToken(drop)},
 	}
 	dropped := false
+	profileDeleted := false
 	err = s.br.Execute(r.Context(), op, func() error {
 		if err := s.q.DeleteSSHProfile(r.Context(), existing.ID); err != nil {
 			return err
 		}
+		profileDeleted = true
 		// drop_secrets is the ONLY collection path, and only when unshared:
 		// secrets are never silently collected, but an explicit operator
 		// drop of a secret nothing else references is honored exactly.
@@ -320,11 +354,17 @@ func (s *Server) deleteSSHProfile(w http.ResponseWriter, r *http.Request) {
 		}
 		return nil
 	})
+	if profileDeleted {
+		// Deleting the profile impugns every transport authenticated as that
+		// endpoint binding, independent of whether a later secret-cleanup or
+		// audit-outcome step fails. Never let a live pipe survive a deletion
+		// that did commit.
+		s.sshConn.Drop(fmt.Sprintf("%d", existing.ID))
+	}
 	if err != nil {
 		s.writeSSHOpErr(w, err)
 		return
 	}
-	s.sshConn.Drop(fmt.Sprintf("%d", existing.ID))
 	// The operator asked for a drop — the response must say whether it
 	// was honored. A shared secret survives by design, and believing
 	// otherwise is exactly the kind of false confidence this surface
@@ -352,6 +392,21 @@ func rotationToken(in sshProfileIn) string {
 	}
 }
 
+func endpointToken(changed bool) string {
+	if changed {
+		return "endpoint-mutation"
+	}
+	return "endpoint-unchanged"
+}
+
+// sshEndpointIdentityChanged compares through the conn layer's normalized
+// endpoint identity rather than raw spelling. DNS case is not a machine
+// mutation; host/port/user semantic movement is.
+func sshEndpointIdentityChanged(existing gen.SshProfile, row gen.CreateSSHProfileParams) bool {
+	old := conn.Profile{Host: existing.Host, Port: int(existing.Port), User: existing.User}
+	return !old.EndpointEquals(row.Host, int(row.Port), row.User)
+}
+
 func (s *Server) writeSSHOpErr(w http.ResponseWriter, err error) {
 	if errors.Is(err, broker.ErrRestricted) {
 		writeErr(w, 403, "action_restricted", "role may not manage ssh profiles")
@@ -363,6 +418,10 @@ func (s *Server) writeSSHOpErr(w http.ResponseWriter, err error) {
 	}
 	if broker.IsAuditError(err) {
 		writeAuditErr(w)
+		return
+	}
+	if errors.Is(err, secrets.ErrNoKey) {
+		writeErr(w, 409, "ssh_auth_unavailable", "secret store is not configured — set TU_SECRETS_KEY and restart before saving SSH key or password material")
 		return
 	}
 	var vErr *sshValidationError

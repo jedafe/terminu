@@ -34,15 +34,16 @@ import (
 )
 
 type sshTestRig struct {
-	srv    *httptest.Server
-	q      *gen.Queries
-	db     *sql.DB
-	sshd   *conntest.Server
-	cookie string
-	bus    *session.EventBus
-	store  *secrets.Store
-	smgr   *session.Manager
-	dir    string // the rig's data dir — secrets/db/known_hosts all live here
+	srv     *httptest.Server
+	q       *gen.Queries
+	db      *sql.DB
+	sshd    *conntest.Server
+	connMgr *conn.Manager
+	cookie  string
+	bus     *session.EventBus
+	store   *secrets.Store
+	smgr    *session.Manager
+	dir     string // the rig's data dir — secrets/db/known_hosts all live here
 }
 
 func newSSHRig(t *testing.T) *sshTestRig {
@@ -120,7 +121,7 @@ func newSSHRig(t *testing.T) *sshTestRig {
 	sshd := conntest.NewServer(t)
 	sshd.Start(t)
 	t.Cleanup(sshd.Close)
-	return &sshTestRig{srv: httpSrv, q: q, db: d, sshd: sshd, cookie: cookie, bus: bus, store: store, smgr: smgr, dir: dir}
+	return &sshTestRig{srv: httpSrv, q: q, db: d, sshd: sshd, connMgr: mgr, cookie: cookie, bus: bus, store: store, smgr: smgr, dir: dir}
 }
 
 func (rig *sshTestRig) do(t *testing.T, method, path, body string) (int, map[string]any) {
@@ -302,6 +303,23 @@ func TestSSHProfileCRUDAndRedaction(t *testing.T) {
 	}
 }
 
+func TestSSHEndpointIdentityChangeComparison(t *testing.T) {
+	existing := gen.SshProfile{Host: "EXAMPLE.com", Port: 22, User: "operator"}
+	same := gen.CreateSSHProfileParams{Host: "example.com", Port: 22, User: "operator"}
+	if sshEndpointIdentityChanged(existing, same) {
+		t.Fatal("DNS case-only spelling compared as endpoint mutation")
+	}
+	same.Port = 2222
+	if !sshEndpointIdentityChanged(existing, same) {
+		t.Fatal("port movement did not compare as endpoint mutation")
+	}
+	same.Port = 22
+	same.User = "other"
+	if !sshEndpointIdentityChanged(existing, same) {
+		t.Fatal("user movement did not compare as endpoint mutation")
+	}
+}
+
 func TestSSHProfileValidation(t *testing.T) {
 	rig := newSSHRig(t)
 	cases := []struct {
@@ -361,6 +379,9 @@ func TestSSHConnectTrustFlowThroughAPI(t *testing.T) {
 		t.Fatalf("create status %d: %v", status, env)
 	}
 	id := rig.profileID(t, env)
+	if env["data"].(map[string]any)["conn_state"] != "disconnected" {
+		t.Fatalf("new profile conn_state = %v, want disconnected snapshot", env["data"])
+	}
 
 	// Unknown host key: 409 carrying the operator's decision material.
 	status, env = rig.do(t, "POST", fmt.Sprintf("/api/ssh/profiles/%d/connect", id), "")
@@ -385,8 +406,7 @@ func TestSSHConnectTrustFlowThroughAPI(t *testing.T) {
 	defer rig.bus.Unsub(sub)
 
 	// Trust the presented key, then connect succeeds.
-	trustBody := fmt.Sprintf(`{"key_type":%s,"fingerprint":%s,"key":%s}`,
-		jsonString(keyType), jsonString(fp), jsonString(keyBlob))
+	trustBody := sshTrustBody(keyType, fp, keyBlob, detail["host_port"].(string))
 	status, env = rig.do(t, "POST", fmt.Sprintf("/api/ssh/profiles/%d/trust", id), trustBody)
 	if status != 200 {
 		t.Fatalf("trust status %d: %v", status, env)
@@ -398,6 +418,10 @@ func TestSSHConnectTrustFlowThroughAPI(t *testing.T) {
 	data := env["data"].(map[string]any)
 	if data["state"] != "connected" {
 		t.Fatalf("connect state = %v", data)
+	}
+	status, env = rig.do(t, "GET", fmt.Sprintf("/api/ssh/profiles/%d", id), "")
+	if status != 200 || env["data"].(map[string]any)["conn_state"] != "connected" {
+		t.Fatalf("profile snapshot after connect = %d %v, want conn_state connected", status, env)
 	}
 	// At least one ssh.connection frame must have arrived by now.
 	deadline := time.Now().Add(2 * time.Second)
@@ -468,8 +492,8 @@ func TestSSHConnectTrustFlowThroughAPI(t *testing.T) {
 	if newFP == "" || storedFP == "" || newFP == storedFP {
 		t.Fatalf("changed-key detail must carry distinct fingerprints: %v", detail)
 	}
-	trustBody = fmt.Sprintf(`{"key_type":%s,"fingerprint":%s,"key":%s}`,
-		jsonString(keyType), jsonString(newFP), jsonString(newKeyBlob))
+	newKeyType, _ := detail["key_type"].(string)
+	trustBody = sshTrustBody(newKeyType, newFP, newKeyBlob, detail["host_port"].(string))
 	status, env = rig.do(t, "POST", fmt.Sprintf("/api/ssh/profiles/%d/trust", id), trustBody)
 	if status != 200 {
 		t.Fatalf("re-trust status %d: %v", status, env)
@@ -484,11 +508,26 @@ func TestSSHConnectTrustFlowThroughAPI(t *testing.T) {
 
 	// Fingerprint/key mismatch is rejected — the store never records a
 	// bare assertion.
-	badTrust := fmt.Sprintf(`{"key_type":%s,"fingerprint":"SHA256:wrongwrongwrong","key":%s}`,
-		jsonString(keyType), jsonString(newKeyBlob))
+	badTrust := fmt.Sprintf(`{"key_type":%s,"fingerprint":"SHA256:wrongwrongwrong","key":%s,"host_port":%s}`,
+		jsonString(keyType), jsonString(newKeyBlob), jsonString(detail["host_port"].(string)))
 	status, env = rig.do(t, "POST", fmt.Sprintf("/api/ssh/profiles/%d/trust", id), badTrust)
 	if status != 400 {
 		t.Fatalf("mismatched trust status %d, want 400", status)
+	}
+
+	// The decision is endpoint-exact: neither omission nor a stale/modal
+	// endpoint can record key material against a different machine than
+	// the one whose fingerprint the operator inspected.
+	wrongEndpoint := sshTrustBody(newKeyType, newFP, newKeyBlob, conn.NormalizeHostPort(host, port+1))
+	status, env = rig.do(t, "POST", fmt.Sprintf("/api/ssh/profiles/%d/trust", id), wrongEndpoint)
+	if status != 400 || !strings.Contains(fmt.Sprint(env["error"]), "host_port does not match") {
+		t.Fatalf("endpoint-mismatched trust = %d %v, want a 400 host_port refusal", status, env)
+	}
+	omittedEndpoint := fmt.Sprintf(`{"key_type":%s,"fingerprint":%s,"key":%s}`,
+		jsonString(newKeyType), jsonString(newFP), jsonString(newKeyBlob))
+	status, env = rig.do(t, "POST", fmt.Sprintf("/api/ssh/profiles/%d/trust", id), omittedEndpoint)
+	if status != 400 || !strings.Contains(fmt.Sprint(env["error"]), "host_port is required") {
+		t.Fatalf("endpoint-less trust = %d %v, want a 400 host_port requirement", status, env)
 	}
 
 	// The audit trail shows every mutation as a brokered pair.
@@ -657,6 +696,9 @@ func TestSSHRotationTokenShapes(t *testing.T) {
 		if got := rotationToken(tc.in); got != tc.want {
 			t.Errorf("%s: rotationToken = %q, want %q", tc.name, got, tc.want)
 		}
+	}
+	if endpointToken(true) != "endpoint-mutation" || endpointToken(false) != "endpoint-unchanged" {
+		t.Fatal("endpoint audit tokens drifted — mutation/unchanged must stay distinguishable")
 	}
 }
 

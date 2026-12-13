@@ -121,6 +121,9 @@
 		try {
 			const r = await api.connectSSHProfile(p.id);
 			connState = { ...connState, [p.id]: r.state };
+			sshProfiles.update((rows) =>
+				rows.map((row) => (row.id === p.id ? { ...row, conn_state: r.state, conn_reason: r.reason } : row))
+			);
 		} catch (e) {
 			const td = trustDecisionOf(e);
 			if (td) {
@@ -187,6 +190,12 @@
 			<span class="sname">{p.name}</span>
 			<span class="smarg">
 				{p.user}@{p.host}:{p.port} · {p.auth_kind}{p.shell ? ` · ${p.shell}` : ''}
+			</span>
+			<span
+				class={`smarg connst ${p.conn_state || 'disconnected'}`}
+				title={p.conn_reason || p.conn_state || 'disconnected'}
+			>
+				transport: {p.conn_state || 'disconnected'}
 			</span>
 		</div>
 		<button class="cx sm" title="connect test" onclick={() => void testConn(p)}>
@@ -318,6 +327,18 @@
 		white-space: nowrap;
 		overflow: hidden;
 		text-overflow: ellipsis;
+	}
+	.connst.connected {
+		color: #7ee2a8;
+		opacity: 0.8;
+	}
+	.connst.connecting {
+		color: #4cc9f0;
+		opacity: 0.8;
+	}
+	.connst.failed {
+		color: var(--danger, #e5534b);
+		opacity: 0.85;
 	}
 	.danger {
 		color: var(--danger, #e5534b);

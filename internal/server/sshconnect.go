@@ -6,6 +6,7 @@
 package server
 
 import (
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +17,16 @@ import (
 	"github.com/jedafe/terminu/internal/broker"
 	"github.com/jedafe/terminu/internal/conn"
 )
+
+// errSSHEndpointChanged marks a connect-test whose configured endpoint
+// moved while the handshake was in flight. It is caller-fixable input,
+// not a transport failure: retrying deliberately targets the new endpoint.
+var errSSHEndpointChanged = errors.New("ssh endpoint changed during connect")
+
+// errSSHTrustEndpointStale marks a trust write whose profile moved after
+// the prompt/input was validated. Trust acceptance is endpoint-exact at
+// the write itself, not merely at the earlier request read.
+var errSSHTrustEndpointStale = errors.New("ssh endpoint changed before trust write")
 
 // connProfileOf maps the stored row into the transport profile — the
 // secret stays a reference end-to-end; only dial resolves it.
@@ -49,8 +60,26 @@ func (s *Server) connectSSHProfile(w http.ResponseWriter, r *http.Request) {
 	err = s.br.Execute(r.Context(), op, func() error {
 		// The dial is bounded by TU_SSH_CONNECT_TIMEOUT_S inside conn;
 		// the request context carries client cancellation and nothing else.
-		_, err := s.sshConn.Connect(r.Context(), p)
-		return err
+		if _, err := s.sshConn.Connect(r.Context(), p); err != nil {
+			return err
+		}
+		// The pre-dial row read authorizes the attempt, not success across
+		// a mutation/deletion boundary. Prove the endpoint is still the one
+		// this connect operation dialed; otherwise drop the pipe rather than
+		// leaving a transport to the pre-mutation machine registered under
+		// the edited profile.
+		current, err := s.q.GetSSHProfile(r.Context(), row.ID)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				s.sshConn.Drop(p.ID)
+			}
+			return err
+		}
+		if !p.EndpointEquals(current.Host, int(current.Port), current.User) {
+			s.sshConn.Drop(p.ID)
+			return errSSHEndpointChanged
+		}
+		return nil
 	})
 	if err != nil {
 		s.writeSSHConnectErr(w, err)
@@ -83,6 +112,8 @@ func writeConnErr(w http.ResponseWriter, err error) bool {
 		})
 	case errors.Is(err, conn.ErrAuthFailed):
 		writeErr(w, 502, "ssh_auth_failed", err.Error())
+	case errors.Is(err, conn.ErrAuthUnavailable):
+		writeErr(w, 409, "ssh_auth_unavailable", err.Error())
 	case errors.Is(err, conn.ErrUnreachable):
 		writeErr(w, 502, "target_unreachable", err.Error())
 	default:
@@ -92,8 +123,9 @@ func writeConnErr(w http.ResponseWriter, err error) bool {
 }
 
 // writeSSHConnectErr maps the typed transport errors onto the catalog
-// codes — trust errors are 409s carrying the decision material, auth is
-// 502 without explanation, unreachable is 502, restriction 403.
+// codes — trust and locally unavailable auth are actionable 409s, remote
+// auth rejection is 502 without explanation, unreachable is 502,
+// restriction 403.
 func (s *Server) writeSSHConnectErr(w http.ResponseWriter, err error) {
 	if errors.Is(err, broker.ErrRestricted) {
 		writeErr(w, 403, "action_restricted", "role may not connect ssh profiles")
@@ -103,6 +135,14 @@ func (s *Server) writeSSHConnectErr(w http.ResponseWriter, err error) {
 		writeAuditErr(w)
 		return
 	}
+	if errors.Is(err, sql.ErrNoRows) {
+		writeErr(w, 404, "ssh_profile_not_found", "unknown ssh profile id")
+		return
+	}
+	if errors.Is(err, errSSHEndpointChanged) || errors.Is(err, conn.ErrConnectInvalidated) {
+		writeErr(w, 400, "bad_request", "ssh profile endpoint changed during connect — retry against the current endpoint")
+		return
+	}
 	if !writeConnErr(w, err) {
 		s.internalErr(w, err)
 	}
@@ -110,12 +150,14 @@ func (s *Server) writeSSHConnectErr(w http.ResponseWriter, err error) {
 
 // sshTrustIn is the trust-decision payload. key is the presented public
 // key exactly as the connect failure carried it — the fingerprint claim
-// is verified against the key material itself, so a mismatched or decoy
-// acceptance can never enter the store.
+// is verified against the key material itself, and host_port binds the
+// decision to the endpoint that presented it, so a mismatched, decoy, or
+// profile-mutation-crossed acceptance can never enter the store.
 type sshTrustIn struct {
 	KeyType     string `json:"key_type"`
 	Fingerprint string `json:"fingerprint"`
 	Key         string `json:"key"`
+	HostPort    string `json:"host_port"`
 }
 
 func (s *Server) trustSSHProfile(w http.ResponseWriter, r *http.Request) {
@@ -137,6 +179,15 @@ func (s *Server) trustSSHProfile(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "bad_request", "key is not a parseable authorized-key entry")
 		return
 	}
+	hostPort := conn.NormalizeHostPort(row.Host, int(row.Port))
+	if in.HostPort == "" {
+		writeErr(w, 400, "bad_request", "host_port is required — trust decisions bind to the endpoint that presented the key")
+		return
+	}
+	if conn.NormalizeHostPortString(in.HostPort) != hostPort {
+		writeErr(w, 400, "bad_request", "host_port does not match the profile endpoint — refresh the trust decision instead of trusting a stale prompt")
+		return
+	}
 	// The fingerprint claim must be proven by the key material — never
 	// trusted as a bare assertion. This is what keeps the trust store a
 	// record of what the operator actually verified.
@@ -145,7 +196,6 @@ func (s *Server) trustSSHProfile(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "bad_request", "key material does not match the claimed fingerprint/key_type")
 		return
 	}
-	hostPort := conn.NormalizeHostPort(row.Host, int(row.Port))
 	// First-trust vs re-trust is resolved before the write and carried in
 	// the audit argv — §08 requires a re-trust after a changed-key failure
 	// to be prominent in the trail, not merely present.
@@ -159,13 +209,33 @@ func (s *Server) trustSSHProfile(w http.ResponseWriter, r *http.Request) {
 		Argv: []string{hostPort, in.KeyType, in.Fingerprint, trustKind},
 	}
 	err = s.br.Execute(r.Context(), op, func() error {
+		// Re-read at the write itself: the outer row read validated the
+		// request shape, but a PATCH can commit while validation/broker
+		// queuing is in progress. TOFU acceptance must name the endpoint
+		// that is current at the moment the key enters the store.
+		current, err := s.q.GetSSHProfile(r.Context(), row.ID)
+		if err != nil {
+			return err
+		}
+		currentHostPort := conn.NormalizeHostPort(current.Host, int(current.Port))
+		if currentHostPort != hostPort {
+			return errSSHTrustEndpointStale
+		}
 		// One trusted key per host+keytype: a second trust IS a re-trust,
 		// and replace semantics are the trust store's own contract.
-		return s.sshConn.TrustStore().Trust(hostPort, parsed, true)
+		return s.sshConn.TrustStore().Trust(currentHostPort, parsed, true)
 	})
 	if err != nil {
 		if errors.Is(err, broker.ErrRestricted) {
 			writeErr(w, 403, "action_restricted", "role may not trust ssh host keys")
+			return
+		}
+		if errors.Is(err, errSSHTrustEndpointStale) {
+			writeErr(w, 400, "bad_request", "profile endpoint changed before the trust decision committed — refresh and verify the new fingerprint")
+			return
+		}
+		if errors.Is(err, sql.ErrNoRows) {
+			writeErr(w, 404, "ssh_profile_not_found", "unknown ssh profile id")
 			return
 		}
 		s.internalErr(w, err)
