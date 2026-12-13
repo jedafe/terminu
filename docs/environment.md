@@ -148,4 +148,4 @@ no active consumer in observe-only v1 unless noted.
 | `TU_SSH_KEEPALIVE_S` | `30` | SSH keepalive probe cadence — with the probe timeout, bounds silent-partition detection |
 | `TU_SSH_PS_INTERVAL_S` | `5` | Remote process-scrape interval per active profile |
 | `TU_AUDIT_PROBE_RETENTION_DAYS` | `90` | Retention for successful daemon-probe audit rows; `0` = strict append-only |
-| `TU_SECRETS_KEY` | reserved | Deferred encrypted secret-store consumer |
+| `TU_SECRETS_KEY` | required once secrets exist | Base64-encoded 32-byte key (`openssl rand -base64 32`) for the encrypted secret store holding SSH credentials; boot is fatal if secrets exist without it or with the wrong key — never silently dropped |

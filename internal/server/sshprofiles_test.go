@@ -538,15 +538,24 @@ func TestSSHDropSecretsSharingSemantics(t *testing.T) {
 	}
 	id2 := rig.profileID(t, env)
 
-	// Delete one with drop — secret survives because profile two references it.
-	status, _ = rig.do(t, "DELETE", fmt.Sprintf("/api/ssh/profiles/%d?drop_secrets=true", id1), "")
+	// Delete one with drop — secret survives because profile two references
+	// it, and the response must SAY the drop was not honored: an operator
+	// believing a shared secret is gone is false confidence.
+	status, env = rig.do(t, "DELETE", fmt.Sprintf("/api/ssh/profiles/%d?drop_secrets=true", id1), "")
 	if status != 200 {
 		t.Fatalf("delete one status %d", status)
 	}
-	// Delete two with drop — now unshared, the secret is collected.
-	status, _ = rig.do(t, "DELETE", fmt.Sprintf("/api/ssh/profiles/%d?drop_secrets=true", id2), "")
+	if env["data"].(map[string]any)["secrets_dropped"] != false {
+		t.Fatalf("shared delete secrets_dropped = %v, want false — the response must not lie about collection", env["data"])
+	}
+	// Delete two with drop — now unshared, the secret is collected and
+	// the response says so.
+	status, env = rig.do(t, "DELETE", fmt.Sprintf("/api/ssh/profiles/%d?drop_secrets=true", id2), "")
 	if status != 200 {
 		t.Fatalf("delete two status %d", status)
+	}
+	if env["data"].(map[string]any)["secrets_dropped"] != true {
+		t.Fatalf("unshared delete secrets_dropped = %v, want true", env["data"])
 	}
 	// Proof of collection: a new profile referencing the old ref must fail.
 	body = fmt.Sprintf(`{"name":"three","host":"h3","user":"op","auth_kind":"key","secret_ref":%s}`, jsonString(ref))
@@ -623,3 +632,31 @@ func TestSSHProfileRoleGating(t *testing.T) {
 		t.Fatalf("viewer list status %d, want 200", res3.StatusCode)
 	}
 }
+
+// rotationToken is the audit-forensics contract in miniature: every
+// credential-affecting update shape must be distinguishable from
+// metadata-only, because the audit row is the only place an operator
+// can later ask "did authentication change here".
+func TestSSHRotationTokenShapes(t *testing.T) {
+	key := "k"
+	pw := "p"
+	ref := "sec_x"
+	cases := []struct {
+		name string
+		in   sshProfileIn
+		want string
+	}{
+		{"key material is rotation", sshProfileIn{Key: &key}, "rotation"},
+		{"password material is rotation", sshProfileIn{Password: &pw}, "rotation"},
+		{"ref set is rebind", sshProfileIn{SecretRef: &ref}, "rebind"},
+		{"ref clear is rebind — binding moved", sshProfileIn{SecretRef: strPtr("")}, "rebind"},
+		{"nothing credential-shaped is metadata-only", sshProfileIn{}, "metadata-only"},
+	}
+	for _, tc := range cases {
+		if got := rotationToken(tc.in); got != tc.want {
+			t.Errorf("%s: rotationToken = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+func strPtr(s string) *string { return &s }

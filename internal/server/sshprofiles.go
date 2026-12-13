@@ -236,11 +236,13 @@ func (s *Server) patchSSHProfile(w http.ResponseWriter, r *http.Request) {
 	op := broker.Op{
 		Actor: principal(r), Action: "ssh.profile.update",
 		Target: fmt.Sprintf("ssh:%d", existing.ID), Risk: broker.RiskControlled,
-		// Whether secret material rotated is the security-relevant half
-		// of an update — record the fact as a bare token (the key=value
-		// shape is redactor-redacted by deliberate design), never the
-		// material.
-		Argv: []string{row.Name, row.Host, rotationToken(in.Key != nil || in.Password != nil)},
+		// Whether the credential binding changed is the security-relevant
+		// half of an update: fresh material is a rotation, a secret_ref
+		// set/clear is a rebind — both change what authenticates next
+		// time, and metadata-only must mean exactly that. Bare tokens
+		// (the key=value shape is redactor-redacted by deliberate
+		// design), never the material.
+		Argv: []string{row.Name, row.Host, rotationToken(in)},
 	}
 	err = s.br.Execute(r.Context(), op, func() error {
 		ref, err := s.storeSSHSecret(in)
@@ -296,6 +298,7 @@ func (s *Server) deleteSSHProfile(w http.ResponseWriter, r *http.Request) {
 		// the spawn path), and a boolean is not worth weakening that.
 		Argv: []string{existing.Name, existing.Host, dropToken(drop)},
 	}
+	dropped := false
 	err = s.br.Execute(r.Context(), op, func() error {
 		if err := s.q.DeleteSSHProfile(r.Context(), existing.ID); err != nil {
 			return err
@@ -309,7 +312,10 @@ func (s *Server) deleteSSHProfile(w http.ResponseWriter, r *http.Request) {
 				return err
 			}
 			if n == 0 {
-				return s.sshConn.Secrets().Delete(existing.SecretRef.String)
+				if err := s.sshConn.Secrets().Delete(existing.SecretRef.String); err != nil {
+					return err
+				}
+				dropped = true
 			}
 		}
 		return nil
@@ -319,7 +325,11 @@ func (s *Server) deleteSSHProfile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.sshConn.Drop(fmt.Sprintf("%d", existing.ID))
-	writeJSON(w, 200, map[string]any{"deleted": true})
+	// The operator asked for a drop — the response must say whether it
+	// was honored. A shared secret survives by design, and believing
+	// otherwise is exactly the kind of false confidence this surface
+	// exists to prevent.
+	writeJSON(w, 200, map[string]any{"deleted": true, "secrets_dropped": dropped})
 }
 
 // dropToken/rotationToken render mutation semantics as positional audit
@@ -331,11 +341,15 @@ func dropToken(drop bool) string {
 	return "keep-secrets"
 }
 
-func rotationToken(rotated bool) string {
-	if rotated {
+func rotationToken(in sshProfileIn) string {
+	switch {
+	case in.Key != nil || in.Password != nil:
 		return "rotation"
+	case in.SecretRef != nil:
+		return "rebind" // set, change, or clear — the binding moved
+	default:
+		return "metadata-only"
 	}
-	return "metadata-only"
 }
 
 func (s *Server) writeSSHOpErr(w http.ResponseWriter, err error) {
