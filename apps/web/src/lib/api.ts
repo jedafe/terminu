@@ -141,7 +141,7 @@ export const api = {
 	updateSSHProfile: (id: number, p: Partial<SSHProfileInput>) =>
 		req<SSHProfile>(`/api/ssh/profiles/${id}`, { method: 'PATCH', body: JSON.stringify(p) }),
 	deleteSSHProfile: (id: number, dropSecrets = false) =>
-		req<{ deleted: boolean }>(`/api/ssh/profiles/${id}${dropSecrets ? '?drop_secrets=true' : ''}`, { method: 'DELETE' }),
+		req<{ deleted: boolean; secrets_dropped: boolean }>(`/api/ssh/profiles/${id}${dropSecrets ? '?drop_secrets=true' : ''}`, { method: 'DELETE' }),
 	connectSSHProfile: (id: number) =>
 		req<SSHConnectResult>(`/api/ssh/profiles/${id}/connect`, { method: 'POST' }),
 	trustSSHProfile: (id: number, d: SSHTrustDecision) =>

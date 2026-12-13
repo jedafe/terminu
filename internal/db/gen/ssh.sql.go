@@ -132,6 +132,38 @@ func (q *Queries) ListSSHProfiles(ctx context.Context) ([]SshProfile, error) {
 	return items, nil
 }
 
+const listSSHProfilesBySecretRef = `-- name: ListSSHProfilesBySecretRef :many
+SELECT id, name FROM ssh_profiles WHERE secret_ref = ? ORDER BY name
+`
+
+type ListSSHProfilesBySecretRefRow struct {
+	ID   int64  `json:"id"`
+	Name string `json:"name"`
+}
+
+func (q *Queries) ListSSHProfilesBySecretRef(ctx context.Context, secretRef sql.NullString) ([]ListSSHProfilesBySecretRefRow, error) {
+	rows, err := q.db.QueryContext(ctx, listSSHProfilesBySecretRef, secretRef)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListSSHProfilesBySecretRefRow
+	for rows.Next() {
+		var i ListSSHProfilesBySecretRefRow
+		if err := rows.Scan(&i.ID, &i.Name); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const updateSSHProfile = `-- name: UpdateSSHProfile :exec
 UPDATE ssh_profiles SET name = ?, host = ?, port = ?, user = ?, auth_kind = ?,
     secret_ref = ?, shell = ?,

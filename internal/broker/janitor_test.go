@@ -38,13 +38,21 @@ func TestProbeRetentionExactlyCarvesOut(t *testing.T) {
 	b := New(q)
 
 	day := 24 * time.Hour
-	seedAuditAt(t, d, "ssh.ps_scrape", "started", 100*day) // aged started → DELETED
+	seedAuditAt(t, d, "ssh.ps_scrape", "started", 100*day) // aged started, beyond grace → DELETED
 	seedAuditAt(t, d, "ssh.ps_scrape", "ok", 100*day)      // aged ok → DELETED
-	seedAuditAt(t, d, "ssh.ps_scrape", "ok", 10*day)       // inside window → kept
-	seedAuditAt(t, d, "ssh.ps_scrape", "started", 10*day)  // inside window → kept
-	seedAuditAt(t, d, "ssh.ps_scrape", "error", 100*day)   // errors are forensic → kept
-	seedAuditAt(t, d, "terminal.spawn", "ok", 100*day)     // operator class → kept
-	seedAuditAt(t, d, "ssh.connect", "ok", 200*day)        // other action → kept
+	// The atomicity invariant: a started row beyond the bare cutoff but
+	// inside the completion grace is KEPT, because its pair's outcome
+	// can still be inside the window — completed pairs never split.
+	// 90 days + 30 minutes is beyond cutoff, inside cutoff+1h grace.
+	seedAuditAt(t, d, "ssh.ps_scrape", "started", 90*day+30*time.Minute) // in grace → KEPT
+	// ...and an ok row of exactly that age prunes normally (no grace on
+	// outcomes — they are the pair's completion, never its start).
+	seedAuditAt(t, d, "ssh.ps_scrape", "ok", 90*day+30*time.Minute) // aged ok → DELETED
+	seedAuditAt(t, d, "ssh.ps_scrape", "ok", 10*day)                // inside window → kept
+	seedAuditAt(t, d, "ssh.ps_scrape", "started", 10*day)           // inside window → kept
+	seedAuditAt(t, d, "ssh.ps_scrape", "error", 100*day)            // errors are forensic → kept
+	seedAuditAt(t, d, "terminal.spawn", "ok", 100*day)              // operator class → kept
+	seedAuditAt(t, d, "ssh.connect", "ok", 200*day)                 // other action → kept
 
 	if err := PruneProbeAuditOnce(ctx, q, b, "ssh.ps_scrape", 90); err != nil {
 		t.Fatalf("prune: %v", err)
@@ -70,10 +78,10 @@ func TestProbeRetentionExactlyCarvesOut(t *testing.T) {
 		}
 	}
 	if counts["ssh.ps_scrape|ok"] != 1 {
-		t.Errorf("ok scrape rows = %d, want exactly the in-window one", counts["ssh.ps_scrape|ok"])
+		t.Errorf("ok scrape rows = %d, want exactly the in-window one — outcomes prune without grace", counts["ssh.ps_scrape|ok"])
 	}
-	if counts["ssh.ps_scrape|started"] != 1 {
-		t.Errorf("started scrape rows = %d, want exactly the in-window one — aged started rows prune with their outcomes", counts["ssh.ps_scrape|started"])
+	if counts["ssh.ps_scrape|started"] != 2 {
+		t.Errorf("started scrape rows = %d, want the in-window one plus the in-grace one — completed pairs never split at the boundary", counts["ssh.ps_scrape|started"])
 	}
 	if counts["ssh.ps_scrape|error"] != 1 {
 		t.Errorf("error scrape rows = %d, want 1 — errors are never pruned", counts["ssh.ps_scrape|error"])

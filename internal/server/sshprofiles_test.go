@@ -660,3 +660,115 @@ func TestSSHRotationTokenShapes(t *testing.T) {
 }
 
 func strPtr(s string) *string { return &s }
+
+// TestSSHSecretsManagementSurface is the collection lifecycle the
+// rotated-secret gap needed: rotation orphans the old ref, the list
+// surface shows it orphaned, collection is explicit, the two refusals
+// are honest, and the profile referencing its own secret is never
+// bricked. The accumulation path that previously ran forever now has
+// its operator-controlled drain.
+func TestSSHSecretsManagementSurface(t *testing.T) {
+	rig := newSSHRig(t)
+	key := testKeyPEM(t)
+	body := fmt.Sprintf(`{"name":"life","host":"h1","user":"op","auth_kind":"key","key":%s}`, jsonString(key))
+	status, env := rig.do(t, "POST", "/api/ssh/profiles", body)
+	if status != 201 {
+		t.Fatalf("create: %v", env)
+	}
+	id := rig.profileID(t, env)
+	oldRef := env["data"].(map[string]any)["secret_ref"].(string)
+	if oldRef == "" {
+		t.Fatal("no ref on create")
+	}
+
+	// Rotate: fresh material mints a new ref, orphaning the old one.
+	status, env = rig.do(t, "PATCH", fmt.Sprintf("/api/ssh/profiles/%d", id),
+		fmt.Sprintf(`{"key":%s}`, jsonString(testKeyPEM(t))))
+	if status != 200 {
+		t.Fatalf("rotate: %v", env)
+	}
+	newRef := env["data"].(map[string]any)["secret_ref"].(string)
+	if newRef == "" || newRef == oldRef {
+		t.Fatalf("rotation did not mint a fresh ref: old=%q new=%q", oldRef, newRef)
+	}
+
+	// The list surface: both refs present, the orphan visibly profileless,
+	// never any material.
+	status, env = rig.do(t, "GET", "/api/secrets", "")
+	if status != 200 {
+		t.Fatalf("list secrets status %d", status)
+	}
+	entries := env["data"].(map[string]any)["secrets"].([]any)
+	usage := map[string]int{}
+	for _, e := range entries {
+		entry := e.(map[string]any)
+		ref := entry["ref"].(string)
+		usage[ref] = len(entry["profiles"].([]any))
+		raw := fmt.Sprintf("%v", entry)
+		if strings.Contains(raw, "PRIVATE KEY") {
+			t.Fatal("secret material in list response — refs only, forever")
+		}
+	}
+	if usage[oldRef] != 0 {
+		t.Fatalf("rotated-away ref shows %d profiles, want orphaned", usage[oldRef])
+	}
+	if usage[newRef] != 1 {
+		t.Fatalf("current ref shows %d profiles, want 1", usage[newRef])
+	}
+
+	// Deleting the IN-USE ref refuses honestly — the detail names the
+	// profile, and nothing is bricked.
+	status, env = rig.do(t, "DELETE", "/api/secrets/"+newRef, "")
+	if status != 409 {
+		t.Fatalf("in-use delete status %d, want 409", status)
+	}
+	errObj := env["error"].(map[string]any)
+	if errObj["code"] != "secret_in_use" {
+		t.Fatalf("in-use code = %v", errObj["code"])
+	}
+	detail := errObj["detail"].(map[string]any)
+	profs := detail["profiles"].([]any)
+	if len(profs) != 1 || profs[0] != "life" {
+		t.Fatalf("in-use detail does not name the referencing profile: %v", detail)
+	}
+	if !rig.store.Has(newRef) {
+		t.Fatal("refused delete collected the secret anyway — profile bricked")
+	}
+
+	// Collecting the orphan succeeds — the exact accumulation path now
+	// has its drain.
+	status, env = rig.do(t, "DELETE", "/api/secrets/"+oldRef, "")
+	if status != 200 {
+		t.Fatalf("orphan delete status %d: %v", status, env)
+	}
+	if rig.store.Has(oldRef) {
+		t.Fatal("orphan secret survived explicit collection")
+	}
+
+	// Unknown refs are an honest 404, never a silent success.
+	status, env = rig.do(t, "DELETE", "/api/secrets/"+oldRef, "")
+	if status != 404 {
+		t.Fatalf("re-delete status %d, want 404", status)
+	}
+	if env["error"].(map[string]any)["code"] != "secrets_unknown" {
+		t.Fatalf("re-delete code = %v", env["error"])
+	}
+
+	// Collection is brokered: the audit pair records the irreversible op.
+	rows, err := rig.q.ListAudit(context.Background(), 200)
+	if err != nil {
+		t.Fatalf("list audit: %v", err)
+	}
+	dropRows := 0
+	for _, r := range rows {
+		if r.Action == "secrets.drop" && r.Result == "ok" {
+			dropRows++
+			if !strings.Contains(r.Argv, oldRef) {
+				t.Error("drop audit argv missing the ref — collection is irreversible, the row must say what")
+			}
+		}
+	}
+	if dropRows != 1 {
+		t.Fatalf("secrets.drop audit rows = %d, want 1", dropRows)
+	}
+}

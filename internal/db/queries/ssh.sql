@@ -20,3 +20,6 @@ DELETE FROM ssh_profiles WHERE id = ?;
 
 -- name: CountSSHProfilesBySecretRef :one
 SELECT COUNT(1) FROM ssh_profiles WHERE secret_ref = ?;
+
+-- name: ListSSHProfilesBySecretRef :many
+SELECT id, name FROM ssh_profiles WHERE secret_ref = ? ORDER BY name;

@@ -47,22 +47,46 @@ func (q *Queries) ListAudit(ctx context.Context, limit int64) ([]AuditLog, error
 	return items, nil
 }
 
-const pruneProbeAudit = `-- name: PruneProbeAudit :execrows
+const pruneProbeAuditOK = `-- name: PruneProbeAuditOK :execrows
 DELETE FROM audit_log
-WHERE action = ? AND (result = 'ok' OR result = 'started') AND at < ?
+WHERE action = ? AND result = 'ok' AND at < ?
 `
 
-type PruneProbeAuditParams struct {
+type PruneProbeAuditOKParams struct {
 	Action string `json:"action"`
 	At     string `json:"at"`
 }
 
-// Retention carve-out per section 09: ok and started rows of one named
-// daemon-probe class older than the cutoff are deletable. Error rows
-// carry real information and are never pruned; neither are operator
-// actions, other classes, or the prune evidence rows themselves.
-func (q *Queries) PruneProbeAudit(ctx context.Context, arg PruneProbeAuditParams) (int64, error) {
-	result, err := q.db.ExecContext(ctx, pruneProbeAudit, arg.Action, arg.At)
+// Retention carve-out per section 09: ok rows of one named daemon-probe
+// class older than the cutoff are deletable. Error rows carry real
+// information and are never pruned; neither are operator actions,
+// other classes, or the prune evidence rows themselves.
+func (q *Queries) PruneProbeAuditOK(ctx context.Context, arg PruneProbeAuditOKParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, pruneProbeAuditOK, arg.Action, arg.At)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const pruneProbeAuditStarted = `-- name: PruneProbeAuditStarted :execrows
+DELETE FROM audit_log
+WHERE action = ? AND result = 'started' AND at < ?
+`
+
+type PruneProbeAuditStartedParams struct {
+	Action string `json:"action"`
+	At     string `json:"at"`
+}
+
+// Same carve-out for started rows, with a completion grace: brokered
+// pairs finish within milliseconds, so a started row beyond
+// cutoff+grace guarantees its completed outcome is also beyond cutoff
+// -- completed pairs prune atomically, never split at the boundary.
+// Orphaned started rows (crash mid-probe) prune with the same delay,
+// which section 09 sanctions for this class.
+func (q *Queries) PruneProbeAuditStarted(ctx context.Context, arg PruneProbeAuditStartedParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, pruneProbeAuditStarted, arg.Action, arg.At)
 	if err != nil {
 		return 0, err
 	}

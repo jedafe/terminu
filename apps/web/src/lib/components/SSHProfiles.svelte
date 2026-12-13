@@ -54,6 +54,7 @@
 
 	async function save() {
 		err = '';
+		notice = '';
 		const port = parseInt(fPort, 10) || 22;
 		const body: Record<string, unknown> = {
 			name: fName.trim(),
@@ -74,6 +75,7 @@
 			await refreshSSHProfiles();
 		} catch (e) {
 			err = e instanceof ApiError ? e.message : 'save failed';
+			notice = '';
 		}
 	}
 
@@ -81,13 +83,25 @@
 	// The secret-drop choice is explicit per §08 — never a silent default.
 	let arming = $state(0);
 	let dropSecrets = $state(false);
+	let notice = $state('');
 	async function del(id: number) {
 		err = '';
+		notice = '';
 		try {
-			await api.deleteSSHProfile(id, dropSecrets);
+			const askedDrop = dropSecrets;
+			const r = await api.deleteSSHProfile(id, dropSecrets);
 			arming = 0;
 			dropSecrets = false;
 			if (editId === id) resetForm();
+			// The response's secrets_dropped is the truth the operator
+			// needs most when it differs from what they asked for: a
+			// shared secret survives, and believing it gone is false
+			// confidence.
+			if (askedDrop) {
+				notice = r.secrets_dropped
+					? 'profile deleted — stored secret deleted too'
+					: 'profile deleted — secret kept: still shared with another profile';
+			}
 			await refreshSSHProfiles();
 		} catch (e) {
 			err = e instanceof ApiError ? e.message : 'delete failed';
@@ -98,6 +112,7 @@
 	// the global prompt with the retest as the retry operation.
 	async function testConn(p: SSHProfile) {
 		err = '';
+		notice = '';
 		connState = { ...connState, [p.id]: '…' };
 		try {
 			const r = await api.connectSSHProfile(p.id);
@@ -116,6 +131,7 @@
 			}
 			connState = { ...connState, [p.id]: '' };
 			err = e instanceof ApiError ? e.message : 'connect failed';
+			notice = '';
 		}
 	}
 </script>
@@ -152,6 +168,7 @@
 	{/if}
 	<input class="mt" placeholder="remote shell (optional — e.g. /bin/bash)" autocapitalize="off" bind:value={fShell} />
 	{#if err}<div class="merr">{err}</div>{/if}
+	{#if notice}<div class="mnote">{notice}</div>{/if}
 	<div class="mcta">
 		<button class="msave" disabled={!valid} onclick={() => void save()}>
 			{editId ? 'update' : 'save'}
@@ -192,6 +209,11 @@
 <style>
 	/* Panel-shared form chrome — the exact rules LeftPanel scopes to
 	   itself; Svelte scoping means each component carries its own copy. */
+	.mnote {
+		color: #7ee2a8;
+		font-size: 11px;
+		padding: 4px 2px;
+	}
 	.mt {
 		background: #0d1117;
 		border: 1px solid #22304a;
