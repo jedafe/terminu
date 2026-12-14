@@ -31,12 +31,13 @@ type ctl struct {
 
 // s→c control frames. Binary s→c frames = seq-prefixed PTY output.
 type helloMsg struct {
-	Type      string `json:"type"`
-	SessionID string `json:"session_id"`
-	Cols      int    `json:"cols"`
-	Rows      int    `json:"rows"`
-	State     string `json:"state"`
-	NextSeq   uint64 `json:"next_seq"`
+	Type           string `json:"type"`
+	SessionID      string `json:"session_id"`
+	Cols           int    `json:"cols"`
+	Rows           int    `json:"rows"`
+	State          string `json:"state"`
+	NextSeq        uint64 `json:"next_seq"`
+	StreamInstance string `json:"stream_instance,omitempty"`
 }
 type eofMsg struct {
 	Type     string `json:"type"`
@@ -120,6 +121,15 @@ func sendStateFrames(c *websocket.Conn, u session.StateUpdate, pending *adapter.
 
 func (s *Server) wsSession(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	// Node-target live sessions are mirror-backed — no local PTY exists.
+	// The branch precedes the PTY attach path entirely (§15).
+	if s.nodes != nil {
+		if rec, gerr := s.mgr.Get(r.Context(), id); gerr == nil &&
+			rec.Target.Kind == "node" && !session.IsFinished(rec.State) {
+			s.wsNodeSession(w, r, rec)
+			return
+		}
+	}
 	sess, err := s.mgr.Attach(id)
 	if err != nil {
 		rec, gerr := s.mgr.Get(r.Context(), id)

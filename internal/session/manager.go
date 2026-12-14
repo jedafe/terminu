@@ -316,6 +316,34 @@ func (m *Manager) PlanSpawn(req domain.SpawnRequest) (*SpawnPlan, error) {
 	}, nil
 }
 
+// InsertNodeSession persists a node-target session row in `starting` —
+// durable intent before dispatch, never a PTY. The node plane owns the
+// process truth asynchronously; spawn_result/exit frames advance the row.
+// The cap check is atomic with the insert under spawnMu, same as local.
+func (m *Manager) InsertNodeSession(ctx context.Context, rec *domain.Session) error {
+	m.spawnMu.Lock()
+	defer m.spawnMu.Unlock()
+	n, err := m.q.CountLiveSessions(ctx)
+	if err != nil {
+		return err
+	}
+	if int(n) >= m.cfg.MaxSessions {
+		return ErrLimit
+	}
+	if err := m.q.CreateSession(ctx, gen.CreateSessionParams{
+		ID: rec.ID, Name: rec.Name,
+		TargetKind: rec.Target.Kind, TargetID: rec.Target.ID,
+		Cwd: rec.Cwd, Shell: rec.Shell,
+		State: string(rec.State), Cols: int64(rec.Cols), Rows: int64(rec.Rows),
+		Tool: rec.Tool, Argv: argvJSON(rec.Argv),
+	}); err != nil {
+		return err
+	}
+	_ = m.q.LogSessionState(ctx, gen.LogSessionStateParams{
+		SessionID: rec.ID, State: string(domain.StateStarting)})
+	return nil
+}
+
 // Spawn creates the DB row then the PTY. Called only via broker.Execute
 // in production; tests may use this convenience wrapper directly.
 func (m *Manager) Spawn(ctx context.Context, req domain.SpawnRequest) (*domain.Session, error) {

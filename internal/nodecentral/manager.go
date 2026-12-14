@@ -1,0 +1,289 @@
+// Ref: .teos/sections/15-remote-node-daemon.md
+// Central node-control plane: enrollment state, machine-channel registry,
+// inventory reconciliation, and per-session mirror truth. One active
+// channel per node; a valid node key is never authority over other nodes.
+package nodecentral
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"log/slog"
+	"sync"
+	"time"
+
+	"github.com/jedafe/terminu/internal/config"
+	"github.com/jedafe/terminu/internal/db/gen"
+)
+
+// Manager owns the central side of every node-control channel: handshake,
+// registry, replacement discipline, and reconciliation state. It never
+// executes anything itself — spawn/terminate intent arrives through the
+// brokered operator paths and leaves as machine frames.
+type Manager struct {
+	cfg *config.Config
+	q   *gen.Queries
+	db  *sql.DB // raw handle for the atomic consume+create transaction
+
+	mu        sync.Mutex
+	channels  map[string]*channel // node ID → active channel
+	enrollLog map[string][]time.Time
+
+	// replaceLog bounds authenticated replacement cadence per node —
+	// copied state directories must not flap forever.
+	replaceLog map[string][]time.Time
+
+	// halfOpen tracks pre-auth upgrades globally — the distributed-probe
+	// bound per-IP limiting cannot provide.
+	halfOpenMu sync.Mutex
+	halfOpen   map[string]int // source key → in-flight handshake count
+	halfOpenAt map[string][]time.Time
+
+	// events fans operator-visible node facts into /ws/events. Wired by
+	// the server — nil in unit tests, which assert DB truth instead.
+	emit func(event string, payload map[string]any)
+
+	// mirrors track per-session central output truth keyed by session ID.
+	mirrorsMu sync.Mutex
+	mirrors   map[string]*Mirror
+
+	now func() time.Time
+}
+
+// New constructs the central node plane.
+func New(cfg *config.Config, q *gen.Queries, db *sql.DB) *Manager {
+	return &Manager{
+		cfg:        cfg,
+		q:          q,
+		db:         db,
+		channels:   map[string]*channel{},
+		enrollLog:  map[string][]time.Time{},
+		replaceLog: map[string][]time.Time{},
+		halfOpen:   map[string]int{},
+		halfOpenAt: map[string][]time.Time{},
+		mirrors:    map[string]*Mirror{},
+		now:        time.Now,
+	}
+}
+
+// SetEmitter wires the operator-visible event fanout.
+func (m *Manager) SetEmitter(f func(event string, payload map[string]any)) {
+	m.mu.Lock()
+	m.emit = f
+	m.mu.Unlock()
+}
+
+func (m *Manager) emitEvent(event string, payload map[string]any) {
+	m.mu.Lock()
+	f := m.emit
+	m.mu.Unlock()
+	if f != nil {
+		f(event, payload)
+	}
+}
+
+// newID renders the catalogued compact lowercase-hex correlation shape.
+func newID(prefix string) string {
+	buf := make([]byte, 8)
+	if _, err := rand.Read(buf); err != nil {
+		panic(err) // crypto/rand failure is process-fatal, not recoverable
+	}
+	return prefix + hex.EncodeToString(buf)
+}
+
+// ErrChannelOffline marks session-affecting dispatch against a node with
+// no active reconciled channel — callers surface node_unreachable.
+var ErrChannelOffline = errors.New("node channel offline")
+
+// ErrNotReconciled marks dispatch attempted before inventory completion —
+// the handshake alone is never proof central and node agree.
+var ErrNotReconciled = errors.New("channel inventory not reconciled")
+
+// onlineChannel returns the node's active reconciled channel or nil.
+func (m *Manager) onlineChannel(nodeID string) *channel {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ch := m.channels[nodeID]
+	if ch == nil || !ch.reconciled() {
+		return nil
+	}
+	return ch
+}
+
+// ChannelState is the operator-visible reachability projection input.
+type ChannelState struct {
+	Online   bool
+	Replaced bool
+	NodeID   string
+	ConnID   string
+	Instance string
+	Since    time.Time
+	BuildVer string
+}
+
+// State reports the node's current channel facts for reachability
+// projection — derived, never stored node truth.
+func (m *Manager) State(nodeID string) ChannelState {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ch := m.channels[nodeID]
+	if ch == nil {
+		return ChannelState{NodeID: nodeID}
+	}
+	return ChannelState{
+		Online: true, NodeID: nodeID, ConnID: ch.connID,
+		Instance: ch.instance, Since: ch.activatedAt, BuildVer: ch.buildVer,
+	}
+}
+
+// enrollLog bounds the public enrollment exchange per source IP.
+//
+// AdmitUpgrade applies the half-open admission discipline — per-source
+// cadence plus the global cap — before an upgrade consumes handshake
+// resources.
+func (m *Manager) AdmitUpgrade(sourceKey string) error {
+	return m.admission(sourceKey)
+}
+
+// ServeChannel runs one machine connection through handshake/inventory/
+// steady state. Exported for the ws endpoint; returns when the channel dies.
+func (m *Manager) ServeChannel(ctx context.Context, ws wsConn, sourceKey string) {
+	m.serve(ctx, ws, sourceKey)
+}
+
+// EnrollAdmission implements TU_NODE_ENROLL_ATTEMPTS_PER_MIN — the public
+// endpoint is deliberately unauthenticated, so source cadence is the only
+// pre-validation bound.
+func (m *Manager) EnrollAdmission(sourceKey string) bool {
+	m.halfOpenMu.Lock()
+	defer m.halfOpenMu.Unlock()
+	return rateLimitSlot(m.enrollLog, sourceKey, m.cfg.NodeEnrollAttemptsPerMin, m.now())
+}
+
+// RevokeChannel closes any active channel for a node whose trust just
+// ended — revocation applies now, not at the next reconnect.
+func (m *Manager) RevokeChannel(nodeID string) {
+	m.mu.Lock()
+	ch := m.channels[nodeID]
+	m.mu.Unlock()
+	if ch != nil {
+		ch.closeWithReason(reasonRevoked, "node trust revoked")
+	}
+}
+
+// Close shuts every channel — central shutdown is a transport loss the
+// nodes reconnect from, never a revocation.
+func (m *Manager) Close() {
+	m.mu.Lock()
+	chs := make([]*channel, 0, len(m.channels))
+	for _, ch := range m.channels {
+		chs = append(chs, ch)
+	}
+	m.mu.Unlock()
+	for _, ch := range chs {
+		ch.closeWithReason("transport_loss", "central shutting down")
+	}
+}
+
+// rateLimitSlot implements the per-key fixed-window attempt discipline
+// shared by enrollment, half-open upgrades, and replacements.
+func rateLimitSlot(log map[string][]time.Time, key string, perMin int, now time.Time) bool {
+	cutoff := now.Add(-time.Minute)
+	kept := log[key][:0]
+	for _, t := range log[key] {
+		if t.After(cutoff) {
+			kept = append(kept, t)
+		}
+	}
+	log[key] = kept
+	if len(kept) >= perMin {
+		return false
+	}
+	log[key] = append(log[key], now)
+	return true
+}
+
+// admission decides whether a new upgrade may proceed to handshake —
+// both the per-source cadence and the global half-open cap bind here.
+func (m *Manager) admission(sourceKey string) error {
+	m.halfOpenMu.Lock()
+	defer m.halfOpenMu.Unlock()
+	total := 0
+	for _, n := range m.halfOpen {
+		total += n
+	}
+	if total >= m.cfg.NodeMachineHalfOpenMax {
+		return fmt.Errorf("global half-open cap reached")
+	}
+	if !rateLimitSlot(m.halfOpenAt, sourceKey, m.cfg.NodeMachineHalfOpenPerMin, m.now()) {
+		return fmt.Errorf("per-source half-open cadence exceeded")
+	}
+	return nil
+}
+
+func (m *Manager) halfOpenBegin(sourceKey string) {
+	m.halfOpenMu.Lock()
+	m.halfOpen[sourceKey]++
+	m.halfOpenMu.Unlock()
+}
+
+func (m *Manager) halfOpenEnd(sourceKey string) {
+	m.halfOpenMu.Lock()
+	if m.halfOpen[sourceKey] <= 1 {
+		delete(m.halfOpen, sourceKey)
+	} else {
+		m.halfOpen[sourceKey]--
+	}
+	m.halfOpenMu.Unlock()
+}
+
+// MirrorFor returns the central mirror for one node session — nil when
+// the session is unknown to the node plane (a local/ssh session).
+func (m *Manager) MirrorFor(sessionID string) *Mirror {
+	m.mirrorsMu.Lock()
+	defer m.mirrorsMu.Unlock()
+	return m.mirrors[sessionID]
+}
+
+// activation is the channel registry insert with replacement discipline:
+// a second fully authenticated channel for the same node closes the
+// older one with reason replaced, rate-bounded and audited.
+func (m *Manager) activation(ch *channel) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !rateLimitSlot(m.replaceLog, ch.nodeID, m.cfg.NodeChannelReplacePerMin, m.now()) {
+		return fmt.Errorf("replacement cadence exceeded")
+	}
+	if old := m.channels[ch.nodeID]; old != nil && old != ch {
+		slog.Info("node channel replaced", "node", ch.nodeID, "old_conn", old.connID, "new_conn", ch.connID)
+		go old.closeWithReason("replaced", "superseded by newer authenticated channel")
+	}
+	m.channels[ch.nodeID] = ch
+	return nil
+}
+
+func (m *Manager) deactivation(ch *channel) {
+	m.mu.Lock()
+	if m.channels[ch.nodeID] == ch {
+		delete(m.channels, ch.nodeID)
+	}
+	m.mu.Unlock()
+	m.emitEvent("node.connection", map[string]any{
+		"node_id": ch.nodeID, "state": "offline",
+	})
+}
+
+// RevokeChannelForTest force-closes the node's live channel — test-only
+// partition simulation; production severance is transport truth, not a
+// manager call.
+func (m *Manager) RevokeChannelForTest(nodeID string) {
+	m.mu.Lock()
+	ch := m.channels[nodeID]
+	m.mu.Unlock()
+	if ch != nil {
+		ch.closeWithReason("replaced", "test partition")
+	}
+}

@@ -21,6 +21,7 @@ import (
 	"github.com/jedafe/terminu/internal/conn"
 	"github.com/jedafe/terminu/internal/db/gen"
 	"github.com/jedafe/terminu/internal/domain"
+	"github.com/jedafe/terminu/internal/nodecentral"
 	"github.com/jedafe/terminu/internal/registry"
 	"github.com/jedafe/terminu/internal/secrets"
 	"github.com/jedafe/terminu/internal/session"
@@ -40,6 +41,11 @@ type Server struct {
 	// (tests construct Server as a struct literal, so injection is a
 	// setter, matching the broker/manager pattern).
 	sshConn *conn.Manager
+
+	// nodes is the central node-control plane — wired by SetNodes.
+	nodes *nodecentral.Manager
+	// startedAt anchors the node boot-grace reachability window
+	startedAt time.Time
 
 	// secretStore is the §09 store in its own right — wired by SetSecrets.
 	// It is NOT reached through the SSH manager: secrets serve SSH today
@@ -76,7 +82,8 @@ func (s *Server) proxyTrust() *proxyTrust {
 
 func New(cfg *config.Config, q *gen.Queries, a *auth.Service, b *broker.Broker, m *session.Manager, bus *session.EventBus, reg *registry.Registry) *Server {
 	s := &Server{cfg: cfg, q: q, auth: a, br: b, mgr: m, bus: bus, reg: reg, mux: http.NewServeMux(),
-		throttle: loginThrottle{fails: map[string][]time.Time{}}, probeAt: map[string]time.Time{}}
+		throttle: loginThrottle{fails: map[string][]time.Time{}}, probeAt: map[string]time.Time{},
+		startedAt: time.Now()}
 	// §04: slash detection rides gate events — a rendered /-menu lands
 	// in the store without waiting for a context fetch.
 	m.SetSlashDetect(s.slashDetect)
@@ -100,6 +107,44 @@ func (s *Server) watchCatalogInstallExits() {
 			s.invalidateModelScan()
 		}
 	}
+}
+
+// SetNodes wires the central node-control plane and its event fanout.
+func (s *Server) SetNodes(n *nodecentral.Manager) {
+	s.nodes = n
+	n.SetEmitter(func(event string, payload map[string]any) {
+		ev := session.Event{Type: event}
+		if v, ok := payload["node_id"].(string); ok {
+			ev.NodeID = v
+		}
+		if v, ok := payload["state"].(string); ok {
+			ev.State = v
+		}
+		if v, ok := payload["reason"].(string); ok {
+			ev.Reason = v
+		}
+		if v, ok := payload["op_id"].(string); ok {
+			ev.OpID = v
+		}
+		if v, ok := payload["kind"].(string); ok {
+			ev.OpKind = v
+		}
+		if v, ok := payload["stage"].(string); ok {
+			ev.OpStage = v
+		}
+		if v, ok := payload["error_class"].(string); ok {
+			ev.ErrorClass = v
+		}
+		if v, ok := payload["session_id"].(string); ok {
+			ev.SessionID = v
+		}
+		s.bus.Pub(ev)
+	})
+}
+
+// nodesEmitEvent fans operator-visible node facts into /ws/events.
+func (s *Server) nodesEmitEvent(event, nodeID string) {
+	s.bus.Pub(session.Event{Type: event, NodeID: nodeID})
 }
 
 func (s *Server) Handler() http.Handler { return s.rateLimitMiddleware(s.originMiddleware(s.mux)) }
@@ -200,6 +245,11 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/system/health", s.health)
 	s.mux.HandleFunc("GET /api/system/version", s.version) // catalog: public
 	s.mux.HandleFunc("POST /api/auth/login", s.login)
+	// public machine endpoints (catalog): enrollment carries its own
+	// one-time credential; the control channel authenticates by Ed25519
+	// proof — no cookie/browser-origin auth on either.
+	s.mux.HandleFunc("POST /api/nodes/enroll", s.machineEnroll)
+	s.mux.HandleFunc("/ws/node-control", s.wsNodeControl)
 
 	// authed REST
 	s.mux.HandleFunc("POST /api/auth/logout", s.requireAuth(s.logout))
@@ -258,6 +308,20 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/workspaces", s.requireAuth(s.listWorkspaces))
 	s.mux.HandleFunc("PUT /api/workspaces/{id}", s.requireAuth(s.putWorkspace))
 	s.mux.HandleFunc("GET /api/audit", s.requireRole("admin", s.listAudit))
+
+	// nodes — operator surface (catalog: static segments before {id})
+	s.mux.HandleFunc("GET /api/nodes", s.requireAuth(s.listNodes))
+	s.mux.HandleFunc("POST /api/nodes/enrollments", s.requireAuth(s.createEnrollment))
+	s.mux.HandleFunc("GET /api/nodes/enrollments", s.requireAuth(s.listEnrollments))
+	s.mux.HandleFunc("GET /api/nodes/enrollments/{id}", s.requireAuth(s.getEnrollment))
+	s.mux.HandleFunc("DELETE /api/nodes/enrollments/{id}", s.requireAuth(s.revokeEnrollment))
+	s.mux.HandleFunc("GET /api/nodes/operations", s.requireAuth(s.listNodeOperations))
+	s.mux.HandleFunc("GET /api/nodes/operations/{op_id}", s.requireAuth(s.getNodeOperation))
+	s.mux.HandleFunc("GET /api/nodes/{id}", s.requireAuth(s.getNode))
+	s.mux.HandleFunc("PATCH /api/nodes/{id}", s.requireAuth(s.patchNode))
+	s.mux.HandleFunc("POST /api/nodes/{id}/revoke", s.requireAuth(s.revokeNode))
+	s.mux.HandleFunc("DELETE /api/nodes/{id}", s.requireAuth(s.forgetNode))
+	s.mux.HandleFunc("GET /api/sessions/{id}/snapshots/{snapshot_id}", s.requireAuth(s.sessionSnapshot))
 
 	// websockets
 	s.mux.HandleFunc("/ws/session/{id}", s.requireAuth(s.wsSession))
@@ -463,6 +527,12 @@ func (s *Server) spawnSession(w http.ResponseWriter, r *http.Request) {
 		Actor: p, Action: "terminal.spawn",
 		Target: req.Target, Risk: broker.RiskControlled,
 	}
+	// Node targets take the asynchronous durable path — never a network
+	// round trip pretended as local exec truth (catalog/§15).
+	if strings.HasPrefix(req.Target, "node:") {
+		s.spawnNodeSession(w, r, req, op)
+		return
+	}
 	// Policy ordering comes before validation, as Execute has always
 	// provided; planning then computes the literal placement wrapper argv
 	// before the broker writes its intent row or starts any process.
@@ -573,6 +643,13 @@ func (s *Server) killSession(w http.ResponseWriter, r *http.Request) {
 		action = "session.delete"
 	}
 	op := broker.Op{Actor: p, Action: action, Target: id, Risk: broker.RiskControlled}
+	// Node-target live sessions terminate through the machine channel —
+	// durable intent, honest queued/immediate distinction, never a
+	// pretend-local kill (§15/catalog).
+	if !finished && rec.Target.Kind == "node" {
+		s.killNodeSession(w, r, rec, op)
+		return
+	}
 	err = s.br.Execute(r.Context(), op, func() error {
 		if finished {
 			return s.mgr.Delete(r.Context(), id)
@@ -631,7 +708,16 @@ func (s *Server) clearFinished(w http.ResponseWriter, r *http.Request) {
 // search/pages per section-03. ?offset=N pages: bytes before it are
 // skipped; X-Total-Size reports the full retained size.
 func (s *Server) scrollback(w http.ResponseWriter, r *http.Request) {
-	data, err := s.mgr.Scrollback(r.PathValue("id"))
+	id := r.PathValue("id")
+	// Node sessions serve the mirror byte projection — never bytes
+	// concatenated across a loss/checkpoint frontier (catalog/§15).
+	if s.nodes != nil {
+		if rec, gerr := s.mgr.Get(r.Context(), id); gerr == nil && rec.Target.Kind == "node" {
+			s.nodeScrollback(w, r, id)
+			return
+		}
+	}
+	data, err := s.mgr.Scrollback(id)
 	if err != nil {
 		writeErr(w, 404, "session_not_found", "no such session")
 		return

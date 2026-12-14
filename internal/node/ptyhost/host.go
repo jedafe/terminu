@@ -155,6 +155,43 @@ func (h *Host) prepare() error {
 	return nil
 }
 
+// StopForTest force-drains the host — every session terminated with
+// real process-group semantics, then the lifecycle exits. Production
+// never calls this: host survival across control death is the entire
+// design point. Test harnesses use it so in-process hosts do not leak
+// zombie PTYs and goroutines across a shared test binary.
+func (h *Host) StopForTest() {
+	h.mu.Lock()
+	ids := make([]string, 0, len(h.sessions))
+	for id := range h.sessions {
+		ids = append(ids, id)
+	}
+	h.mu.Unlock()
+	for _, id := range ids {
+		h.handleTerminate(&hcontrol.Terminate{
+			Envelope:  hcontrol.Envelope{V: 1, Type: hcontrol.TTerminate},
+			OpID:      "test-stop",
+			SessionID: id,
+		})
+	}
+	// wait for exits to settle, then end the lifecycle
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		h.mu.Lock()
+		n := len(h.sessions)
+		h.mu.Unlock()
+		if n == 0 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	select {
+	case <-h.exitNow:
+	default:
+		close(h.exitNow)
+	}
+}
+
 // Run executes the host lifecycle: prepare, relay scheduler, rendezvous
 // connect loop. It returns when the retiring drain completes.
 func (h *Host) Run() error {

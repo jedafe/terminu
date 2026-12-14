@@ -14,7 +14,34 @@ export type SessionEvents = {
 	state?: (m: StateFrame) => void;
 	prompt?: (p: PromptFrame) => void;
 	promptClear?: () => void;
+	// node-target advisory plane (§15): loss/checkpoint barriers and
+	// bounded input uncertainty — display-only notices, never keystroke
+	// replay and never silent continuity
+	outputLoss?: (m: OutputLossFrame) => void;
+	inputGap?: (m: InputGapFrame) => void;
+	inputBackpressured?: (m: InputBackpressuredFrame) => void;
 };
+
+// Ref: .teos/conventions/websocket-message-catalog.md — node advisory frames.
+export interface OutputLossFrame {
+	lost_from?: number | null;
+	lost_to?: number | null;
+	snapshot_id?: string | null;
+	repair_seq?: number | null;
+	reason: string;
+}
+export interface InputGapFrame {
+	epoch?: number | null;
+	seen?: number | null;
+	applied?: number | null;
+	highwater?: number | null;
+	uncertain: number;
+	reason: string;
+}
+export interface InputBackpressuredFrame {
+	dropped: number;
+	reason: string;
+}
 
 // Ref: .teos/conventions/websocket-message-catalog.md — detection frames.
 export interface StateFrame {
@@ -52,6 +79,11 @@ const STABLE_MS = 5000;
 export class SessionClient {
 	private ws: WebSocket | null = null;
 	private lastSeq = 0;
+	// the output-mirror incarnation central last confirmed — node sessions
+	// only. Reattach carries it so central can distinguish a satisfiable
+	// in-incarnation resume from a full checkpoint resync; absent on
+	// targets whose central mirror never survives restart anyway.
+	private streamInstance = '';
 	private tries = 0;
 	private closed = false;
 	private live = false;
@@ -72,7 +104,9 @@ export class SessionClient {
 
 		ws.onopen = () => {
 			this.live = false; // replay precedes hello on every (re)attach
-			ws.send(JSON.stringify({ type: 'attach', last_seq: this.lastSeq }));
+			const attach: Record<string, unknown> = { type: 'attach', last_seq: this.lastSeq };
+			if (this.streamInstance) attach.stream_instance = this.streamInstance;
+			ws.send(JSON.stringify(attach));
 		};
 		ws.onmessage = (e) => {
 			if (e.data instanceof ArrayBuffer) {
@@ -97,6 +131,10 @@ export class SessionClient {
 					// loops pin at maximum reconnect rate.
 					this.helloAt = Date.now();
 					this.live = true;
+					// incarnation truth: a changed/absent instance means the
+					// client-facing sequence namespace reset — the byte cursor
+					// alone is never proof of continuity across it
+					this.streamInstance = typeof msg.stream_instance === 'string' ? msg.stream_instance : '';
 					this.ev.open(msg.next_seq);
 					break;
 				case 'eof':
@@ -117,6 +155,15 @@ export class SessionClient {
 					break;
 				case 'prompt_clear':
 					this.ev.promptClear?.();
+					break;
+				case 'output_loss':
+					this.ev.outputLoss?.(msg);
+					break;
+				case 'input_gap':
+					this.ev.inputGap?.(msg);
+					break;
+				case 'input_backpressured':
+					this.ev.inputBackpressured?.(msg);
 					break;
 			}
 		};

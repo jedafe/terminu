@@ -23,6 +23,7 @@ import (
 	"github.com/jedafe/terminu/internal/conn"
 	"github.com/jedafe/terminu/internal/db"
 	"github.com/jedafe/terminu/internal/db/gen"
+	"github.com/jedafe/terminu/internal/nodecentral"
 	"github.com/jedafe/terminu/internal/registry"
 	"github.com/jedafe/terminu/internal/secrets"
 	"github.com/jedafe/terminu/internal/server"
@@ -138,6 +139,11 @@ func run() error {
 	srv := server.New(cfg, q, authSvc, br, mgr, bus, reg)
 	srv.SetSSH(sshMgr)
 	srv.SetSecrets(secretStore)
+
+	// §15: the central node-control plane — machine channels, enrollment,
+	// reconciliation. Node events ride the same bus as ssh.connection.
+	nodeMgr := nodecentral.New(cfg, q, d)
+	srv.SetNodes(nodeMgr)
 
 	addr := cfg.Bind + ":" + strconv.Itoa(cfg.Port)
 	hs := &http.Server{

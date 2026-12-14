@@ -3,14 +3,10 @@ INSERT INTO sessions (id, name, target_kind, target_id, cwd, shell, state, works
 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
 
 -- name: GetSession :one
-SELECT id, name, target_kind, target_id, cwd, shell, state, exit_code,
-       workspace_id, cols, rows, created_at, detached_at, ended_at, tool, argv
-FROM sessions WHERE id = ?;
+SELECT * FROM sessions WHERE id = ?;
 
 -- name: ListSessions :many
-SELECT id, name, target_kind, target_id, cwd, shell, state, exit_code,
-       workspace_id, cols, rows, created_at, detached_at, ended_at, tool, argv
-FROM sessions ORDER BY created_at DESC;
+SELECT * FROM sessions ORDER BY created_at DESC;
 
 -- name: UpdateSessionState :exec
 UPDATE sessions SET state = ? WHERE id = ?;
@@ -64,9 +60,7 @@ WHERE state IN ('starting','working','waiting-for-input','undetectable');
 -- name: ListEndedAgentSessions :many
 -- Done/error agent rows from the last hour - the agent registry's
 -- terminal tail (section 05 ordering: waiting -> working -> done/error recent).
-SELECT id, name, target_kind, target_id, cwd, shell, state, exit_code,
-       workspace_id, cols, rows, created_at, detached_at, ended_at, tool, argv
-FROM sessions
+SELECT * FROM sessions
 WHERE tool != '' AND state IN ('done','error')
   AND ended_at > strftime('%Y-%m-%dT%H:%M:%fZ','now','-1 hour')
 ORDER BY ended_at DESC LIMIT 20;

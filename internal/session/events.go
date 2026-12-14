@@ -40,6 +40,16 @@ type Event struct {
 	Level      string `json:"level,omitempty"`
 	Transition string `json:"transition,omitempty"`
 
+	// node.connection / node.changed / node.operation frames (catalog):
+	// node truth rides these fields — never session data, never secret
+	// material. OpID/OpKind/OpStage/ErrorClass carry the durable
+	// node_ops projection for assisted lifecycle operations.
+	NodeID     string `json:"node_id,omitempty"`
+	OpID       string `json:"op_id,omitempty"`
+	OpKind     string `json:"kind,omitempty"`
+	OpStage    string `json:"stage,omitempty"`
+	ErrorClass string `json:"error_class,omitempty"`
+
 	// ssh.connection frame (catalog): {profile_id, state, reason?}. The
 	// conn state rides the shared State field — the union-shape bus struct
 	// already carries it as a string, and the catalog's wire key is the

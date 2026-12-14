@@ -61,6 +61,33 @@ type Config struct {
 	RateReadPerMin   int
 	TrustedProxy     string
 	RateMutatePerMin int
+
+	// Node machine-channel knobs central reads (env-vars-catalog machine
+	// tier). Numeric values are strictly validated at load: zero/negative/
+	// malformed fail config load rather than silently clamping.
+	NodeEnrollTTLSec          int
+	NodeEnrollMaxTTLSec       int
+	NodeEnrollBundleMaxKB     int
+	NodeEnrollExchangeMaxKB   int
+	NodeEnrollAttemptsPerMin  int
+	NodeMachineHalfOpenPerMin int
+	NodeMachineHalfOpenMax    int
+	NodeChannelReplacePerMin  int
+	NodeControlKeepaliveSec   int
+	NodeHandshakeTimeoutSec   int
+	NodeUnknownGraceSec       int
+	NodeControlMaxFrameKB     int
+	NodeInventoryMaxKB        int
+	NodeOutputCreditKB        int
+	NodeStreamChunkKB         int
+	NodeSnapshotMaxKB         int
+	NodeInputWindowFrames     int
+	NodeProbeMaxInFlight      int
+	NodeDistDir               string
+	NodeDistBaseURL           string
+	NodeDistMaxArtifacts      int
+	NodeBootstrapTimeoutSec   int
+	NodeSSHOpTimeoutSec       int
 }
 
 // SessionHostUser is the effective account session-side filesystem and
@@ -106,6 +133,21 @@ func getint(key string, def int) int {
 	return def
 }
 
+// strictPositiveInt implements the machine-tier numeric discipline:
+// zero, negative, or malformed values fail config load rather than
+// clamping into a silent lie about machine-protocol bounds.
+func strictPositiveInt(key string, def int) (int, error) {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return def, nil
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n <= 0 {
+		return 0, fmt.Errorf("%s=%q — machine-tier numeric knobs must be positive integers", key, v)
+	}
+	return n, nil
+}
+
 func getbool(key string, def bool) bool {
 	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
 		return v == "1" || strings.EqualFold(v, "true") || strings.EqualFold(v, "yes")
@@ -140,6 +182,28 @@ func Load() (*Config, error) {
 		AuditProbeRetentionDays:     90,
 		RateReadPerMin:              300,
 		RateMutatePerMin:            120,
+		NodeEnrollTTLSec:            900,
+		NodeEnrollMaxTTLSec:         86400,
+		NodeEnrollBundleMaxKB:       64,
+		NodeEnrollExchangeMaxKB:     64,
+		NodeEnrollAttemptsPerMin:    10,
+		NodeMachineHalfOpenPerMin:   30,
+		NodeMachineHalfOpenMax:      64,
+		NodeChannelReplacePerMin:    5,
+		NodeControlKeepaliveSec:     10,
+		NodeHandshakeTimeoutSec:     10,
+		NodeUnknownGraceSec:         120,
+		NodeControlMaxFrameKB:       256,
+		NodeInventoryMaxKB:          256,
+		NodeOutputCreditKB:          256,
+		NodeStreamChunkKB:           16,
+		NodeSnapshotMaxKB:           2048,
+		NodeInputWindowFrames:       64,
+		NodeProbeMaxInFlight:        8,
+		NodeDistBaseURL:             "https://github.com/jedafe/terminu/releases/download",
+		NodeDistMaxArtifacts:        10,
+		NodeBootstrapTimeoutSec:     180,
+		NodeSSHOpTimeoutSec:         300,
 	}
 	applyToml(c)
 	c.Port = getint("TU_PORT", c.Port)
@@ -190,6 +254,45 @@ func Load() (*Config, error) {
 	c.RateMutatePerMin = getint("TU_RATE_MUTATE_PER_MIN", c.RateMutatePerMin)
 	c.TrustedProxy = getenv("TU_TRUSTED_PROXY", c.TrustedProxy)
 	c.WSCompression = getenv("TU_WS_COMPRESSION", c.WSCompression)
+
+	for _, kv := range []struct {
+		key string
+		dst *int
+	}{
+		{"TU_NODE_ENROLL_TTL_S", &c.NodeEnrollTTLSec},
+		{"TU_NODE_ENROLL_MAX_TTL_S", &c.NodeEnrollMaxTTLSec},
+		{"TU_NODE_ENROLL_BUNDLE_MAX_KB", &c.NodeEnrollBundleMaxKB},
+		{"TU_NODE_ENROLL_EXCHANGE_MAX_KB", &c.NodeEnrollExchangeMaxKB},
+		{"TU_NODE_ENROLL_ATTEMPTS_PER_MIN", &c.NodeEnrollAttemptsPerMin},
+		{"TU_NODE_MACHINE_HALF_OPEN_PER_MIN", &c.NodeMachineHalfOpenPerMin},
+		{"TU_NODE_MACHINE_HALF_OPEN_MAX", &c.NodeMachineHalfOpenMax},
+		{"TU_NODE_CHANNEL_REPLACE_PER_MIN", &c.NodeChannelReplacePerMin},
+		{"TU_NODE_CONTROL_KEEPALIVE_S", &c.NodeControlKeepaliveSec},
+		{"TU_NODE_HANDSHAKE_TIMEOUT_S", &c.NodeHandshakeTimeoutSec},
+		{"TU_NODE_UNKNOWN_GRACE_S", &c.NodeUnknownGraceSec},
+		{"TU_NODE_CONTROL_MAX_FRAME_KB", &c.NodeControlMaxFrameKB},
+		{"TU_NODE_INVENTORY_MAX_KB", &c.NodeInventoryMaxKB},
+		{"TU_NODE_OUTPUT_CREDIT_KB", &c.NodeOutputCreditKB},
+		{"TU_NODE_STREAM_CHUNK_KB", &c.NodeStreamChunkKB},
+		{"TU_NODE_SNAPSHOT_MAX_KB", &c.NodeSnapshotMaxKB},
+		{"TU_NODE_INPUT_WINDOW_FRAMES", &c.NodeInputWindowFrames},
+		{"TU_NODE_PROBE_MAX_IN_FLIGHT", &c.NodeProbeMaxInFlight},
+		{"TU_NODE_DIST_MAX_ARTIFACTS", &c.NodeDistMaxArtifacts},
+		{"TU_NODE_BOOTSTRAP_TIMEOUT_S", &c.NodeBootstrapTimeoutSec},
+		{"TU_NODE_SSH_OP_TIMEOUT_S", &c.NodeSSHOpTimeoutSec},
+	} {
+		n, err := strictPositiveInt(kv.key, *kv.dst)
+		if err != nil {
+			return nil, err
+		}
+		*kv.dst = n
+	}
+	c.NodeDistDir = getenv("TU_NODE_DIST_DIR", filepath.Join(c.DataDir, "node-dist"))
+	c.NodeDistBaseURL = getenv("TU_NODE_DIST_BASE_URL", c.NodeDistBaseURL)
+	if c.NodeEnrollTTLSec > c.NodeEnrollMaxTTLSec {
+		return nil, fmt.Errorf("TU_NODE_ENROLL_TTL_S (%d) must be <= TU_NODE_ENROLL_MAX_TTL_S (%d)",
+			c.NodeEnrollTTLSec, c.NodeEnrollMaxTTLSec)
+	}
 
 	if c.SecretsKeyRotateFrom != "" && c.SecretsKey == "" {
 		return nil, fmt.Errorf("TU_SECRETS_KEY_ROTATE_FROM requires TU_SECRETS_KEY — rotation needs a target key")

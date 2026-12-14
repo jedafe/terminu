@@ -19,12 +19,15 @@ func usage() {
 
 usage:
   terminu-node version
+  terminu-node enroll <enrollment-bundle>
+  terminu-node run
+  terminu-node identity
   terminu-node pty-host <generation-key> <generation-instance> <rendezvous>
 
-pty-host is the internal control-plane invocation that owns PTYs for one
-host-runtime generation; it is launched by node-control, never directly
-by operators. Enrollment and service management land with Phase 07 tasks
-7.05+ — they are not implemented yet.
+enroll performs the one-time enrollment exchange against central using an
+operator-issued bundle; run executes the control plane. pty-host is the
+internal control-plane invocation that owns PTYs for one host-runtime
+generation; it is launched by node-control, never directly by operators.
 `)
 	os.Exit(2)
 }
@@ -36,6 +39,24 @@ func main() {
 	switch os.Args[1] {
 	case "version", "--version", "-v":
 		fmt.Println("terminu-node", buildinfo.Version)
+	case "enroll":
+		if len(os.Args) != 3 {
+			usage()
+		}
+		if err := runEnroll(os.Args[2]); err != nil {
+			fmt.Fprintf(os.Stderr, "terminu-node enroll: %v\n", err)
+			os.Exit(1)
+		}
+	case "run":
+		if err := runControl(); err != nil {
+			fmt.Fprintf(os.Stderr, "terminu-node run: %v\n", err)
+			os.Exit(1)
+		}
+	case "identity":
+		if err := runIdentity(); err != nil {
+			fmt.Fprintf(os.Stderr, "terminu-node identity: %v\n", err)
+			os.Exit(1)
+		}
 	case "pty-host":
 		if len(os.Args) != 5 {
 			usage()

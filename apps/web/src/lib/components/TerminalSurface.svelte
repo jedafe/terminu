@@ -483,6 +483,32 @@
 				promptClear: () => {
 					prompt = null;
 					onpromptclear?.();
+				},
+				// Ref: .teos/conventions/websocket-message-catalog.md — the
+				// node advisory plane. These are display-only notices: loss
+				// markers make the discontinuity visible rather than silent,
+				// input advisories tell the operator to retype — the client
+				// never replays keystrokes automatically (§15).
+				outputLoss: (m) => {
+					const span =
+						m.lost_from != null && m.lost_to != null
+							? `${m.lost_to - m.lost_from} bytes`
+							: 'an unknown amount';
+					term.write(
+						`
+[2m[output lost — ${span} missing across a node transport boundary${m.snapshot_id ? ', screen state repairable' : ''}][0m
+`
+					);
+				},
+				inputGap: (m) => {
+					toast(
+						`input uncertain: up to ${m.uncertain} keystroke${m.uncertain === 1 ? '' : 's'} may not have reached the shell after reconnect — check the line and retype`
+					);
+				},
+				inputBackpressured: (m) => {
+					toast(
+						`input dropped: ${m.dropped} keystroke${m.dropped === 1 ? '' : 's'} arrived while the node was unreachable — retype`
+					);
 				}
 			});
 			// Fit BEFORE connecting: the replay stream must arrive at the

@@ -17,6 +17,7 @@ import (
 // catalogued defaults; env overrides must parse as positive integers.
 type Config struct {
 	StateDir            string // TU_NODE_STATE_DIR
+	EnrollTimeoutS      int    // TU_NODE_ENROLL_TIMEOUT_S
 	HandshakeTimeoutS   int    // TU_NODE_HANDSHAKE_TIMEOUT_S
 	ReconnectInitialMS  int    // TU_NODE_RECONNECT_INITIAL_MS
 	ReconnectMaxS       int    // TU_NODE_RECONNECT_MAX_S
@@ -40,6 +41,7 @@ type Config struct {
 func Defaults() Config {
 	return Config{
 		StateDir:            defaultStateDir(),
+		EnrollTimeoutS:      15,
 		HandshakeTimeoutS:   10,
 		ReconnectInitialMS:  1000,
 		ReconnectMaxS:       30,
@@ -97,6 +99,7 @@ func Load() (Config, error) {
 		dst  *int
 	}
 	for _, k := range []knob{
+		{"TU_NODE_ENROLL_TIMEOUT_S", &c.EnrollTimeoutS},
 		{"TU_NODE_HANDSHAKE_TIMEOUT_S", &c.HandshakeTimeoutS},
 		{"TU_NODE_RECONNECT_INITIAL_MS", &c.ReconnectInitialMS},
 		{"TU_NODE_RECONNECT_MAX_S", &c.ReconnectMaxS},

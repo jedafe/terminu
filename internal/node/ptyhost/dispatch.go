@@ -36,6 +36,7 @@ func (h *Host) dispatch(conn *hcontrol.Conn) error {
 				return err
 			}
 			if perr := h.dispatchControl(frame); perr != nil {
+				h.log.Warn("host protocol error — connection fatal", "err", perr)
 				h.sendError(conn, "protocol_error", perr.Error(), "", "")
 				h.clearConn(conn)
 				return perr
@@ -285,6 +286,8 @@ func (h *Host) handleStreamResume(f *hcontrol.StreamResume) error {
 			SessionID:   s.id,
 			LostFrom:    f.Cursor,
 			LostTo:      base - 1,
+			BaseSeq:     base,
+			NextSeq:     next,
 			RepairSeq:   repairSeq,
 			SnapshotID:  snapID,
 			SnapshotErr: snapErr,

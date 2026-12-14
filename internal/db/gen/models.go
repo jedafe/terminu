@@ -133,23 +133,100 @@ type LaunchProfile struct {
 	Variants  string `json:"variants"`
 }
 
+type Node struct {
+	ID                    string         `json:"id"`
+	EnrollmentID          sql.NullString `json:"enrollment_id"`
+	DisplayName           string         `json:"display_name"`
+	PublicKey             string         `json:"public_key"`
+	KeyFingerprint        string         `json:"key_fingerprint"`
+	KeyVersion            int64          `json:"key_version"`
+	HighestKeyVersion     int64          `json:"highest_key_version"`
+	PendingPublicKey      sql.NullString `json:"pending_public_key"`
+	PendingKeyFingerprint sql.NullString `json:"pending_key_fingerprint"`
+	PendingKeyVersion     sql.NullInt64  `json:"pending_key_version"`
+	PendingKeyNonce       sql.NullString `json:"pending_key_nonce"`
+	RevokedAt             sql.NullString `json:"revoked_at"`
+	RevokeReason          string         `json:"revoke_reason"`
+	Hostname              string         `json:"hostname"`
+	OsUser                string         `json:"os_user"`
+	BootID                string         `json:"boot_id"`
+	BuildVersion          string         `json:"build_version"`
+	Goos                  string         `json:"goos"`
+	Goarch                string         `json:"goarch"`
+	ControlProtoMin       int64          `json:"control_proto_min"`
+	ControlProtoMax       int64          `json:"control_proto_max"`
+	HostProtoMin          int64          `json:"host_proto_min"`
+	HostProtoMax          int64          `json:"host_proto_max"`
+	InstallMode           string         `json:"install_mode"`
+	TlsMode               string         `json:"tls_mode"`
+	CentralUrl            string         `json:"central_url"`
+	EnrolledAt            string         `json:"enrolled_at"`
+	LastSeenAt            sql.NullString `json:"last_seen_at"`
+	LastConnID            string         `json:"last_conn_id"`
+	CreatedAt             string         `json:"created_at"`
+	UpdatedAt             string         `json:"updated_at"`
+}
+
+type NodeEnrollment struct {
+	ID                     string         `json:"id"`
+	CandidateNodeID        string         `json:"candidate_node_id"`
+	CentralUrl             string         `json:"central_url"`
+	SecretDigest           string         `json:"secret_digest"`
+	TlsMode                string         `json:"tls_mode"`
+	TlsCaPem               sql.NullString `json:"tls_ca_pem"`
+	TlsSpkiSha256          sql.NullString `json:"tls_spki_sha256"`
+	Delivery               string         `json:"delivery"`
+	CreatedBy              string         `json:"created_by"`
+	CreatedAt              string         `json:"created_at"`
+	ExpiresAt              string         `json:"expires_at"`
+	RevokedAt              sql.NullString `json:"revoked_at"`
+	ConsumedAt             sql.NullString `json:"consumed_at"`
+	ConsumedPublicKey      sql.NullString `json:"consumed_public_key"`
+	ConsumedKeyVersion     sql.NullInt64  `json:"consumed_key_version"`
+	ConsumedKeyFingerprint sql.NullString `json:"consumed_key_fingerprint"`
+}
+
+type NodeOp struct {
+	ID           string         `json:"id"`
+	Kind         string         `json:"kind"`
+	State        string         `json:"state"`
+	NodeID       sql.NullString `json:"node_id"`
+	SessionID    sql.NullString `json:"session_id"`
+	Stage        string         `json:"stage"`
+	FailureClass string         `json:"failure_class"`
+	EndpointHost string         `json:"endpoint_host"`
+	EndpointPort sql.NullInt64  `json:"endpoint_port"`
+	EndpointUser string         `json:"endpoint_user"`
+	HostKeyFp    string         `json:"host_key_fp"`
+	Payload      string         `json:"payload"`
+	CreatedAt    string         `json:"created_at"`
+	UpdatedAt    string         `json:"updated_at"`
+}
+
 type Session struct {
-	ID          string         `json:"id"`
-	Name        string         `json:"name"`
-	TargetKind  string         `json:"target_kind"`
-	TargetID    string         `json:"target_id"`
-	Cwd         string         `json:"cwd"`
-	Shell       string         `json:"shell"`
-	State       string         `json:"state"`
-	ExitCode    sql.NullInt64  `json:"exit_code"`
-	WorkspaceID sql.NullInt64  `json:"workspace_id"`
-	Cols        int64          `json:"cols"`
-	Rows        int64          `json:"rows"`
-	CreatedAt   string         `json:"created_at"`
-	DetachedAt  sql.NullString `json:"detached_at"`
-	EndedAt     sql.NullString `json:"ended_at"`
-	Tool        string         `json:"tool"`
-	Argv        string         `json:"argv"`
+	ID                  string         `json:"id"`
+	Name                string         `json:"name"`
+	TargetKind          string         `json:"target_kind"`
+	TargetID            string         `json:"target_id"`
+	Cwd                 string         `json:"cwd"`
+	Shell               string         `json:"shell"`
+	State               string         `json:"state"`
+	ExitCode            sql.NullInt64  `json:"exit_code"`
+	WorkspaceID         sql.NullInt64  `json:"workspace_id"`
+	Cols                int64          `json:"cols"`
+	Rows                int64          `json:"rows"`
+	CreatedAt           string         `json:"created_at"`
+	DetachedAt          sql.NullString `json:"detached_at"`
+	EndedAt             sql.NullString `json:"ended_at"`
+	Tool                string         `json:"tool"`
+	Argv                string         `json:"argv"`
+	ProcessTruthAt      sql.NullString `json:"process_truth_at"`
+	GenerationKey       string         `json:"generation_key"`
+	GenerationInstance  string         `json:"generation_instance"`
+	InputEpoch          int64          `json:"input_epoch"`
+	InputHighwater      int64          `json:"input_highwater"`
+	InputFinalThrough   int64          `json:"input_final_through"`
+	InputEvictedThrough sql.NullInt64  `json:"input_evicted_through"`
 }
 
 type SessionStateLog struct {

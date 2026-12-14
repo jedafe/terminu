@@ -93,9 +93,7 @@ func (q *Queries) DeleteSessionLog(ctx context.Context, sessionID string) error 
 }
 
 const getSession = `-- name: GetSession :one
-SELECT id, name, target_kind, target_id, cwd, shell, state, exit_code,
-       workspace_id, cols, rows, created_at, detached_at, ended_at, tool, argv
-FROM sessions WHERE id = ?
+SELECT id, name, target_kind, target_id, cwd, shell, state, exit_code, workspace_id, cols, "rows", created_at, detached_at, ended_at, tool, argv, process_truth_at, generation_key, generation_instance, input_epoch, input_highwater, input_final_through, input_evicted_through FROM sessions WHERE id = ?
 `
 
 func (q *Queries) GetSession(ctx context.Context, id string) (Session, error) {
@@ -118,14 +116,19 @@ func (q *Queries) GetSession(ctx context.Context, id string) (Session, error) {
 		&i.EndedAt,
 		&i.Tool,
 		&i.Argv,
+		&i.ProcessTruthAt,
+		&i.GenerationKey,
+		&i.GenerationInstance,
+		&i.InputEpoch,
+		&i.InputHighwater,
+		&i.InputFinalThrough,
+		&i.InputEvictedThrough,
 	)
 	return i, err
 }
 
 const listEndedAgentSessions = `-- name: ListEndedAgentSessions :many
-SELECT id, name, target_kind, target_id, cwd, shell, state, exit_code,
-       workspace_id, cols, rows, created_at, detached_at, ended_at, tool, argv
-FROM sessions
+SELECT id, name, target_kind, target_id, cwd, shell, state, exit_code, workspace_id, cols, "rows", created_at, detached_at, ended_at, tool, argv, process_truth_at, generation_key, generation_instance, input_epoch, input_highwater, input_final_through, input_evicted_through FROM sessions
 WHERE tool != '' AND state IN ('done','error')
   AND ended_at > strftime('%Y-%m-%dT%H:%M:%fZ','now','-1 hour')
 ORDER BY ended_at DESC LIMIT 20
@@ -159,6 +162,13 @@ func (q *Queries) ListEndedAgentSessions(ctx context.Context) ([]Session, error)
 			&i.EndedAt,
 			&i.Tool,
 			&i.Argv,
+			&i.ProcessTruthAt,
+			&i.GenerationKey,
+			&i.GenerationInstance,
+			&i.InputEpoch,
+			&i.InputHighwater,
+			&i.InputFinalThrough,
+			&i.InputEvictedThrough,
 		); err != nil {
 			return nil, err
 		}
@@ -174,9 +184,7 @@ func (q *Queries) ListEndedAgentSessions(ctx context.Context) ([]Session, error)
 }
 
 const listSessions = `-- name: ListSessions :many
-SELECT id, name, target_kind, target_id, cwd, shell, state, exit_code,
-       workspace_id, cols, rows, created_at, detached_at, ended_at, tool, argv
-FROM sessions ORDER BY created_at DESC
+SELECT id, name, target_kind, target_id, cwd, shell, state, exit_code, workspace_id, cols, "rows", created_at, detached_at, ended_at, tool, argv, process_truth_at, generation_key, generation_instance, input_epoch, input_highwater, input_final_through, input_evicted_through FROM sessions ORDER BY created_at DESC
 `
 
 func (q *Queries) ListSessions(ctx context.Context) ([]Session, error) {
@@ -205,6 +213,13 @@ func (q *Queries) ListSessions(ctx context.Context) ([]Session, error) {
 			&i.EndedAt,
 			&i.Tool,
 			&i.Argv,
+			&i.ProcessTruthAt,
+			&i.GenerationKey,
+			&i.GenerationInstance,
+			&i.InputEpoch,
+			&i.InputHighwater,
+			&i.InputFinalThrough,
+			&i.InputEvictedThrough,
 		); err != nil {
 			return nil, err
 		}

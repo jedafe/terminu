@@ -338,6 +338,8 @@ type StreamLoss struct {
 	SessionID   string `json:"session_id"`
 	LostFrom    uint64 `json:"lost_from"`
 	LostTo      uint64 `json:"lost_to"`
+	BaseSeq     uint64 `json:"base_seq"`
+	NextSeq     uint64 `json:"next_seq"`
 	RepairSeq   uint64 `json:"repair_seq"`
 	SnapshotID  string `json:"snapshot_id,omitempty"`
 	SnapshotErr string `json:"snapshot_error,omitempty"`
