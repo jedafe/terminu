@@ -149,10 +149,19 @@ func scanSource(t *testing.T, root string) {
 			// wire-truth sshd pretends to be — remote machines own their
 			// terminals by definition, and no terminu session PTY exists
 			// on the far side of an SSH channel.
+			// internal/node/ptyhost is the node-plane session owner
+			// itself: §15 makes the daemon PTY host the sole owner of
+			// node-local session PTYs, exactly as internal/session owns
+			// central-side ones — the planes never share a session. Its
+			// input discipline mirrors this invariant: the validated
+			// epoch-checked input path is the sole writer within the
+			// package (applyInput), and spawn is the sole acquisition
+			// point.
 			if strings.HasPrefix(rel, "cmd/tu-capture/") ||
 				strings.HasPrefix(rel, "cmd/tu-input-proof/") ||
 				strings.HasPrefix(rel, "internal/inputproof/") ||
-				strings.HasPrefix(rel, "internal/conn/conntest/") {
+				strings.HasPrefix(rel, "internal/conn/conntest/") ||
+				strings.HasPrefix(rel, "internal/node/ptyhost/") {
 				break
 			}
 			if !strings.HasPrefix(rel, sessionOK) {

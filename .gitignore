@@ -1,5 +1,6 @@
 /data/
 /terminu-server
+/terminu-node
 /apps/web/node_modules/
 /apps/web/build/
 /apps/web/.svelte-kit/

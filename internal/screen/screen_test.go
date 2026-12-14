@@ -51,10 +51,20 @@ func TestSGRAttrsAndColors(t *testing.T) {
 	if c.Rune != 'C' {
 		t.Fatalf("C cell = %+v", c)
 	}
-	// truecolor packs as 0xRRGGBB. Known vt10x limitation: RGB(0,0,N)
-	// is indistinguishable from palette index N — documented in screen.go.
-	if c.FG != 0x0a141e {
-		t.Fatalf("truecolor FG = %#x want 0xa141e", c.FG)
+	// truecolor is tagged internally (colorTrue|0xRRGGBB) so RGB(0,0,N)
+	// stays distinguishable from palette index N — the screen-grid.v1
+	// repair encoding requires an unambiguous color space.
+	if c.FG != 0x02000000+0x0a141e {
+		t.Fatalf("truecolor FG = %#x want tagged 0x020a141e", c.FG)
+	}
+	// The ambiguity the tag exists to kill: RGB(0,0,5) vs palette 5.
+	feed(t, m, "\x1b[2K\r\x1b[38;2;0;0;5mD\x1b[0m\x1b[38;5;5mE")
+	d, e := m.Cell(0, 0), m.Cell(1, 0)
+	if d.FG == e.FG {
+		t.Fatalf("RGB(0,0,5) %#x collides with palette 5 %#x", d.FG, e.FG)
+	}
+	if e.FG != 5 {
+		t.Fatalf("palette 5 FG = %#x want 5", e.FG)
 	}
 }
 

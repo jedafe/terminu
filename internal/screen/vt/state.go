@@ -18,6 +18,10 @@ const (
 	attrItalic
 	attrBlink
 	attrWrap
+	// attrWideCont marks the trailing continuation cell of a wide (two-cell)
+	// glyph so snapshot encoding can distinguish it from a genuinely blank
+	// cell — both carry Char 0 otherwise (fork addition, screen-grid.v1).
+	attrWideCont
 )
 
 const (
@@ -25,6 +29,13 @@ const (
 	cursorWrapNext
 	cursorOrigin
 )
+
+// colorTrue tags internally stored truecolor values so RGB(0,0,N) stays
+// distinguishable from palette index N (fork addition — untagged packing
+// collapsed the two, which repair snapshots cannot tolerate).
+// Palette indexes stay untagged in [0,256); default colors keep the
+// 1<<24 family; truecolor is colorTrue|0xRRGGBB.
+const colorTrue = 1 << 25
 
 // ModeFlag represents various terminal mode states.
 type ModeFlag uint32
@@ -699,7 +710,7 @@ func (t *State) setAttr(attr []int) {
 				if !between(r, 0, 255) || !between(g, 0, 255) || !between(b, 0, 255) {
 					t.logf("bad fg rgb color (%d,%d,%d)\n", r, g, b)
 				} else {
-					t.cur.Attr.FG = Color(r<<16 | g<<8 | b)
+					t.cur.Attr.FG = Color(colorTrue | r<<16 | g<<8 | b)
 				}
 			} else {
 				t.logf("gfx attr %d unknown\n", a)
@@ -720,7 +731,7 @@ func (t *State) setAttr(attr []int) {
 				if !between(r, 0, 255) || !between(g, 0, 255) || !between(b, 0, 255) {
 					t.logf("bad bg rgb color (%d,%d,%d)\n", r, g, b)
 				} else {
-					t.cur.Attr.BG = Color(r<<16 | g<<8 | b)
+					t.cur.Attr.BG = Color(colorTrue | r<<16 | g<<8 | b)
 				}
 			} else {
 				t.logf("gfx attr %d unknown\n", a)

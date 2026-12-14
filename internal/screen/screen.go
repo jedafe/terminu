@@ -9,9 +9,10 @@
 // public Lock/Unlock — Unlock() resets its change flags, which would make
 // pure reads consume the dirty signal. We track dirt ourselves instead.
 //
-// Known limitation (vt color encoding): colors pack as palette index or
-// 0xRRGGBB, so RGB(0,0,N) is indistinguishable from palette index N.
-// Detection keys on text + attr bits, not hue, so this is harmless.
+// Color encoding: the fork tags truecolor with an internal high bit, so
+// RGB(0,0,N) never collapses into palette index N — repair snapshots
+// (screen-grid.v1) require the unambiguous tagged color space; detection
+// itself keys on text + attr bits, not hue.
 package screen
 
 import (
@@ -199,4 +200,159 @@ func (s *Screen) TakeDirty() bool {
 	d := s.dirty
 	s.dirty = false
 	return d
+}
+
+// Canonical color encoding for repair snapshots — the tagged color space
+// §15's screen-grid.v1 requires, independent of the internal vt bitset:
+// ColorDefault is default, [0,255] is a palette index, and
+// ColorTrue|0xRRGGBB is true color. The vt fork stores truecolor with its
+// own tag bit so RGB(0,0,N) never collapses into palette N.
+type Color = uint32
+
+const (
+	ColorDefault Color = 0xffffffff
+	ColorTrue    Color = 0x01000000 // canonical truecolor tag: ColorTrue|0xRRGGBB
+)
+
+// vt-internal color facts needed for the conversion — duplicated here as
+// values rather than imports of unexported constants (the fork does not
+// export them). vtTrue is the fork's internal truecolor tag bit.
+const (
+	vtTrue        = 1 << 25
+	vtDefaultBase = 1 << 24 // vt DefaultFG/BG/Cursor family starts here
+)
+
+// canonicalColor maps one internal vt color to the canonical encoding.
+// Reverse-video swaps are already baked into stored cell colors by the
+// emulator; this is only a representation conversion.
+func canonicalColor(c uint32) Color {
+	switch {
+	case c&vtTrue != 0:
+		return ColorTrue | (c & 0x00ffffff)
+	case c >= vtDefaultBase && c < vtTrue:
+		return ColorDefault
+	case c < 256:
+		return c
+	default:
+		// Untagged values outside the palette cannot arise from the
+		// tagged write paths; if one ever does, default is the honest
+		// fallback — never invent a hue.
+		return ColorDefault
+	}
+}
+
+// Wire attribute bits — the screen-grid.v1 subset (§15).
+const (
+	WireBold      uint16 = 1 << 0
+	WireItalic    uint16 = 1 << 1
+	WireUnderline uint16 = 1 << 2
+	WireBlink     uint16 = 1 << 3
+	WireReverse   uint16 = 1 << 4
+)
+
+// vt attr bit positions (unexported in the fork; duplicated as values).
+const (
+	vtReverse   = 1 << 0
+	vtUnderline = 1 << 1
+	vtBold      = 1 << 2
+	vtItalic    = 1 << 4
+	vtBlink     = 1 << 5
+	vtWrap      = 1 << 6
+	vtWideCont  = 1 << 7
+)
+
+// SnapCell is one grid position in canonical form — the read-only repair
+// snapshot currency. Width is 0 for a wide-glyph continuation cell, 1 for
+// a normal or blank cell, 2 for a wide-glyph leading cell; Rune 0 is blank.
+type SnapCell struct {
+	Rune   rune
+	Width  uint8
+	FG, BG Color
+	Attr   uint16
+}
+
+// SnapRow is one row of the visible grid; Wrapped means the row logically
+// continues into the next (terminal autowrap, not a hard newline).
+type SnapRow struct {
+	Cells   []SnapCell
+	Wrapped bool
+}
+
+// Snapshot is a consistent read-only view of the visible grid at one
+// instant — captured under one lock so cells, cursor, and dimensions
+// never disagree. It is repair/evaluation data, not emulator state.
+type Snapshot struct {
+	Cols, Rows       int
+	CursorX, CursorY int
+	CursorVisible    bool
+	Lines            []SnapRow
+}
+
+// Capture copies the visible grid into canonical form. Reverse-video
+// cells are unswapped back to their semantic colors with the reverse
+// attr bit preserved: the emulator applies the swap at write time, and
+// re-emitting swapped colors with the bit would double-apply it.
+func (s *Screen) Capture() Snapshot {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	snap := Snapshot{
+		Cols:  s.cols,
+		Rows:  s.rows,
+		Lines: make([]SnapRow, s.rows),
+	}
+	c := s.t.Cursor()
+	snap.CursorX, snap.CursorY = c.X, c.Y
+	snap.CursorVisible = s.t.CursorVisible()
+	for y := 0; y < s.rows; y++ {
+		row := SnapRow{Cells: make([]SnapCell, s.cols)}
+		for x := 0; x < s.cols; x++ {
+			g := s.t.Cell(x, y)
+			sc := SnapCell{Width: 1}
+			// Blank encoding: both 0 (never written) and ' ' (erased)
+			// are visually blank; the wire form uses 0.
+			if g.Char != 0 && g.Char != ' ' {
+				sc.Rune = g.Char
+			}
+			mode := int(g.Mode)
+			if mode&vtWideCont != 0 {
+				sc.Width = 0
+			} else if x+1 < s.cols {
+				if nx := int(s.t.Cell(x+1, y).Mode); nx&vtWideCont != 0 && sc.Rune != 0 {
+					sc.Width = 2
+				}
+			}
+			if sc.Width == 0 && (x == 0 || row.Cells[x-1].Width != 2) {
+				// Orphan continuation (the leading half was overwritten
+				// after the pair was written) — encode as plain blank
+				// rather than emitting an inconsistent pair.
+				sc.Width = 1
+				sc.Rune = 0
+			}
+			fg, bg := canonicalColor(uint32(g.FG)), canonicalColor(uint32(g.BG))
+			if mode&vtReverse != 0 {
+				// Write-time swap inverted — see Capture contract.
+				fg, bg = bg, fg
+				sc.Attr |= WireReverse
+			}
+			if mode&vtBold != 0 {
+				sc.Attr |= WireBold
+			}
+			if mode&vtItalic != 0 {
+				sc.Attr |= WireItalic
+			}
+			if mode&vtUnderline != 0 {
+				sc.Attr |= WireUnderline
+			}
+			if mode&vtBlink != 0 {
+				sc.Attr |= WireBlink
+			}
+			sc.FG, sc.BG = fg, bg
+			row.Cells[x] = sc
+		}
+		if s.cols > 0 && int(s.t.Cell(s.cols-1, y).Mode)&vtWrap != 0 {
+			row.Wrapped = true
+		}
+		snap.Lines[y] = row
+	}
+	return snap
 }

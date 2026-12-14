@@ -167,7 +167,7 @@ func (t *State) setColorName(j int, p *string) error {
 		if err != nil {
 			return err
 		}
-		t.colorOverride[Color(j)] = Color(r<<16 | g<<8 | b)
+		t.colorOverride[Color(j)] = Color(colorTrue | r<<16 | g<<8 | b)
 	}
 
 	return nil

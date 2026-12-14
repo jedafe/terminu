@@ -44,6 +44,7 @@ func (t *State) parse(c rune) {
 	if width == 2 {
 		// Continuation cell so the grid stays column-accurate.
 		t.setChar(0, &t.cur.Attr, t.cur.X+1, t.cur.Y)
+		t.lines[t.cur.Y][t.cur.X+1].Mode |= attrWideCont
 	}
 	if t.cur.X+width < t.cols {
 		t.moveTo(t.cur.X+width, t.cur.Y)
