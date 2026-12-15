@@ -3,6 +3,7 @@ package nodeboot
 import (
 	"context"
 	"errors"
+	"github.com/jedafe/terminu/internal/conn"
 	"sync"
 	"testing"
 )
@@ -88,5 +89,64 @@ func TestConcurrentBootstrapExactlyOneCommits(t *testing.T) {
 		if !errors.Is(err, ErrEndpointBusy) {
 			t.Logf("racer %d non-conflict error (acceptable if pre-commit validation): %v", i, err)
 		}
+	}
+}
+
+// The spelling-bypass closure: one machine reached as 127.0.0.1 and as
+// localhost is ONE serialization unit — the verified host-key identity
+// is the machine, not the spelled endpoint. Pre-fix this test failed:
+// spelling-keyed serialization let both operations commit.
+func TestSerializationMachineIdentityAcrossSpellings(t *testing.T) {
+	rig := newBootRig(t, true)
+	// trust the SAME machine under its second spelling — exactly what an
+	// operator does when both name and address are in use
+	if err := rig.trust.Trust(conn.NormalizeHostPort("localhost", rig.port), rig.srv.HostKey(), false); err != nil {
+		t.Fatal(err)
+	}
+	ref, err := rig.secrets.Put([]byte("bootpass"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// profile A — the address spelling (matches the rig's seeded trust)
+	paramsA := genCreateProfile(rig.host, rig.port)
+	paramsA.SecretRef = sqlNullString(ref)
+	rowA, err := rig.q.CreateSSHProfile(context.Background(), paramsA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// profile B — the name spelling, same machine, same user
+	paramsB := genCreateProfile("localhost", rig.port)
+	paramsB.Name = "test-name-spelling"
+	paramsB.SecretRef = sqlNullString(ref)
+	rowB, err := rig.q.CreateSSHProfile(context.Background(), paramsB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// first operation commits against spelling A
+	opA, err := rig.o.Bootstrap(context.Background(), BootstrapRequest{
+		SSHProfileID: rowA.ID, ArtifactVersion: "v9.9.9",
+	})
+	if err != nil {
+		t.Fatalf("first bootstrap: %v", err)
+	}
+	if opA == "" {
+		t.Fatal("op id missing")
+	}
+	// the same machine spelled as localhost must conflict — it is the
+	// same serialization unit regardless of endpoint spelling
+	_, err = rig.o.Bootstrap(context.Background(), BootstrapRequest{
+		SSHProfileID: rowB.ID, ArtifactVersion: "v9.9.9",
+	})
+	if !errors.Is(err, ErrEndpointBusy) {
+		t.Fatalf("same machine spelled differently must conflict — got %v (the spelling bypass is open)", err)
+	}
+	// control: a genuinely different machine must NOT be blocked — the
+	// fingerprint key never false-positive serializes. Simulate by
+	// checking the key composition directly: same user, different fp.
+	if machineKey("fp-a", "root") == machineKey("fp-b", "root") {
+		t.Fatal("distinct machine identities must never collide")
+	}
+	if machineKey("fp-a", "root") == machineKey("fp-a", "deploy") {
+		t.Fatal("per-user installations on one machine are independent targets")
 	}
 }

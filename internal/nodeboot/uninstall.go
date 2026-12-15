@@ -73,7 +73,7 @@ func (o *Orchestrator) Uninstall(ctx context.Context, req UninstallRequest) (str
 	// satisfied: no deletion can precede a revocation that already exists.
 	// This is exactly the lawful retry path for a purge that failed after
 	// its revoke stage — refusing it would strand residue forever.
-	key := endpointKey(prof.Host, int(prof.Port), prof.User)
+	key := machineKey(hostKeyFP, prof.User)
 	opID := newOpID()
 	if !o.claimEndpoint(key, opID) {
 		return "", ErrEndpointBusy

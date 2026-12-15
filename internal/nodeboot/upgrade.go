@@ -52,10 +52,12 @@ func (o *Orchestrator) Upgrade(ctx context.Context, req UpgradeRequest) (string,
 	if !o.versionAvailable(version) {
 		return "", fmt.Errorf("artifact version %s unavailable — no trusted digest exists", version)
 	}
-	// serialization — check-and-claim is one critical section, then the
-	// durable scan runs inside the claim's protection; concurrent
-	// same-endpoint requests can never both pass
-	key := endpointKey(prof.Host, int(prof.Port), prof.User)
+	// serialization — the unit is machine identity (verified host key
+	// plus login user), never the spelled endpoint; check-and-claim is
+	// one critical section, then the durable scan runs inside the
+	// claim's protection — concurrent same-machine requests can never
+	// both pass
+	key := machineKey(hostKeyFP, prof.User)
 	opID := newOpID()
 	if !o.claimEndpoint(key, opID) {
 		return "", ErrEndpointBusy

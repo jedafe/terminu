@@ -50,11 +50,13 @@ func (o *Orchestrator) Bootstrap(ctx context.Context, req BootstrapRequest) (str
 		return "", fmt.Errorf("artifact version %s unavailable — no trusted digest exists", version)
 	}
 
-	// 3. serialization — check-and-claim is one critical section, so
-	//    concurrent same-endpoint requests can never both pass; the
-	//    durable scan runs inside the claim's protection and covers
-	//    cross-restart residue the in-memory map cannot see
-	key := endpointKey(prof.Host, int(prof.Port), prof.User)
+	// 3. serialization — the unit is machine identity (verified host key
+	//    plus login user), never the spelled endpoint: one machine reached
+	//    by different names/addresses is one serialization unit. Check-
+	//    and-claim is one critical section, so concurrent same-machine
+	//    requests can never both pass; the durable scan runs inside the
+	//    claim's protection and covers cross-restart residue
+	key := machineKey(hostKeyFP, prof.User)
 	opID := newOpID()
 	if !o.claimEndpoint(key, opID) {
 		return "", ErrEndpointBusy

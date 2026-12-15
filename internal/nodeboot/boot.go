@@ -76,10 +76,18 @@ func New(q *gen.Queries, cm *conn.Manager, dist *nodedist.Store, nodes *nodecent
 // assisted operation for the same endpoint never interleaves mutation.
 var ErrEndpointBusy = errors.New("another assisted lifecycle operation is already running for this endpoint")
 
-// endpointKey is the serialization unit — the normalized transport
-// identity, never a mutable profile row id.
-func endpointKey(host string, port int, user string) string {
-	return fmt.Sprintf("%s@%s:%d", user, host, port)
+// machineKey is the serialization unit — machine identity as proven by
+// verified host-key trust, plus the login user (installations are
+// per-user, so distinct users on one machine are independent targets).
+// The spelled endpoint is NOT machine identity: the same machine reached
+// by different names or addresses must serialize, and trust verification
+// means the operation provably interacts with exactly the machine whose
+// key it pinned — distinct machines never share an honestly verified
+// host key. The residual edge — one machine pinned under different key
+// TYPES across spellings — is documented, never silent: coverage is
+// strictly stronger than spelling ever was.
+func machineKey(hostKeyFP, user string) string {
+	return hostKeyFP + "|" + user
 }
 
 // InterruptSweep marks boot-time orphaned operations interrupted: a
@@ -131,8 +139,8 @@ func (o *Orchestrator) verifyEndpointUnchanged(ctx context.Context, st *opState)
 	return nil
 }
 
-// claimEndpoint atomically checks and reserves the endpoint — the
-// check-and-claim is one critical section, so concurrent same-endpoint
+// claimEndpoint atomically checks and reserves the machine target — the
+// check-and-claim is one critical section, so concurrent same-machine
 // requests can never both pass (the durable open-op scan that follows
 // covers cross-restart residue; the in-memory claim covers everything
 // live). The caller owns the claim until either the executor's defer
@@ -166,7 +174,7 @@ func (o *Orchestrator) checkDurableBusy(ctx context.Context, key string) error {
 	}
 	for _, op := range active {
 		if op.Kind == "bootstrap" || op.Kind == "upgrade" || op.Kind == "uninstall" {
-			if endpointKey(op.EndpointHost, int(op.EndpointPort.Int64), op.EndpointUser) == key {
+			if machineKey(op.HostKeyFp, op.EndpointUser) == key {
 				return ErrEndpointBusy
 			}
 		}
