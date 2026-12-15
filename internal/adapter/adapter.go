@@ -17,6 +17,13 @@ import (
 	"github.com/jedafe/terminu/internal/screen"
 )
 
+// Curated is the canonical compiled adapter set — central's registry and
+// node-control's evaluator share exactly it, so a new adapter ships to
+// both targets without drift.
+func Curated() []Adapter {
+	return []Adapter{Claude(), Codex(), Gemini(), Opencode(), Devin(), Aider()}
+}
+
 // Adapter is the per-tool contract. Implementations must be pure.
 type Adapter interface {
 	// MatchesProcess binds by foreground identity — which CLI owns this
@@ -25,7 +32,7 @@ type Adapter interface {
 
 	// Detect inspects the screen model; nil = "not confident". Gate-only
 	// invocation, may be expensive-ish. Never writes to the session.
-	Detect(s *screen.Screen, ctx *SessionCtx) *StateMatch
+	Detect(s ScreenView, ctx *SessionCtx) *StateMatch
 
 	// Pin declares the tool-version coverage the patterns were verified
 	// against — mismatch runs anyway but badges "unverified".
@@ -36,6 +43,23 @@ type Adapter interface {
 // screen — the bound foreground process, the configured scan scope, and
 // which gate trigger authorized this scan (generic tiers G3/G4 are
 // quiescence-scoped per the spec's trigger table).
+// ScreenView is the narrow read-only surface adapters evaluate — never
+// the writeable terminal interpreter. The central session screen satisfies
+// it directly; node-control's gridv1-reconstructed view satisfies it for
+// remote evaluation, which is what lets both targets share one compiled
+// adapter set with identical fixture discipline (§15 node-local detection).
+type ScreenView interface {
+	// RowText returns one live row's text, trailing blanks trimmed.
+	RowText(y int) string
+	// DefaultScope is the detection scan region: rows up to the cursor
+	// plus the bottom band, merged when they overlap.
+	DefaultScope(bottomRows int) []screen.ScanRange
+	// Cursor reports position and visibility.
+	Cursor() (x, y int, visible bool)
+	// Size returns the grid dimensions.
+	Size() (cols, rows int)
+}
+
 type SessionCtx struct {
 	SessionID      string
 	FG             proc.Info

@@ -16,9 +16,11 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/jedafe/terminu/internal/adapter"
 	"github.com/jedafe/terminu/internal/auth"
 	"github.com/jedafe/terminu/internal/domain"
 	"github.com/jedafe/terminu/internal/nodecentral"
+	"github.com/jedafe/terminu/internal/session"
 )
 
 // outputLossMsg is the registered s→c loss/checkpoint barrier frame.
@@ -124,6 +126,10 @@ func (s *Server) wsNodeSession(w http.ResponseWriter, r *http.Request, rec *doma
 	frames, barriers, next, overflowed := mir.AttachClient(client, lastSeq)
 	defer mir.Detach(client)
 
+	// a view opening is an authorized on-demand scan (same trigger as
+	// local sessions) — the node's initial-scan reason is view_open
+	s.nodes.DispatchScan(rec.ID, "view_open")
+
 	// replay order: bytes and barriers interleaved strictly by position —
 	// AttachClient returns them split, so merge by seq before writing
 	type replayEntry struct {
@@ -165,10 +171,27 @@ func (s *Server) wsNodeSession(w http.ResponseWriter, r *http.Request, rec *doma
 		return
 	}
 
+	// detection state feed — the same current-value surface local
+	// sessions carry; late attaches resync to the last projection
+	ups, unsubscribe := mir.SubscribeState()
+	defer unsubscribe()
+	var pending *adapter.Region
+	if pending, err = sendStateFrames(c, toSessionUpdate(mir.CurrentState()), pending); err != nil {
+		return
+	}
+
 	// live fanout: bytes, barriers, advisories, exit truth
 	go func() {
 		for {
 			select {
+			case u, ok := <-ups:
+				if !ok {
+					return
+				}
+				var err error
+				if pending, err = sendStateFrames(c, toSessionUpdate(u), pending); err != nil {
+					return
+				}
 			case frame, ok := <-client.C:
 				if !ok {
 					exited, code := mir.Exited()
@@ -280,4 +303,11 @@ func (s *Server) nodeScrollback(w http.ResponseWriter, r *http.Request, id strin
 	}
 	w.WriteHeader(200)
 	_, _ = w.Write(data[offset:])
+}
+
+// toSessionUpdate converts the mirror's detection feed shape into the
+// session package's structurally identical type — one render path for
+// node and local sessions.
+func toSessionUpdate(u nodecentral.StateUpdate) session.StateUpdate {
+	return session.StateUpdate{State: u.State, Match: u.Match, At: u.At}
 }

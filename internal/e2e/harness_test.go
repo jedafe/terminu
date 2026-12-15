@@ -76,6 +76,7 @@ func startCentral(t *testing.T) *centralRig {
 		NodeControlKeepaliveSec:   1,
 		NodeOutputCreditKB:        256,
 		NodeInputWindowFrames:     64,
+		NodeProbeMaxInFlight:      8,
 		NodeInventoryMaxKB:        256,
 		NodeControlMaxFrameKB:     256,
 		NodeSnapshotMaxKB:         256,

@@ -91,9 +91,11 @@ func (h *Host) dispatchControl(frame any) error {
 	case *hcontrol.InputFinalAck:
 		h.handleInputFinalAck(f)
 	case *hcontrol.ScanRequest:
-		// detection evaluation lands in 7.06 — the host accepts the frame
-		// (it is protocol-complete) but no gate exists yet to answer it
-		h.log.Debug("scan_request accepted without evaluation — detection is 7.06", "session", f.SessionID)
+		// a scan request, never a command to manufacture a changed state:
+		// the ordinary gate evaluates with trigger on_demand
+		if sess := h.findSession(f.SessionID); sess != nil && sess.gt != nil {
+			sess.gt.Request()
+		}
 	case *hcontrol.SnapshotRequest:
 		h.handleSnapshotRequest(f)
 	case *hcontrol.RetireWhenEmpty:
@@ -194,6 +196,11 @@ func (h *Host) handleResize(r *hcontrol.Resize) {
 	s.cols, s.rows = cols, rows
 	s.mu.Unlock()
 	s.scr.Resize(cols, rows)
+	// layout changed — the prompt may sit outside the old scan scope;
+	// same discipline as the local session Resize: the gate re-evaluates
+	if s.gt != nil {
+		s.gt.Request()
+	}
 	h.sendStreamState(s)
 }
 

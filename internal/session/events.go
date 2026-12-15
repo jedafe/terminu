@@ -29,11 +29,17 @@ type Event struct {
 	// values from two registries: domain.SessionState for agent.state and
 	// the conn state machine for ssh.connection. Emit sites cast at the
 	// boundary — the type tag says which registry the value belongs to.
-	Process    string            `json:"process,omitempty"`
-	Tool       string            `json:"tool,omitempty"`
-	PinStatus  string            `json:"pin_status,omitempty"`
-	State      string            `json:"state,omitempty"`
-	Kind       domain.WaitKind   `json:"kind,omitempty"`
+	Process   string `json:"process,omitempty"`
+	Tool      string `json:"tool,omitempty"`
+	PinStatus string `json:"pin_status,omitempty"`
+	State     string `json:"state,omitempty"`
+	// Kind is wire-shaped as a plain string for the same reason State
+	// is: the union carries agent wait-kinds (permission/option/...) on
+	// agent.state and operation kinds (spawn/terminate/...) on
+	// node.operation — one wire key `kind`, the type tag disambiguates.
+	// A second typed field would collide on the catalog key and Go's
+	// duplicate-tag rule would silently drop both.
+	Kind       string            `json:"kind,omitempty"`
 	Confidence domain.Confidence `json:"confidence,omitempty"`
 
 	// alert frame (catalog): {level, session_id, transition}.
@@ -46,7 +52,6 @@ type Event struct {
 	// node_ops projection for assisted lifecycle operations.
 	NodeID     string `json:"node_id,omitempty"`
 	OpID       string `json:"op_id,omitempty"`
-	OpKind     string `json:"kind,omitempty"`
 	OpStage    string `json:"stage,omitempty"`
 	ErrorClass string `json:"error_class,omitempty"`
 

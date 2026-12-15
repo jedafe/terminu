@@ -25,6 +25,7 @@ func (c *Control) machineControlFrame(ctx context.Context, mconn *mc, frame any)
 		// retention stays bounded by its own caps)
 		c.applyInventoryAck(f)
 	case *ncontrol.Spawn:
+		c.noteScanPolicy(f.SessionID, f.Detection.ScanBottomRows)
 		c.forwardToHost(&hcontrol.Spawn{
 			Envelope:   hcontrol.Envelope{V: 1, Type: hcontrol.TSpawn},
 			OpID:       f.OpID,
@@ -118,8 +119,10 @@ func (c *Control) machineControlFrame(ctx context.Context, mconn *mc, frame any)
 		// rotation state machine — corpus scope decision pending; frames
 		// are vocabulary-complete but the node-side machinery is not yet
 		// active. Central in initial 7.05 never sends them.
-	case *ncontrol.ProbePermit, *ncontrol.ProbeDeny:
-		// probe licensing rides 7.06 detection machinery
+	case *ncontrol.ProbePermit:
+		c.onProbePermit(f)
+	case *ncontrol.ProbeDeny:
+		c.onProbeDeny(f)
 	case *ncontrol.Error:
 		c.log.Warn("central error frame", "code", f.Code, "session", f.SessionID, "op", f.OpID, "message", f.Message)
 	}
@@ -224,6 +227,9 @@ func (c *Control) hostControlFrame(host *hostConn, frame any) {
 		})
 	case *hcontrol.Exit:
 		host.noteExited(f)
+		// detection truth is session-lifetime — evaluated state never
+		// survives the session it describes
+		c.dropDetection(f.SessionID)
 		c.emitMachine(&ncontrol.Exit{
 			Envelope:    ncontrol.Envelope{V: 1, Type: ncontrol.TExit},
 			SessionID:   f.SessionID,
@@ -291,9 +297,11 @@ func (c *Control) hostControlFrame(host *hostConn, frame any) {
 			Message:   f.Message,
 			SessionID: f.SessionID,
 		})
+	case *hcontrol.GateEvent:
+		// node-local detection input — the correlated snapshot follows
+		// as the next same-session binary frame
+		c.onGateEvent(f)
 	default:
-		// gate events ride 7.06 detection evaluation — accepted, not yet
-		// translated into machine detection frames
 	}
 }
 
@@ -315,8 +323,12 @@ func (c *Control) hostBinaryFrame(host *hostConn, class int, payload []byte) {
 			Seq:       hdr.Seq,
 		}, body)
 	case hcontrol.BSnapshot:
+		if hdr.Purpose == hcontrol.PurposeDetection {
+			c.onDetectionSnapshot(hdr, body)
+			return
+		}
 		if hdr.Purpose != hcontrol.PurposeRepair {
-			return // detection snapshots stop here — node-local input only
+			return // unknown purposes stop here — never central repair data
 		}
 		c.emitMachineBinary(&ncontrol.BinaryHeader{
 			V:          1,

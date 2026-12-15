@@ -90,3 +90,23 @@ func (m *Manager) DispatchResize(sessionID string, cols, rows int) error {
 		Rows:      rows,
 	})
 }
+
+// DispatchScan forwards a view-open scan trigger to the owning node —
+// the host gate then evaluates with trigger on_demand. Offline is not an
+// error worth surfacing: the scan is advisory, and the next reconnect's
+// reconcile refresh re-evaluates regardless.
+func (m *Manager) DispatchScan(sessionID, reason string) {
+	mir := m.MirrorFor(sessionID)
+	if mir == nil {
+		return
+	}
+	ch := m.onlineChannel(mir.NodeID)
+	if ch == nil {
+		return
+	}
+	_ = ch.writeControl(context.Background(), &ncontrol.ScanRequest{
+		Envelope:  ncontrol.Envelope{V: 1, Type: ncontrol.TScanRequest},
+		SessionID: sessionID,
+		Reason:    reason,
+	})
+}

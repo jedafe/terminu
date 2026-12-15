@@ -14,7 +14,6 @@ import (
 	"strings"
 
 	"github.com/jedafe/terminu/internal/domain"
-	"github.com/jedafe/terminu/internal/screen"
 )
 
 // aiderOptGroup matches a /-separated run of ≥2 (X)word tokens —
@@ -54,7 +53,7 @@ func (aiderAdapter) Pin() AdapterPin {
 	return AdapterPin{Tool: "aider", Constraint: ">=0.70 <1.0"}
 }
 
-func (aiderAdapter) Detect(s *screen.Screen, ctx *SessionCtx) *StateMatch {
+func (aiderAdapter) Detect(s ScreenView, ctx *SessionCtx) *StateMatch {
 	// Scan the §06 default scope; the LAST matching line wins (aider can
 	// leave earlier prompts scrolled in the above-cursor region).
 	var (

@@ -1,0 +1,127 @@
+// Ref: .teos/sections/15-remote-node-daemon.md (Node-local detection —
+// central consumption). Central projects node-evaluated detection into
+// the same surfaces local detection feeds — durable state with the
+// absorbing-terminal guard, agent.state broadcast, alert edges, and the
+// per-session state/prompt socket feed. Central deduplicates the
+// mandatory reconcile refresh: unchanged truth never rewrites rows.
+package server
+
+import (
+	"context"
+	"time"
+
+	"github.com/jedafe/terminu/internal/adapter"
+	"github.com/jedafe/terminu/internal/domain"
+	"github.com/jedafe/terminu/internal/node/ncontrol"
+	"github.com/jedafe/terminu/internal/nodecentral"
+	"github.com/jedafe/terminu/internal/session"
+)
+
+// handleNodeDetection projects one evaluated detection frame. Detection
+// arrives only over a live authenticated channel — staleness coupling is
+// structural: a disconnected node emits nothing, and central never acts
+// on retained truth as if it were fresh urgency.
+func (s *Server) handleNodeDetection(nodeID string, det *ncontrol.Detection) {
+	mir := s.nodes.MirrorFor(det.SessionID)
+	if mir == nil {
+		return // detection for an unreconciled/expired session drops
+	}
+
+	st := domain.SessionState(det.State)
+	switch st {
+	case domain.StateWorking, domain.StateWaitingForInput, domain.StateDone, domain.StateError:
+	default:
+		st = domain.StateWorking // unregistered states never write
+	}
+	kind := domain.WaitKind(det.Kind)
+	confidence := domain.Confidence(det.Confidence)
+
+	// the browser-facing match reconstruction — prompt shape mirrors the
+	// adapter contract; region is unknown remotely (the wire carries no
+	// cell positions beyond the bottom rows, and none are needed)
+	var match *adapter.StateMatch
+	if st != domain.StateWorking || det.Prompt != nil {
+		match = &adapter.StateMatch{
+			State:      st,
+			Kind:       kind,
+			Confidence: confidence,
+			Evidence:   det.Evidence,
+		}
+		if det.Prompt != nil {
+			p := &adapter.Prompt{
+				Kind:  domain.WaitKind(det.Prompt.Kind),
+				Title: det.Prompt.Title,
+			}
+			for _, o := range det.Prompt.Options {
+				p.Options = append(p.Options, adapter.PromptOption{
+					Label:   o.Label,
+					Hint:    o.Hint,
+					Input:   o.Input,
+					Default: o.Default,
+				})
+			}
+			match.Prompt = p
+		}
+	}
+
+	key := string(st) + "|" + det.Kind + "|" + det.Confidence + "|" + det.Evidence + "|" + pinStatusOf(det)
+	now := time.Now()
+	u := nodecentral.StateUpdate{State: st, Match: match, At: now}
+
+	process, tool, pinStatus := "", "", ""
+	if det.Process != nil {
+		process = det.Process.Name
+	}
+	if det.Pin != nil {
+		pinStatus = det.Pin.Status
+	}
+	tool = det.Tool
+
+	changed, prev := mir.ProjectDetection(key, st, u, process, tool, pinStatus)
+	if !changed {
+		return // central dedup of the reconcile refresh — no rewrite, no re-emit
+	}
+
+	// durable write with the absorbing-terminal guard — a detection in
+	// flight across the death boundary absorbs rather than resurrecting
+	if !s.mgr.SetStateDetectedNode(context.Background(), det.SessionID, st, det.Kind, det.Confidence, det.Evidence) {
+		return
+	}
+
+	mir.NotifyState(u)
+
+	// detection-bound agents claim the row's tool on first bind — the
+	// same persistence local detection applies, so the needs-you
+	// terminal tail and /api/agents read one truth source
+	if tool != "" {
+		go s.mgr.SetToolIfEmpty(det.SessionID, tool)
+	}
+	s.bus.Pub(session.Event{
+		Type:       "agent.state",
+		SessionID:  det.SessionID,
+		Process:    process,
+		Tool:       tool,
+		PinStatus:  pinStatus,
+		State:      string(st),
+		Kind:       string(kind),
+		Confidence: confidence,
+	})
+
+	// alert edges — the same once-per-wait-episode discipline: a
+	// low-confidence wait never persists an alert row
+	if mir.AlertEdge(prev, st, now, time.Duration(s.cfg.AlertRearmSec)*time.Second) {
+		if st == domain.StateWaitingForInput || st == domain.StateDone || st == domain.StateError {
+			alertable := st != domain.StateWaitingForInput || confidence != domain.ConfidenceLow
+			if alertable {
+				s.mgr.Alert(det.SessionID, process, prev, st, kind, confidence)
+			}
+		}
+	}
+}
+
+func pinStatusOf(det *ncontrol.Detection) string {
+	if det.Pin == nil {
+		return ""
+	}
+	return det.Pin.Status
+}

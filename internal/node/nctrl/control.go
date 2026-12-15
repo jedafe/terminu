@@ -56,6 +56,15 @@ type Control struct {
 	instance   string
 	bootID     string
 
+	// detection evaluation — coalescing gate-event pipeline; the single
+	// worker goroutine owns adapter evaluation
+	det     *detectState
+	detStop chan struct{}
+	detWg   sync.WaitGroup
+
+	// probe licensing — exact-executable pin evidence under central permit
+	probes *probeState
+
 	// rendezvous ownership
 	listener net.Listener
 	rendAddr string
@@ -185,6 +194,9 @@ func New(cfg nodecfg.Config, store *binding.Store, central *binding.Central, key
 		bootID:          nclient.BootID(),
 		done:            make(chan struct{}),
 		ackedTombstones: map[string]bool{},
+		det:             newDetectState(),
+		detStop:         make(chan struct{}),
+		probes:          newProbeState(),
 	}
 	// restart adoption: a persisted pairing for the SAME generation means
 	// a surviving host may be retrying its rendezvous — reuse the exact
@@ -316,6 +328,18 @@ func (c *Control) Run(ctx context.Context) error {
 	c.log.Info("rendezvous owned", "instance", c.instance, "generation", c.generation)
 
 	go c.acceptLoop()
+
+	// detection evaluation worker — single goroutine, latest-state
+	// coalescing is structural (one pending evaluation per session)
+	c.detWg.Add(1)
+	go func() {
+		defer c.detWg.Done()
+		c.detectionWorker(c.detStop)
+	}()
+	defer func() {
+		close(c.detStop)
+		c.detWg.Wait()
+	}()
 
 	// adoption discipline: look for a surviving host of the same
 	// generation before launching a new one. Control restart uses the

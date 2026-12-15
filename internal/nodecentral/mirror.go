@@ -176,6 +176,11 @@ type Mirror struct {
 	// central start falls back to durable row dimensions)
 	desiredCols int
 	desiredRows int
+
+	// detection projection — central-side dedup/alert truth plus the
+	// per-socket state feed
+	det       *detProjection
+	stateSubs map[chan StateUpdate]struct{}
 }
 
 func newMirror(sessionID, nodeID string, retainBytes int) *Mirror {

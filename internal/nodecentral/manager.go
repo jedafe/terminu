@@ -17,6 +17,7 @@ import (
 
 	"github.com/jedafe/terminu/internal/config"
 	"github.com/jedafe/terminu/internal/db/gen"
+	"github.com/jedafe/terminu/internal/node/ncontrol"
 )
 
 // Manager owns the central side of every node-control channel: handshake,
@@ -46,6 +47,9 @@ type Manager struct {
 	// the server — nil in unit tests, which assert DB truth instead.
 	emit func(event string, payload map[string]any)
 
+	// detHandler consumes evaluated detection — nil in unit tests
+	detHandler func(nodeID string, det *ncontrol.Detection)
+
 	// mirrors track per-session central output truth keyed by session ID.
 	mirrorsMu sync.Mutex
 	mirrors   map[string]*Mirror
@@ -67,6 +71,15 @@ func New(cfg *config.Config, q *gen.Queries, db *sql.DB) *Manager {
 		mirrors:    map[string]*Mirror{},
 		now:        time.Now,
 	}
+}
+
+// SetDetectionHandler wires the central consumption point for evaluated
+// detection frames — the server projects them into session state,
+// agent.state events, alerts, and per-session socket frames.
+func (m *Manager) SetDetectionHandler(f func(nodeID string, det *ncontrol.Detection)) {
+	m.mu.Lock()
+	m.detHandler = f
+	m.mu.Unlock()
 }
 
 // SetEmitter wires the operator-visible event fanout.
@@ -242,6 +255,19 @@ func (m *Manager) halfOpenEnd(sourceKey string) {
 
 // MirrorFor returns the central mirror for one node session — nil when
 // the session is unknown to the node plane (a local/ssh session).
+// MirrorsSnapshot enumerates the live mirror set for the needs-you
+// merge — a copy under lock; the mirrors themselves are safe for
+// concurrent use.
+func (m *Manager) MirrorsSnapshot() []*Mirror {
+	m.mirrorsMu.Lock()
+	defer m.mirrorsMu.Unlock()
+	out := make([]*Mirror, 0, len(m.mirrors))
+	for _, mir := range m.mirrors {
+		out = append(out, mir)
+	}
+	return out
+}
+
 func (m *Manager) MirrorFor(sessionID string) *Mirror {
 	m.mirrorsMu.Lock()
 	defer m.mirrorsMu.Unlock()

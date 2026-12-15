@@ -395,31 +395,75 @@ type ScanRequest struct {
 	Reason    string `json:"reason"`
 }
 
-// Detection is edge-triggered evaluated detection — 7.06 implements the
-// gate; the frame is vocabulary-complete now.
+// Detection is edge-triggered evaluated detection — the small evaluated
+// metadata shape, never bulk screen content. Positions correlate the
+// evaluation to exact output/input truth; the node timestamp is
+// diagnostic only (central receipt time orders).
 type Detection struct {
 	Envelope
-	SessionID  string `json:"session_id"`
-	GateID     string `json:"gate_id"`
-	Trigger    string `json:"trigger"`
-	State      string `json:"state"`
-	Kind       string `json:"kind,omitempty"`
-	Confidence string `json:"confidence,omitempty"`
-	Tool       string `json:"tool,omitempty"`
-	PinStatus  string `json:"pin_status,omitempty"`
-	OutputSeq  uint64 `json:"output_seq"`
-	InputEpoch uint64 `json:"input_epoch,omitempty"`
-	InputSeq   uint64 `json:"input_seq,omitempty"`
-	TimeMS     int64  `json:"time_ms"`
+	SessionID       string            `json:"session_id"`
+	GateID          string            `json:"gate_id,omitempty"`
+	Trigger         string            `json:"trigger"`
+	State           string            `json:"state"`
+	Kind            string            `json:"kind,omitempty"`
+	Confidence      string            `json:"confidence,omitempty"`
+	Evidence        string            `json:"evidence,omitempty"`
+	Process         *DetectionProcess `json:"process,omitempty"`
+	Tool            string            `json:"tool,omitempty"`
+	Pin             *DetectionPin     `json:"pin,omitempty"`
+	Prompt          *DetectionPrompt  `json:"prompt,omitempty"`
+	OutputSeq       uint64            `json:"output_seq"`
+	InputEpoch      uint64            `json:"input_epoch,omitempty"`
+	InputAppliedSeq uint64            `json:"input_applied_seq,omitempty"`
+	TimeMS          int64             `json:"time_ms"`
 }
 
-// ProbeRequest is the adapter pin-probe approval request.
+// DetectionProcess is the foreground binding — name/pid/pgid, never argv.
+type DetectionProcess struct {
+	PID  int    `json:"pid"`
+	PGID int    `json:"pgid"`
+	Name string `json:"name"`
+}
+
+// DetectionPin is target-correct pin evidence for the remote executable —
+// central never substitutes its local adapter_pins truth for a node.
+type DetectionPin struct {
+	Constraint      string `json:"constraint,omitempty"`
+	VerifiedAt      string `json:"verified_at,omitempty"`
+	InputVerifiedAt string `json:"input_verified_at,omitempty"`
+	Status          string `json:"status"`
+	SeenVersion     string `json:"seen_version,omitempty"`
+}
+
+// DetectionPrompt is the extracted question — the same small
+// adapter-produced shape used locally. Exact input bytes ride only when
+// a verified target-correct pin enables them (§15); they remain display
+// metadata — the browser sends them through the ordinary input path.
+type DetectionPrompt struct {
+	Kind    string                  `json:"kind"`
+	Title   string                  `json:"title"`
+	Options []DetectionPromptOption `json:"options"`
+}
+
+// DetectionPromptOption is one presented choice.
+type DetectionPromptOption struct {
+	Label   string `json:"label"`
+	Hint    string `json:"hint,omitempty"`
+	Input   string `json:"input,omitempty"`
+	Default bool   `json:"default,omitempty"`
+}
+
+// ProbeRequest is the adapter pin-probe approval request — the probe ID
+// is the idempotence key across reconnects; the executable must be the
+// absolute target-process executable truth, never a PATH guess.
 type ProbeRequest struct {
 	Envelope
-	ProbeID   string   `json:"probe_id"`
-	SessionID string   `json:"session_id"`
-	Tool      string   `json:"tool"`
-	ArgvShape []string `json:"argv_shape"`
+	ProbeID    string   `json:"probe_id"`
+	SessionID  string   `json:"session_id"`
+	Tool       string   `json:"tool"`
+	Executable string   `json:"executable"`
+	ArgvShape  []string `json:"argv_shape"`
+	Reason     string   `json:"reason"`
 }
 
 // ProbePermit is the single-use channel-incarnation-scoped license.

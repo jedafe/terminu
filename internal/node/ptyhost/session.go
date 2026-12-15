@@ -17,6 +17,7 @@ import (
 
 	"github.com/creack/pty"
 
+	"github.com/jedafe/terminu/internal/gate"
 	"github.com/jedafe/terminu/internal/node/hcontrol"
 	"github.com/jedafe/terminu/internal/screen"
 )
@@ -48,6 +49,17 @@ type hostSession struct {
 	mu   sync.Mutex
 	cols int
 	rows int
+
+	// ioMu serializes ring-append+screen-write in the read pump against
+	// gate-time capture+position reads — the detection snapshot's seq is
+	// exactly the output frontier its cells reflect, never a skewed pair
+	ioMu sync.Mutex
+
+	// detection trigger gate — created at spawn with the propagated
+	// central policy; nil for pre-7.06 resurrection paths that carry no
+	// detection config (they simply never scan)
+	gt       *gate.Gate
+	gateDone chan struct{}
 
 	// input epoch state — positions are exact because input writes are
 	// applied synchronously in the ordered dispatch loop (see host.go:

@@ -30,7 +30,7 @@ func (a proofShellAdapter) Pin() adapter.AdapterPin {
 	}
 	return adapter.AdapterPin{Tool: "proofshell", Constraint: constraint, VerifiedAt: "2026-01-01"}
 }
-func (a proofShellAdapter) Detect(s *screen.Screen, ctx *adapter.SessionCtx) *adapter.StateMatch {
+func (a proofShellAdapter) Detect(s adapter.ScreenView, ctx *adapter.SessionCtx) *adapter.StateMatch {
 	_, rows := s.Size()
 	for y := 0; y < rows; y++ {
 		if !strings.Contains(s.RowText(y), "Choose one?") {

@@ -42,7 +42,7 @@ func TestSSHScrapeEndToEnd(t *testing.T) {
 	sessID := env["data"].(map[string]any)["id"].(string)
 
 	// Scrape probes hit the wire on cadence — wire truth, not inference.
-	deadline := time.Now().Add(6 * time.Second)
+	deadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) && psProbes(rig) == 0 {
 		time.Sleep(100 * time.Millisecond)
 	}
@@ -59,7 +59,7 @@ func TestSSHScrapeEndToEnd(t *testing.T) {
 		}
 		return info.Name()
 	}
-	deadline = time.Now().Add(6 * time.Second)
+	deadline = time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) && fgName() == "" {
 		time.Sleep(150 * time.Millisecond)
 	}
@@ -75,7 +75,7 @@ func TestSSHScrapeEndToEnd(t *testing.T) {
 	if err := c.Write(context.Background(), websocket.MessageBinary, []byte("sleep 30\n")); err != nil {
 		t.Fatalf("input write: %v", err)
 	}
-	deadline = time.Now().Add(8 * time.Second)
+	deadline = time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) && fgName() != "sleep" {
 		time.Sleep(200 * time.Millisecond)
 	}

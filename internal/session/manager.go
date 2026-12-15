@@ -751,6 +751,13 @@ func (m *Manager) onExit(s *ptySession, code int) {
 // alert emits the catalog `alert` frame AND persists the ack-able row —
 // §05: the WS frame is the live edge, the alerts table is its history.
 // Callers pre-guard on the notify set (waiting|done|error).
+// Alert persists one state-edge alert row and emits its live event —
+// exported for the node-channel detection projection, which applies the
+// same edge discipline centrally.
+func (m *Manager) Alert(sessionID, process string, prev, st domain.SessionState, kind domain.WaitKind, conf domain.Confidence) {
+	m.alert(sessionID, process, prev, st, kind, conf)
+}
+
 func (m *Manager) alert(sessionID, process string, prev, st domain.SessionState, kind domain.WaitKind, conf domain.Confidence) {
 	lvl := alertLevel(st)
 	tr := transition(prev, st)
@@ -767,6 +774,54 @@ func (m *Manager) alert(sessionID, process string, prev, st domain.SessionState,
 		slog.Warn("alert insert", "session", sessionID, "err", err)
 	}
 	m.events.Pub(Event{Type: "alert", SessionID: sessionID, Level: lvl, Transition: tr})
+}
+
+// SetToolIfEmpty persists a detection-bound agent's tool — the node
+// projection writes through the same narrow guard local detection uses.
+func (m *Manager) SetToolIfEmpty(id, tool string) {
+	if err := m.q.SetSessionToolIfEmpty(context.Background(),
+		gen.SetSessionToolIfEmptyParams{Tool: tool, ID: id}); err != nil {
+		slog.Warn("node tool bind persist", "session", id, "err", err)
+	}
+}
+
+// SortAgentViews applies the needs-you ranking — shared by the local
+// registry path and the server's node-session merge so one ordering
+// discipline governs both.
+func SortAgentViews(out []AgentView) {
+	rank := func(v AgentView) int {
+		switch {
+		case v.State == domain.StateWaitingForInput && v.Confidence != domain.ConfidenceLow:
+			return 0
+		case v.State == domain.StateDone || v.State == domain.StateError || v.State == domain.StateEnded:
+			return 2
+		default:
+			return 1
+		}
+	}
+	conf := func(c domain.Confidence) int {
+		switch c {
+		case domain.ConfidenceHigh:
+			return 0
+		case domain.ConfidenceMedium:
+			return 1
+		default:
+			return 2
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		ri, rj := rank(out[i]), rank(out[j])
+		if ri != rj {
+			return ri < rj
+		}
+		if ri == 0 {
+			if ci, cj := conf(out[i].Confidence), conf(out[j].Confidence); ci != cj {
+				return ci < cj
+			}
+			return out[i].Since.Before(out[j].Since) // oldest wait first
+		}
+		return out[i].Since.After(out[j].Since) // recent first
+	})
 }
 
 // AgentView is one row of GET /api/agents — the needs-you surface:
@@ -975,42 +1030,9 @@ func (m *Manager) Agents() []AgentView {
 		}
 	}
 
-	// Ref: .teos/AGENTS.md — "never promote a low-confidence wait":
-	// waiting{unknown} stays out of the top rank, the overlay shows
-	// "may be waiting" only.
-	rank := func(v AgentView) int {
-		switch {
-		case v.State == domain.StateWaitingForInput && v.Confidence != domain.ConfidenceLow:
-			return 0
-		case v.State == domain.StateDone || v.State == domain.StateError || v.State == domain.StateEnded:
-			return 2
-		default:
-			return 1
-		}
-	}
-	conf := func(c domain.Confidence) int {
-		switch c {
-		case domain.ConfidenceHigh:
-			return 0
-		case domain.ConfidenceMedium:
-			return 1
-		default:
-			return 2
-		}
-	}
-	sort.SliceStable(out, func(i, j int) bool {
-		ri, rj := rank(out[i]), rank(out[j])
-		if ri != rj {
-			return ri < rj
-		}
-		if ri == 0 {
-			if ci, cj := conf(out[i].Confidence), conf(out[j].Confidence); ci != cj {
-				return ci < cj
-			}
-			return out[i].Since.Before(out[j].Since) // oldest wait first
-		}
-		return out[i].Since.After(out[j].Since) // recent first
-	})
+	// Ref: .teos/AGENTS.md — "never promote a low-confidence wait" —
+	// the shared ranking governs local and node-merged lists alike
+	SortAgentViews(out)
 	return out
 }
 
@@ -1060,6 +1082,13 @@ func (m *Manager) alertRearm() time.Duration {
 // death boundary, and writing would resurrect a dead session. Callers
 // must skip the log entry, the memory write, and every emit — a phantom
 // transition is worse than a dropped one (§03 state honesty).
+// SetStateDetectedNode is the node-channel detection write path — the
+// same absorbing-terminal guard local detection gets, consumed with
+// node-evaluated truth rather than a local adapter match.
+func (m *Manager) SetStateDetectedNode(ctx context.Context, id string, st domain.SessionState, kind, conf, ev string) bool {
+	return m.setStateDetected(ctx, id, st, kind, conf, ev)
+}
+
 func (m *Manager) setStateDetected(ctx context.Context, id string, st domain.SessionState, kind, conf, ev string) bool {
 	n, err := m.q.UpdateSessionStateLive(ctx, gen.UpdateSessionStateLiveParams{State: string(st), ID: id})
 	if err != nil || n == 0 {

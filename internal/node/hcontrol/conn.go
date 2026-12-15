@@ -44,6 +44,41 @@ func (c *Conn) Close() error { return c.c.Close() }
 // Raw exposes the underlying net.Conn for deadline/credential operations.
 func (c *Conn) Raw() net.Conn { return c.c }
 
+// WriteFramePair atomically writes two frames back-to-back under one
+// hold of the write serializer — no third-party frame can interleave.
+// The gate-event/detection-snapshot contract requires this pairing.
+func (c *Conn) WriteFramePair(class1 int, payload1 []byte, class2 int, payload2 []byte) error {
+	for _, p := range [][2]int{{class1, len(payload1)}, {class2, len(payload2)}} {
+		if p[0] != ClassControl && p[0] != ClassBinary {
+			return fmt.Errorf("hcontrol: unknown frame class %d on write", p[0])
+		}
+	}
+	if len(payload1)+1 > c.maxFrame || len(payload2)+1 > c.maxFrame {
+		return fmt.Errorf("hcontrol: frame exceeds cap on paired write")
+	}
+	c.wmu.Lock()
+	defer c.wmu.Unlock()
+	for i, frame := range []struct {
+		class   int
+		payload []byte
+	}{{class1, payload1}, {class2, payload2}} {
+		_ = i
+		n := len(frame.payload) + 1
+		var hdr [5]byte
+		binary.BigEndian.PutUint32(hdr[:4], uint32(n))
+		hdr[4] = byte(frame.class)
+		if _, err := c.c.Write(hdr[:]); err != nil {
+			return err
+		}
+		if len(frame.payload) > 0 {
+			if _, err := c.c.Write(frame.payload); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // WriteFrame sends one frame of the given class. Payload length must fit
 // the frame cap minus the class byte.
 func (c *Conn) WriteFrame(class int, payload []byte) error {

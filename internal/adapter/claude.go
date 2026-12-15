@@ -16,7 +16,6 @@ import (
 	"strings"
 
 	"github.com/jedafe/terminu/internal/domain"
-	"github.com/jedafe/terminu/internal/screen"
 )
 
 // claudeTitles are the known permission-prompt headers (spec table).
@@ -52,7 +51,7 @@ func (claudeAdapter) Pin() AdapterPin {
 	return AdapterPin{Tool: "claude", Constraint: ">=1.0 <2.0"}
 }
 
-func (claudeAdapter) Detect(s *screen.Screen, ctx *SessionCtx) *StateMatch {
+func (claudeAdapter) Detect(s ScreenView, ctx *SessionCtx) *StateMatch {
 	// Bottom-up over the default scope: the LAST numbered block wins —
 	// earlier prompts scroll into the above-cursor region.
 	for _, r := range s.DefaultScope(ctx.ScanBottomRows) {

@@ -133,6 +133,15 @@ func (c *Control) serveMachine(ctx context.Context) error {
 	}
 	c.log.Info("machine channel active", "conn", ch.ConnID)
 
+	// mandatory refresh (§15): after channel reconciliation every live
+	// session re-evaluates with trigger reconcile — even unchanged state
+	// crosses, so central never trusts pre-partition detection blindly
+	c.refreshDetectionAfterReconcile()
+
+	// probe permits are channel-incarnation scoped — in-flight requests
+	// retransmit under their identical idempotence key
+	c.retransmitProbesAfterReconcile()
+
 	// keepalive — the catalogued cadence, missed pongs are transport loss
 	keepDone := make(chan struct{})
 	defer close(keepDone)

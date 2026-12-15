@@ -63,6 +63,11 @@ type channel struct {
 
 	activatedAt time.Time
 
+	// probe licensing — the small volatile permit cache, structurally
+	// channel-incarnation scoped: a new channel starts empty, so permits
+	// never survive as cross-incarnation execution authority
+	probeDecisions map[string]*probeDecision
+
 	// state: handshaking → awaiting inventory → reconciled → closed
 	mu         sync.Mutex
 	phase      string

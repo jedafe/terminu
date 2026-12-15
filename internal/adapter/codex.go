@@ -15,7 +15,6 @@ import (
 	"strings"
 
 	"github.com/jedafe/terminu/internal/domain"
-	"github.com/jedafe/terminu/internal/screen"
 )
 
 // codexTitles hint at an approval context — a lettered block under one
@@ -50,7 +49,7 @@ func (codexAdapter) Pin() AdapterPin {
 	return AdapterPin{Tool: "codex", Constraint: ">=0.30 <1.0"}
 }
 
-func (codexAdapter) Detect(s *screen.Screen, ctx *SessionCtx) *StateMatch {
+func (codexAdapter) Detect(s ScreenView, ctx *SessionCtx) *StateMatch {
 	for _, r := range s.DefaultScope(ctx.ScanBottomRows) {
 		for y := r.Y1 - 1; y >= r.Y0; y-- {
 			m := letterOpt.FindStringSubmatch(s.RowText(y))

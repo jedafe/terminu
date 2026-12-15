@@ -154,6 +154,10 @@ func (h *Host) handleSpawn(sp *hcontrol.Spawn) {
 
 	go h.readLoop(s)
 	go h.waitLoop(s, cmd)
+	// detection wiring: the trigger gate owns scan authorization with the
+	// central-propagated policy — host-side evaluation evidence flows
+	// through exactly correlated gate events (§15 node-local detection)
+	h.startGate(s, sp.Detection.QuiescenceMS, sp.Detection.ScanBottomRows)
 
 	result.Outcome = hcontrol.Spawned
 	h.send(result)
@@ -170,8 +174,15 @@ func (h *Host) readLoop(s *hostSession) {
 		n, err := s.ptmx.Read(buf)
 		if n > 0 {
 			chunk := append([]byte(nil), buf[:n]...)
+			s.ioMu.Lock()
 			s.ring.append(chunk)
 			s.scr.Write(chunk)
+			s.ioMu.Unlock()
+			// the trigger gate is the only authorized detection time —
+			// frame notification is O(1), never a scan
+			if s.gt != nil {
+				s.gt.NotifyFrame()
+			}
 			h.wake()
 		}
 		if err != nil {

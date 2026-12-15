@@ -155,7 +155,7 @@ func TestRegistryPipeline(t *testing.T) {
 			if e.State != string(domain.StateWaitingForInput) {
 				continue // fg-only emits ride agent.state too — wait for the transition
 			}
-			if e.Kind != domain.WaitConfirm || e.Confidence != domain.ConfidenceMedium {
+			if e.Kind != string(domain.WaitConfirm) || e.Confidence != domain.ConfidenceMedium {
 				t.Fatalf("kind=%s conf=%s", e.Kind, e.Confidence)
 			}
 			if e.Process != "bash" {

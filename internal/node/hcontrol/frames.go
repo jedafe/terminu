@@ -345,6 +345,33 @@ type StreamLoss struct {
 	SnapshotErr string `json:"snapshot_error,omitempty"`
 }
 
+// GateEvent is the correlated trigger evidence for one authorized scan —
+// the host owns the trigger surface; node-control evaluates adapters over
+// the accompanying detection snapshot. When Snapshot is "available" the
+// next ordered binary frame for the session is the detection-purpose
+// snapshot whose header carries the same gate_id and whose seq equals
+// OutputSeq exactly — a mismatch discards the evaluation as inconsistent.
+type GateEvent struct {
+	Envelope
+	SessionID       string      `json:"session_id"`
+	GateID          string      `json:"gate_id"`
+	Trigger         string      `json:"trigger"`
+	OutputSeq       uint64      `json:"output_seq"`
+	InputEpoch      uint64      `json:"input_epoch,omitempty"`
+	InputAppliedSeq uint64      `json:"input_applied_seq,omitempty"`
+	Process         GateProcess `json:"process"`
+	Snapshot        string      `json:"snapshot"` // "available" | "unavailable"
+	SnapshotErr     string      `json:"snapshot_error,omitempty"`
+}
+
+// GateProcess is the foreground binding evidence at trigger time —
+// name/pid/pgid only, never argv.
+type GateProcess struct {
+	PID  int    `json:"pid"`
+	PGID int    `json:"pgid"`
+	Name string `json:"name"`
+}
+
 // InputAck is the cumulative input-acceptance acknowledgment.
 type InputAck struct {
 	Envelope
@@ -390,4 +417,7 @@ type BinaryHeader struct {
 	SnapshotID string `json:"snapshot_id,omitempty"`
 	Purpose    string `json:"purpose,omitempty"`
 	Encoding   string `json:"encoding,omitempty"`
+	// GateID correlates a detection-purpose snapshot to its gate event —
+	// present only when purpose is "detection".
+	GateID string `json:"gate_id,omitempty"`
 }

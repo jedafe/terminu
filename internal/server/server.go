@@ -112,6 +112,7 @@ func (s *Server) watchCatalogInstallExits() {
 // SetNodes wires the central node-control plane and its event fanout.
 func (s *Server) SetNodes(n *nodecentral.Manager) {
 	s.nodes = n
+	n.SetDetectionHandler(s.handleNodeDetection)
 	n.SetEmitter(func(event string, payload map[string]any) {
 		ev := session.Event{Type: event}
 		if v, ok := payload["node_id"].(string); ok {
@@ -127,7 +128,7 @@ func (s *Server) SetNodes(n *nodecentral.Manager) {
 			ev.OpID = v
 		}
 		if v, ok := payload["kind"].(string); ok {
-			ev.OpKind = v
+			ev.Kind = v
 		}
 		if v, ok := payload["stage"].(string); ok {
 			ev.OpStage = v
@@ -578,7 +579,50 @@ func (s *Server) getSession(w http.ResponseWriter, r *http.Request) {
 // ---------- agents (§05 needs-you) ----------
 
 func (s *Server) listAgents(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, 200, s.mgr.Agents())
+	views := s.mgr.Agents()
+	if s.nodes != nil {
+		views = s.mergeNodeAgents(views)
+	}
+	writeJSON(w, 200, views)
+}
+
+// mergeNodeAgents folds live node-agent sessions into the needs-you
+// surface — §15: evaluated state and prompt metadata forwarded into the
+// central registry means remote agents rank exactly as local ones. The
+// terminal tail needs no merge: node tool binding persists to the row,
+// and the durable-tail query already reads it.
+func (s *Server) mergeNodeAgents(views []session.AgentView) []session.AgentView {
+	for _, mir := range s.nodes.MirrorsSnapshot() {
+		if !s.nodes.State(mir.NodeID).Online {
+			// §15: disconnected-node detection is stale last-known truth
+			// — it must not generate needs-you urgency as though live.
+			// The session row still carries last-known state coupled to
+			// reachability on the session surfaces; needs-you is live-only.
+			continue
+		}
+		u, process, tool, pinStatus, ok := mir.DetectionView()
+		if !ok || tool == "" {
+			// same registry rule as local: only adapter-bound sessions
+			// list — plain remote shells get state over the socket but
+			// never enter needs-you
+			continue
+		}
+		rec, err := s.mgr.Get(context.Background(), mir.SessionID)
+		if err != nil || session.IsFinished(rec.State) {
+			continue
+		}
+		v := session.AgentView{
+			Session: rec, Process: process,
+			Tool: tool, PinStatus: pinStatus,
+			State: u.State, Since: u.At,
+		}
+		if u.Match != nil {
+			v.Kind, v.Confidence, v.Prompt = u.Match.Kind, u.Match.Confidence, u.Match.Prompt
+		}
+		views = append(views, v)
+	}
+	session.SortAgentViews(views)
+	return views
 }
 
 // agentPrompt is the catalog's fetch path for the current detection —

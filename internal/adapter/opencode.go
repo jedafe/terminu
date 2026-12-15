@@ -55,7 +55,7 @@ func (opencodeAdapter) Pin() AdapterPin {
 	return AdapterPin{Tool: "opencode", Constraint: ">=0.1 <1.0"}
 }
 
-func (opencodeAdapter) Detect(s *screen.Screen, ctx *SessionCtx) *StateMatch {
+func (opencodeAdapter) Detect(s ScreenView, ctx *SessionCtx) *StateMatch {
 	_, rows := s.Size()
 	full := screen.ScanRange{Y0: 0, Y1: rows} // scan_scope: full — the modal overlays anywhere
 
@@ -114,7 +114,7 @@ func (opencodeAdapter) Detect(s *screen.Screen, ctx *SessionCtx) *StateMatch {
 // tokens — contiguous button rows become one option each (position =
 // arrow count); a single row holding all tokens is the button-row
 // layout, options in token order.
-func collectOpencodeOpts(s *screen.Screen, y0, y1 int) ([]PromptOption, int) {
+func collectOpencodeOpts(s ScreenView, y0, y1 int) ([]PromptOption, int) {
 	var opts []PromptOption
 	for y := y0; y < y1; y++ {
 		row := s.RowText(y)

@@ -11,7 +11,6 @@ import (
 	"strings"
 
 	"github.com/jedafe/terminu/internal/domain"
-	"github.com/jedafe/terminu/internal/screen"
 )
 
 // g1Re matches a trailing y/n token: "(y/n)", "[y/N]", "(yes/no)",
@@ -32,7 +31,7 @@ var g2AskRe = regexp.MustCompile(`(?i)(\?\s*:?\s*$|\b(select|choose|pick|which|w
 
 // DetectGeneric runs the tiers in spec order, first match wins; nil when
 // nothing matches — the caller decides the working/unknown fallback.
-func DetectGeneric(s *screen.Screen, ctx *SessionCtx) *StateMatch {
+func DetectGeneric(s ScreenView, ctx *SessionCtx) *StateMatch {
 	if m := detectG1(s, ctx); m != nil {
 		return m
 	}
@@ -55,7 +54,7 @@ func quiesced(ctx *SessionCtx) bool {
 // G1: trailing y/n token on the last non-empty line of the screen →
 // confirm. "Bottom line" in the spec means the bottom-most content —
 // on a short screen that's a top row, not a row inside the band.
-func detectG1(s *screen.Screen, ctx *SessionCtx) *StateMatch {
+func detectG1(s ScreenView, ctx *SessionCtx) *StateMatch {
 	_, rows := s.Size()
 	for y := rows - 1; y >= 0; y-- {
 		line := s.RowText(y)
@@ -92,7 +91,7 @@ func detectG1(s *screen.Screen, ctx *SessionCtx) *StateMatch {
 // below it → option (arrow-select hint). The list is the last
 // contiguous run of ≥2 item lines in the band; the option above the
 // block supplies the title when one exists.
-func detectG2(s *screen.Screen, ctx *SessionCtx) *StateMatch {
+func detectG2(s ScreenView, ctx *SessionCtx) *StateMatch {
 	_, rows := s.Size()
 	band := ctx.ScanBottomRows
 	if band <= 0 || band > rows {
@@ -170,7 +169,7 @@ func detectG2(s *screen.Screen, ctx *SessionCtx) *StateMatch {
 
 // G3: `?` on the bottom line + quiescence + cursor present → freetext.
 // Same "bottom-most content" reading as G1.
-func detectG3(s *screen.Screen, ctx *SessionCtx) *StateMatch {
+func detectG3(s ScreenView, ctx *SessionCtx) *StateMatch {
 	if !quiesced(ctx) {
 		return nil
 	}
@@ -202,7 +201,7 @@ func detectG3(s *screen.Screen, ctx *SessionCtx) *StateMatch {
 // G4: quiescence + cursor at the bottom input line only → the honest
 // minimum: waiting{unknown}, low confidence, no prompt — the UI shows
 // "may be waiting" and no card.
-func detectG4(s *screen.Screen, ctx *SessionCtx) *StateMatch {
+func detectG4(s ScreenView, ctx *SessionCtx) *StateMatch {
 	if !quiesced(ctx) {
 		return nil
 	}

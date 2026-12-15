@@ -32,6 +32,7 @@ var controlTypes = map[string]func() any{
 	TStreamState:     func() any { return &StreamState{} },
 	TStreamLoss:      func() any { return &StreamLoss{} },
 	TInputAck:        func() any { return &InputAck{} },
+	TGateEvent:       func() any { return &GateEvent{} },
 	THostStatus:      func() any { return &HostStatus{} },
 	TError:           func() any { return &Error{} },
 }

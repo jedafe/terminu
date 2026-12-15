@@ -45,7 +45,7 @@ type devinOptRow struct {
 	selected bool
 }
 
-func (devinAdapter) Detect(s *screen.Screen, ctx *SessionCtx) *StateMatch {
+func (devinAdapter) Detect(s ScreenView, ctx *SessionCtx) *StateMatch {
 	for _, r := range s.DefaultScope(ctx.ScanBottomRows) {
 		if m := detectDevinTokenInput(s, r); m != nil {
 			return m
@@ -125,7 +125,7 @@ func (devinAdapter) Detect(s *screen.Screen, ctx *SessionCtx) *StateMatch {
 	return nil
 }
 
-func detectDevinBareMenu(s *screen.Screen, r screen.ScanRange) *StateMatch {
+func detectDevinBareMenu(s ScreenView, r screen.ScanRange) *StateMatch {
 	var rows []devinOptRow
 	for y := r.Y0; y < r.Y1; y++ {
 		m := devinBareOpt.FindStringSubmatch(s.RowText(y))
@@ -178,7 +178,7 @@ func detectDevinBareMenu(s *screen.Screen, r screen.ScanRange) *StateMatch {
 	}
 }
 
-func devinSelectFooter(s *screen.Screen, r screen.ScanRange) bool {
+func devinSelectFooter(s ScreenView, r screen.ScanRange) bool {
 	for y := r.Y0; y < r.Y1; y++ {
 		line := s.RowText(y)
 		if strings.Contains(line, "↑↓") && strings.Contains(line, "select") &&
@@ -189,7 +189,7 @@ func devinSelectFooter(s *screen.Screen, r screen.ScanRange) bool {
 	return false
 }
 
-func findDevinPromptTitle(s *screen.Screen, start, rows int) (int, string) {
+func findDevinPromptTitle(s ScreenView, start, rows int) (int, string) {
 	for y := start; y >= 0 && start-y < rows; y-- {
 		title := strings.TrimSpace(s.RowText(y))
 		if title == "" || !promptishTitle(title) {
@@ -201,7 +201,7 @@ func findDevinPromptTitle(s *screen.Screen, start, rows int) (int, string) {
 	return -1, ""
 }
 
-func detectDevinTokenInput(s *screen.Screen, r screen.ScanRange) *StateMatch {
+func detectDevinTokenInput(s ScreenView, r screen.ScanRange) *StateMatch {
 	_, cy, vis := s.Cursor()
 	if !vis || cy < r.Y0 || cy >= r.Y1 {
 		return nil

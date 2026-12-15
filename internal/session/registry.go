@@ -62,7 +62,7 @@ type binding struct {
 func newRegistry(m *Manager) *registry {
 	return &registry{
 		m:         m,
-		adapters:  []adapter.Adapter{adapter.Claude(), adapter.Codex(), adapter.Gemini(), adapter.Opencode(), adapter.Devin(), adapter.Aider()},
+		adapters:  adapter.Curated(),
 		bound:     map[string]*binding{},
 		slashAt:   map[string]time.Time{},
 		slashBusy: map[string]bool{},
@@ -223,7 +223,7 @@ func (r *registry) handle(s *ptySession, e gate.Event, ctx *adapter.SessionCtx) 
 				State: string(u.State), PinStatus: st,
 			}
 			if u.Match != nil {
-				ev.Kind = u.Match.Kind
+				ev.Kind = string(u.Match.Kind)
 				ev.Confidence = u.Match.Confidence
 			}
 			r.m.events.Pub(ev)
@@ -300,7 +300,7 @@ func (r *registry) handle(s *ptySession, e gate.Event, ctx *adapter.SessionCtx) 
 		Tool:       tool,
 		PinStatus:  pinStatus,
 		State:      string(st),
-		Kind:       kind,
+		Kind:       string(kind),
 		Confidence: confidence,
 	})
 

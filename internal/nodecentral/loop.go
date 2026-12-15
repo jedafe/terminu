@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"time"
 
 	"github.com/coder/websocket"
@@ -35,6 +36,7 @@ func (ch *channel) loop(ctx context.Context) error {
 		}
 		if mt == websocket.MessageText {
 			if err := ch.controlFrame(ctx, data); err != nil {
+				slog.Warn("machine control frame rejected", "node", ch.nodeID, "err", err)
 				ch.closeWithReason(reasonProtocol, err.Error())
 				return err
 			}
@@ -117,10 +119,17 @@ func (ch *channel) controlFrame(ctx context.Context, data []byte) error {
 	case *ncontrol.HostStatus:
 		return ch.m.hostStatus(ctx, ch, f)
 	case *ncontrol.Detection:
-		return nil // detection evaluation is 7.06 — frame accepted, not yet consumed
+		ch.m.mu.Lock()
+		h := ch.m.detHandler
+		ch.m.mu.Unlock()
+		if h != nil {
+			h(ch.nodeID, f)
+		}
+		return nil
 	case *ncontrol.ProbeRequest:
-		return nil // probe licensing lands with 7.06 detection machinery
+		return ch.probeRequest(ctx, f)
 	case *ncontrol.ProbeResult:
+		ch.probeResult(f)
 		return nil
 	case *ncontrol.RotateKeyResponse:
 		return nil // rotation state machine — see corpus scope decision

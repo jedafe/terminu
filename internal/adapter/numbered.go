@@ -8,8 +8,6 @@ package adapter
 import (
 	"regexp"
 	"strings"
-
-	"github.com/jedafe/terminu/internal/screen"
 )
 
 // numberedOpt matches a TUI option row: "1. Yes", "2) No" — digits
@@ -26,7 +24,7 @@ var letterOpt = regexp.MustCompile(`^\s*[›>●*·-]?\s*(.+?)\s*[\(\[]([a-zA-Z]
 // collectNumbered scans rows [y0, y1) for a contiguous run of
 // numberedOpt rows starting anywhere — the run is the option block.
 // ≥2 required: a lone "1." is a paragraph, not a menu.
-func collectNumbered(s *screen.Screen, y0, y1 int) []int {
+func collectNumbered(s ScreenView, y0, y1 int) []int {
 	var run []int
 	for y := y0; y < y1; y++ {
 		if numberedOpt.MatchString(s.RowText(y)) {
@@ -46,7 +44,7 @@ func collectNumbered(s *screen.Screen, y0, y1 int) []int {
 // numberedOptions renders the option rows into PromptOptions — the
 // number key as hint ("1" selects row 1); arrow-select is the fallback
 // when a tool has no number binding.
-func numberedOptions(s *screen.Screen, rows []int, keyHint bool) []PromptOption {
+func numberedOptions(s ScreenView, rows []int, keyHint bool) []PromptOption {
 	opts := make([]PromptOption, len(rows))
 	for i, y := range rows {
 		m := numberedOpt.FindStringSubmatch(s.RowText(y))
@@ -92,7 +90,7 @@ func promptishTitle(title string) bool { return promptTitleRe.MatchString(title)
 // findTitle scans upward from y for the first non-empty line — the
 // question a numbered/lettered block answers. bounded hops keeps a
 // sparse box-drawing row from swallowing the real title.
-func findTitle(s *screen.Screen, y int, hops int) (int, string) {
+func findTitle(s ScreenView, y int, hops int) (int, string) {
 	for i := 0; i < hops && y >= 0; i, y = i+1, y-1 {
 		if t := strings.TrimSpace(s.RowText(y)); t != "" {
 			return y, t

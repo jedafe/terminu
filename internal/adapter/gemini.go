@@ -9,7 +9,6 @@ import (
 	"strings"
 
 	"github.com/jedafe/terminu/internal/domain"
-	"github.com/jedafe/terminu/internal/screen"
 )
 
 // geminiTitles are the known confirmation headers — the spec's
@@ -42,7 +41,7 @@ func (geminiAdapter) Pin() AdapterPin {
 	return AdapterPin{Tool: "gemini", Constraint: ">=0.1 <1.0"}
 }
 
-func (geminiAdapter) Detect(s *screen.Screen, ctx *SessionCtx) *StateMatch {
+func (geminiAdapter) Detect(s ScreenView, ctx *SessionCtx) *StateMatch {
 	for _, r := range s.DefaultScope(ctx.ScanBottomRows) {
 		for y := r.Y1 - 1; y >= r.Y0; y-- {
 			if !numberedOpt.MatchString(s.RowText(y)) {
