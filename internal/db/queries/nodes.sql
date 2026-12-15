@@ -125,6 +125,18 @@ WHERE id = ? AND state IN ('queued','running');
 UPDATE node_ops SET stage = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
 WHERE id = ?;
 
+-- name: InterruptActiveAssistedOps :exec
+-- Central boot sweep: a crash dropped the SSH transport and therefore
+-- the operation's control evidence — active assisted operations become
+-- interrupted/unknown, never reconstructed as success (§15).
+UPDATE node_ops SET state = 'interrupted', failure_class = 'central_restart',
+    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+WHERE kind IN ('bootstrap','upgrade','uninstall') AND state IN ('queued','running');
+
+-- name: UpdateNodeOpPayload :exec
+UPDATE node_ops SET payload = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+WHERE id = ?;
+
 -- name: CloseOpenNodeOpsForSession :exec
 -- Force-forget closes every open operation on the row interrupted -
 -- cancellation is not proof an already-delivered instruction failed.

@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -16,6 +17,7 @@ import (
 	"github.com/jedafe/terminu/internal/broker"
 	"github.com/jedafe/terminu/internal/db/gen"
 	"github.com/jedafe/terminu/internal/node/enroll"
+	"github.com/jedafe/terminu/internal/nodeboot"
 	"github.com/jedafe/terminu/internal/nodecentral"
 )
 
@@ -393,6 +395,78 @@ func (s *Server) revokeEnrollment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, map[string]any{"status": "revoked"})
+}
+
+// sshBootstrap commits the durable assisted-bootstrap operation after
+// brokered confirmed intent. The confirmation surface is rendered by the
+// browser before posting — exact endpoint, host-key fingerprint, artifact
+// digest, and persistence meaning come from the artifacts/trust/profile
+// projections; this endpoint's audit row is the confirmed intent record.
+// The response is an op id, never a claim of remote application (§15).
+func (s *Server) sshBootstrap(w http.ResponseWriter, r *http.Request) {
+	if s.boot == nil {
+		writeErr(w, 409, "node_distribution_unavailable", "assisted bootstrap requires artifact distribution and SSH transport")
+		return
+	}
+	var body struct {
+		SSHProfileID      int64  `json:"ssh_profile_id"`
+		ArtifactVersion   string `json:"artifact_version"`
+		AllowSessionBound bool   `json:"allow_session_bound"`
+		TLSMode           string `json:"tls_mode"`
+		TLSCAPEM          string `json:"tls_ca_pem"`
+		TLSSPKI           string `json:"tls_spki_sha256"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 8192)).Decode(&body); err != nil {
+		writeErr(w, 400, "validation_failed", "malformed JSON")
+		return
+	}
+	if body.SSHProfileID == 0 {
+		writeErr(w, 400, "validation_failed", "ssh_profile_id is required")
+		return
+	}
+	p := principal(r)
+	actor := ""
+	if p != nil {
+		actor = p.Username
+	}
+	var opID string
+	op := broker.Op{
+		Actor: p, Action: "node.bootstrap",
+		Target: fmt.Sprintf("ssh:%d", body.SSHProfileID),
+		Argv:   []string{"bootstrap", body.ArtifactVersion},
+		Risk:   broker.RiskConfirmed,
+	}
+	// dispatch honesty: ok would read as remote application; the outcome
+	// is exactly queued:<op_id> — stage truth lives in the durable op row
+	err := s.br.ExecuteResult(r.Context(), op, func() (string, error) {
+		var berr error
+		opID, berr = s.boot.Bootstrap(r.Context(), nodeboot.BootstrapRequest{
+			SSHProfileID:      body.SSHProfileID,
+			ArtifactVersion:   body.ArtifactVersion,
+			AllowSessionBound: body.AllowSessionBound,
+			TLSMode:           body.TLSMode,
+			TLSCAPEM:          body.TLSCAPEM,
+			TLSSPKI:           body.TLSSPKI,
+			Actor:             actor,
+		})
+		if berr != nil {
+			return "", berr
+		}
+		return "queued:" + opID, nil
+	})
+	if broker.IsAuditError(err) {
+		writeAuditErr(w)
+		return
+	}
+	if err != nil {
+		if errors.Is(err, nodeboot.ErrEndpointBusy) {
+			writeErr(w, 409, "node_operation_conflict", err.Error())
+			return
+		}
+		writeErr(w, 400, "validation_failed", err.Error())
+		return
+	}
+	writeJSON(w, 202, map[string]any{"op_id": opID})
 }
 
 // --- operations projection (durable truth for assisted lifecycle; the

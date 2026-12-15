@@ -21,6 +21,7 @@ import (
 	"github.com/jedafe/terminu/internal/conn"
 	"github.com/jedafe/terminu/internal/db/gen"
 	"github.com/jedafe/terminu/internal/domain"
+	"github.com/jedafe/terminu/internal/nodeboot"
 	"github.com/jedafe/terminu/internal/nodecentral"
 	"github.com/jedafe/terminu/internal/nodedist"
 	"github.com/jedafe/terminu/internal/registry"
@@ -46,6 +47,9 @@ type Server struct {
 
 	// nodes is the central node-control plane — wired by SetNodes.
 	nodes *nodecentral.Manager
+	// boot is the assisted-lifecycle orchestrator — assembled once the
+	// node control plane, SSH transport, and distribution store coexist
+	boot *nodeboot.Orchestrator
 	// startedAt anchors the node boot-grace reachability window
 	startedAt time.Time
 
@@ -117,6 +121,41 @@ func (s *Server) watchCatalogInstallExits() {
 	}
 }
 
+// assembleBoot constructs the assisted-lifecycle orchestrator once its
+// dependencies all exist; either setter may be the completing one.
+func (s *Server) assembleBoot() {
+	if s.boot != nil || s.nodes == nil || s.sshConn == nil || s.dist == nil {
+		return
+	}
+	s.boot = nodeboot.New(s.q, s.sshConn, s.dist, s.nodes, s.br, s.cfg)
+	s.boot.SetEmitter(func(payload map[string]any) {
+		ev := session.Event{Type: "node.operation"}
+		if v, ok := payload["op_id"].(string); ok {
+			ev.OpID = v
+		}
+		if v, ok := payload["kind"].(string); ok {
+			ev.Kind = v
+		}
+		if v, ok := payload["state"].(string); ok {
+			ev.State = v
+		}
+		if v, ok := payload["stage"].(string); ok {
+			ev.OpStage = v
+		}
+		if v, ok := payload["error_class"].(string); ok {
+			ev.ErrorClass = v
+		}
+		if v, ok := payload["node_id"].(string); ok {
+			ev.NodeID = v
+		}
+		s.bus.Pub(ev)
+	})
+	// boot sweep: operations orphaned by a central crash become honestly
+	// interrupted — control evidence died with the transport, and central
+	// never reconstructs success from intent
+	_ = s.boot.InterruptSweep(context.Background())
+}
+
 // SetNodes wires the central node-control plane and its event fanout.
 func (s *Server) SetNodes(n *nodecentral.Manager) {
 	n.SetBroker(s.br)
@@ -150,6 +189,7 @@ func (s *Server) SetNodes(n *nodecentral.Manager) {
 		}
 		s.bus.Pub(ev)
 	})
+	s.assembleBoot()
 }
 
 // nodesEmitEvent fans operator-visible node facts into /ws/events.
@@ -326,6 +366,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/nodes/enrollments", s.requireAuth(s.listEnrollments))
 	s.mux.HandleFunc("GET /api/nodes/enrollments/{id}", s.requireAuth(s.getEnrollment))
 	s.mux.HandleFunc("DELETE /api/nodes/enrollments/{id}", s.requireAuth(s.revokeEnrollment))
+	s.mux.HandleFunc("POST /api/nodes/bootstrap", s.requireAuth(s.sshBootstrap))
 	s.mux.HandleFunc("GET /api/nodes/operations", s.requireAuth(s.listNodeOperations))
 	s.mux.HandleFunc("GET /api/nodes/operations/{op_id}", s.requireAuth(s.getNodeOperation))
 	s.mux.HandleFunc("GET /api/nodes/{id}", s.requireAuth(s.getNode))

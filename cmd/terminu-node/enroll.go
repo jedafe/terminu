@@ -178,7 +178,23 @@ func runIdentity() error {
 	if err != nil {
 		return err
 	}
+	// incomplete enrollment candidates print their non-secret state too —
+	// assisted lifecycle operations inspect exactly this output to apply
+	// the resume/replace/conflict proof rules (§15); a staged public key
+	// is not secret material
+	if keys != nil && keys.StagedKey != "" && keys.StagedEnrollmentID != "" {
+		if seed, err := base64.RawURLEncoding.DecodeString(keys.StagedKey); err == nil && len(seed) == ed25519.SeedSize {
+			pub := ed25519.NewKeyFromSeed(seed).Public().(ed25519.PublicKey)
+			fmt.Printf("candidate_enrollment=%s\ncandidate_node=%s\ncandidate_fingerprint=%x\n",
+				keys.StagedEnrollmentID, keys.StagedNodeID, sha256Of(pub))
+		}
+	}
 	if central == nil || keys == nil || keys.ActiveKey == "" {
+		if keys != nil && keys.StagedKey != "" {
+			// candidate-only state exits zero — the inspection succeeded;
+			// the absence of active binding is what the output says
+			return nil
+		}
 		return fmt.Errorf("not enrolled")
 	}
 	seed, err := base64.RawURLEncoding.DecodeString(keys.ActiveKey)

@@ -328,6 +328,69 @@ func (c *Conn) ExecCapture(ctx context.Context, argv []string, maxBytes int) ([]
 	return limited, nil
 }
 
+// ExecStdin runs one structured-argv remote command with binary stdin —
+// the assisted-install copy stage's transport shape: fixed structured
+// commands, never a shell script. stdin is streamed fully before output
+// collection; output is byte-bounded exactly like ExecCapture.
+func (c *Conn) ExecStdin(ctx context.Context, argv []string, stdin io.Reader, maxBytes int) ([]byte, error) {
+	if len(argv) == 0 {
+		return nil, fmt.Errorf("exec needs argv")
+	}
+	if !c.alive() {
+		return nil, fmt.Errorf("transport dead: %s", c.reason)
+	}
+	sess, err := c.client.NewSession()
+	if err != nil {
+		return nil, fmt.Errorf("open channel: %w", err)
+	}
+	defer sess.Close()
+	if ctx.Done() != nil {
+		watch := make(chan struct{})
+		defer close(watch)
+		go func() {
+			select {
+			case <-ctx.Done():
+				sess.Close()
+			case <-watch:
+			}
+		}()
+	}
+	out, err := sess.StdoutPipe()
+	if err != nil {
+		return nil, fmt.Errorf("stdout: %w", err)
+	}
+	in, err := sess.StdinPipe()
+	if err != nil {
+		return nil, fmt.Errorf("stdin: %w", err)
+	}
+	if err := sess.Start(QuoteArgv(argv)); err != nil {
+		return nil, fmt.Errorf("start: %w", err)
+	}
+	// stream stdin concurrently — a large payload deadlocks against a
+	// full remote input buffer if written synchronously after start
+	copyErr := make(chan error, 1)
+	go func() {
+		_, err := io.Copy(in, stdin)
+		cerr := in.Close()
+		if err != nil {
+			copyErr <- err
+			return
+		}
+		copyErr <- cerr
+	}()
+	limited, rerr := readCapped(out, maxBytes)
+	if rerr != nil {
+		return nil, rerr
+	}
+	if err := <-copyErr; err != nil {
+		return nil, fmt.Errorf("stdin stream: %w", err)
+	}
+	if err := sess.Wait(); err != nil {
+		return nil, fmt.Errorf("remote exit: %w", err)
+	}
+	return limited, nil
+}
+
 // readCapped drains r up to maxBytes — overflow is reported, never
 // silently truncated, because a truncated table parses as a lying one.
 func readCapped(r io.Reader, maxBytes int) ([]byte, error) {

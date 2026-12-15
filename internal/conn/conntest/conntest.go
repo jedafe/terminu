@@ -32,6 +32,11 @@ type Server struct {
 	password  string
 	acceptKey ssh.PublicKey
 
+	// workDir is the exec-session starting directory — production sshd
+	// starts sessions in the account home; tests anchor relative-path
+	// honesty in a scratch root instead of the repo or real home
+	workDir string
+
 	mu       sync.Mutex
 	execCmds []string // every exec command string received, in order
 	conns    []net.Conn
@@ -54,6 +59,11 @@ func NewServer(t *testing.T) *Server {
 	s := &Server{t: t, hostKey: signer}
 	return s
 }
+
+// SetWorkDir anchors exec sessions like a real sshd anchoring them in
+// the account home — tests use it so relative remote paths resolve in a
+// scratch root rather than the repository or the operator's real home.
+func (s *Server) SetWorkDir(dir string) { s.workDir = dir }
 
 // HostKey exposes the public half of the fixture identity. Tests use it
 // to record endpoint-exact trust decisions when traffic is intentionally
@@ -287,6 +297,9 @@ func (s *Server) handleSession(newCh ssh.NewChannel) {
 				s.mu.Unlock()
 				req.Reply(true, nil)
 				cmd = exec.Command("/bin/sh", "-c", cmdStr)
+				if s.workDir != "" {
+					cmd.Dir = s.workDir
+				}
 				if ptyWanted {
 					// A pty-req channel runs on a REAL kernel terminal:
 					// the process gets a controlling pts, job control is

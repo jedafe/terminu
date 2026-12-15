@@ -73,9 +73,11 @@ func (q *Queries) CloseNodeOp(ctx context.Context, arg CloseNodeOpParams) (int64
 }
 
 const closeOpenNodeOpsForNode = `-- name: CloseOpenNodeOpsForNode :exec
+');
+
 UPDATE node_ops SET state = 'interrupted', failure_class = 'node_revoked',
     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
-WHERE node_id = ? AND state IN ('queued','running')
+WHERE node_id = ? AND state IN ('queued','runnin
 `
 
 // Revocation closes still-open rows interrupted with revocation as the
@@ -86,9 +88,11 @@ func (q *Queries) CloseOpenNodeOpsForNode(ctx context.Context, nodeID sql.NullSt
 }
 
 const closeOpenNodeOpsForSession = `-- name: CloseOpenNodeOpsForSession :exec
+?;
+
 UPDATE node_ops SET state = 'interrupted', failure_class = 'force_forget',
     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
-WHERE session_id = ? AND state IN ('queued','running')
+WHERE session_id = ? AND state IN ('queued','runnin
 `
 
 // Force-forget closes every open operation on the row interrupted -
@@ -128,8 +132,10 @@ func (q *Queries) ConsumeNodeEnrollment(ctx context.Context, arg ConsumeNodeEnro
 }
 
 const countLiveNodeSessionsForNode = `-- name: CountLiveNodeSessionsForNode :one
+');
+
 SELECT COUNT(1) FROM sessions
-WHERE target_kind = 'node' AND target_id = ? AND state NOT IN ('done','error','ended')
+WHERE target_kind = 'node' AND target_id = ? AND state NOT IN ('done','error','ende
 `
 
 func (q *Queries) CountLiveNodeSessionsForNode(ctx context.Context, targetID string) (int64, error) {
@@ -140,7 +146,9 @@ func (q *Queries) CountLiveNodeSessionsForNode(ctx context.Context, targetID str
 }
 
 const countOpenNodeOpsForNode = `-- name: CountOpenNodeOpsForNode :one
-SELECT COUNT(1) FROM node_ops WHERE node_id = ? AND state IN ('queued','running')
+');
+
+SELECT COUNT(1) FROM node_ops WHERE node_id = ? AND state IN ('queued','runnin
 `
 
 func (q *Queries) CountOpenNodeOpsForNode(ctx context.Context, nodeID sql.NullString) (int64, error) {
@@ -328,7 +336,9 @@ func (q *Queries) DeleteNode(ctx context.Context, id string) error {
 }
 
 const deleteTerminalNodeOpsForNode = `-- name: DeleteTerminalNodeOpsForNode :exec
-DELETE FROM node_ops WHERE node_id = ? AND state NOT IN ('queued','running')
+');
+
+DELETE FROM node_ops WHERE node_id = ? AND state NOT IN ('queued','runnin
 `
 
 // Node forget cleans dependent terminal rows inside its explicit
@@ -436,9 +446,11 @@ func (q *Queries) GetNodeOp(ctx context.Context, id string) (NodeOp, error) {
 }
 
 const getSessionNodeTruth = `-- name: GetSessionNodeTruth :one
+?;
+
 SELECT process_truth_at, generation_key, generation_instance,
        input_epoch, input_highwater, input_final_through, input_evicted_through
-FROM sessions WHERE id = ?
+FROM sessions WHERE id
 `
 
 type GetSessionNodeTruthRow struct {
@@ -466,10 +478,26 @@ func (q *Queries) GetSessionNodeTruth(ctx context.Context, id string) (GetSessio
 	return i, err
 }
 
-const interruptRunningAssistedOps = `-- name: InterruptRunningAssistedOps :exec
+const interruptActiveAssistedOps = `-- name: InterruptActiveAssistedOps :exec
 UPDATE node_ops SET state = 'interrupted', failure_class = 'central_restart',
     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
-WHERE state = 'running' AND kind IN ('bootstrap','upgrade','uninstall')
+WHERE kind IN ('bootstrap','upgrade','uninstall') AND state IN ('queued','runnin
+`
+
+// Central boot sweep: a crash dropped the SSH transport and therefore
+// the operation's control evidence — active assisted operations become
+// interrupted/unknown, never reconstructed as success (§15).
+func (q *Queries) InterruptActiveAssistedOps(ctx context.Context) error {
+	_, err := q.db.ExecContext(ctx, interruptActiveAssistedOps)
+	return err
+}
+
+const interruptRunningAssistedOps = `-- name: InterruptRunningAssistedOps :exec
+');
+
+UPDATE node_ops SET state = 'interrupted', failure_class = 'central_restart',
+    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+WHERE state = 'running' AND kind IN ('bootstrap','upgrade','uninstal
 `
 
 // Central restart cannot keep an SSH stage executor alive: previously
@@ -613,10 +641,12 @@ func (q *Queries) ListNodeOpsBySession(ctx context.Context, sessionID sql.NullSt
 }
 
 const listNodeTargetSessions = `-- name: ListNodeTargetSessions :many
+?;
+
 SELECT id, name, target_id, state, generation_key, generation_instance,
        input_epoch, input_highwater, input_final_through, input_evicted_through,
        process_truth_at
-FROM sessions WHERE target_kind = 'node' AND state NOT IN ('done','error','ended')
+FROM sessions WHERE target_kind = 'node' AND state NOT IN ('done','error','ende
 `
 
 type ListNodeTargetSessionsRow struct {
@@ -888,6 +918,23 @@ func (q *Queries) UpdateNodeDisplayName(ctx context.Context, arg UpdateNodeDispl
 	return err
 }
 
+const updateNodeOpPayload = `-- name: UpdateNodeOpPayload :exec
+');
+
+UPDATE node_ops SET payload = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+WHERE id
+`
+
+type UpdateNodeOpPayloadParams struct {
+	Payload string `json:"payload"`
+	ID      string `json:"id"`
+}
+
+func (q *Queries) UpdateNodeOpPayload(ctx context.Context, arg UpdateNodeOpPayloadParams) error {
+	_, err := q.db.ExecContext(ctx, updateNodeOpPayload, arg.Payload, arg.ID)
+	return err
+}
+
 const updateNodeReportedFacts = `-- name: UpdateNodeReportedFacts :exec
 UPDATE nodes SET hostname = ?, os_user = ?, boot_id = ?, build_version = ?,
     goos = ?, goarch = ?, install_mode = ?, last_seen_at = strftime('%Y-%m-%dT%H:%M:%fZ','now'),
@@ -925,8 +972,10 @@ func (q *Queries) UpdateNodeReportedFacts(ctx context.Context, arg UpdateNodeRep
 }
 
 const updateSessionGenerationTruth = `-- name: UpdateSessionGenerationTruth :exec
+');
+
 UPDATE sessions SET process_truth_at = ?, generation_key = ?, generation_instance = ?
-WHERE id = ?
+WHERE id
 `
 
 type UpdateSessionGenerationTruthParams struct {
@@ -951,7 +1000,9 @@ func (q *Queries) UpdateSessionGenerationTruth(ctx context.Context, arg UpdateSe
 }
 
 const updateSessionInputEpoch = `-- name: UpdateSessionInputEpoch :exec
-UPDATE sessions SET input_epoch = ?, input_highwater = 0 WHERE id = ?
+?;
+
+UPDATE sessions SET input_epoch = ?, input_highwater = 0 WHERE id
 `
 
 type UpdateSessionInputEpochParams struct {
@@ -968,8 +1019,10 @@ func (q *Queries) UpdateSessionInputEpoch(ctx context.Context, arg UpdateSession
 }
 
 const updateSessionInputEvidence = `-- name: UpdateSessionInputEvidence :exec
+?;
+
 UPDATE sessions SET input_final_through = ?, input_evicted_through = ?
-WHERE id = ?
+WHERE id
 `
 
 type UpdateSessionInputEvidenceParams struct {
@@ -988,7 +1041,9 @@ func (q *Queries) UpdateSessionInputEvidence(ctx context.Context, arg UpdateSess
 }
 
 const updateSessionInputHighwater = `-- name: UpdateSessionInputHighwater :exec
-UPDATE sessions SET input_highwater = ? WHERE id = ?
+?;
+
+UPDATE sessions SET input_highwater = ? WHERE id
 `
 
 type UpdateSessionInputHighwaterParams struct {
@@ -1004,9 +1059,11 @@ func (q *Queries) UpdateSessionInputHighwater(ctx context.Context, arg UpdateSes
 }
 
 const updateSessionNodeTruth = `-- name: UpdateSessionNodeTruth :exec
+');
+
 UPDATE sessions SET process_truth_at = ?, generation_key = ?, generation_instance = ?,
     input_epoch = ?, input_highwater = ?, input_final_through = ?, input_evicted_through = ?
-WHERE id = ?
+WHERE id
 `
 
 type UpdateSessionNodeTruthParams struct {

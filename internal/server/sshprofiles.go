@@ -127,7 +127,10 @@ func validateSSHShell(shell string) bool {
 // sshDeps wires the transport layer into the server. Tests construct the
 // server as a struct literal, so — like the broker/manager wiring — the
 // injection is a setter rather than constructor churn.
-func (s *Server) SetSSH(mgr *conn.Manager) { s.sshConn = mgr }
+func (s *Server) SetSSH(mgr *conn.Manager) {
+	s.sshConn = mgr
+	s.assembleBoot()
+}
 
 func (s *Server) listSSHProfiles(w http.ResponseWriter, r *http.Request) {
 	rows, err := s.q.ListSSHProfiles(r.Context())
