@@ -52,8 +52,10 @@ func tlsConfig(centralURL string, trust enroll.TLSTrust) (*tls.Config, error) {
 		if err != nil || len(pin) != 32 {
 			return nil, fmt.Errorf("pin spki digest malformed")
 		}
-		// pin mode verifies the leaf SPKI manually — chain trust is
-		// skipped by design but validity-period checking still applies
+		// pin mode verifies the leaf SPKI manually — chain trust and
+		// validity-period checking are both replaced: the pin is itself
+		// the stronger identity assertion, and expiry is chain-hygiene
+		// machinery that means nothing against a pinned key
 		return &tls.Config{
 			InsecureSkipVerify: true, // chain verification replaced by pin check below
 			MinVersion:         tls.VersionTLS12,

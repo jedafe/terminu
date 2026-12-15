@@ -730,7 +730,16 @@ func (s *Server) machineEnroll(w http.ResponseWriter, r *http.Request) {
 	resp, err := s.nodes.ConsumeEnrollment(r.Context(), &req)
 	if err != nil {
 		status, code := enrollmentErrorMapping(err)
-		writeErr(w, status, code, err.Error())
+		msg := err.Error()
+		if status == 401 {
+			// Ref: §15 — the exchange must never reveal which part
+			// failed: secret mismatch and signature failure are the
+			// same generic unauthorized, or a correct-secret/wrong-key
+			// distinction becomes a secret-verification oracle for
+			// whoever holds an enrollment id.
+			msg = "unauthorized"
+		}
+		writeErr(w, status, code, msg)
 		return
 	}
 	// the security-evidence audit row committed atomically inside the
