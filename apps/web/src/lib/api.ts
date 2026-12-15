@@ -139,12 +139,12 @@ export const api = {
 	nodes: () => req<{ nodes: NodeView[] }>('/api/nodes'),
 	node: (id: string) => req<NodeView>(`/api/nodes/${id}`),
 	enrollments: () => req<{ enrollments: EnrollmentView[] }>('/api/nodes/enrollments'),
-	createEnrollment: (ttl_s: number) =>
+	createEnrollment: (ttl_s: number, tls?: { mode: string; spki_sha256?: string; ca_pem?: string }) =>
 		req<{ enrollment_id: number; node_id: string; bundle: string; expires_at: string }>(
 			'/api/nodes/enrollments',
 			{
 				method: 'POST',
-				body: JSON.stringify({ delivery: 'manual', ttl_s, tls: { mode: 'webpki' } })
+				body: JSON.stringify({ delivery: 'manual', ttl_s, tls: tls ?? { mode: 'webpki' } })
 			}
 		),
 	revokeEnrollment: (id: number) =>

@@ -26,15 +26,14 @@ import (
 // enrollment validation failure classes — mapped to registered API error
 // codes by the HTTP layer.
 var (
-	ErrEnrollmentUnknown  = errors.New("enrollment unknown")
-	ErrEnrollmentExpired  = errors.New("enrollment expired")
-	ErrEnrollmentRevoked  = errors.New("enrollment revoked")
-	ErrEnrollmentConsumed = errors.New("enrollment consumed by a different key")
-	ErrBadSecret          = errors.New("enrollment secret mismatch")
-	ErrBadSignature       = errors.New("proof-of-possession signature invalid")
-	ErrNodeIDConflict     = errors.New("candidate node id conflict")
-	ErrProtocolIncompat   = errors.New("no control/host protocol overlap")
-	ErrBadRequest         = errors.New("enrollment request malformed")
+	ErrEnrollmentUnknown = errors.New("enrollment unknown")
+	ErrEnrollmentExpired = errors.New("enrollment expired")
+	ErrEnrollmentRevoked = errors.New("enrollment revoked")
+	ErrBadSecret         = errors.New("enrollment secret mismatch")
+	ErrBadSignature      = errors.New("proof-of-possession signature invalid")
+	ErrNodeIDConflict    = errors.New("candidate node id conflict")
+	ErrProtocolIncompat  = errors.New("no control/host protocol overlap")
+	ErrBadRequest        = errors.New("enrollment request malformed")
 )
 
 // MintEnrollment implements the operator manual-delivery creation path —
@@ -118,15 +117,10 @@ func (m *Manager) ConsumeEnrollment(ctx context.Context, req *enroll.Request) (*
 	if row.CandidateNodeID != req.NodeID {
 		return nil, ErrEnrollmentUnknown // generic — no candidate enumeration
 	}
-	now := m.now()
-	if exp, err := time.Parse(time.RFC3339, row.ExpiresAt); err == nil && now.After(exp) {
-		return nil, ErrEnrollmentExpired
-	}
-	if row.RevokedAt.Valid {
-		return nil, ErrEnrollmentRevoked
-	}
-
-	// secret digest — constant-time comparison class of check
+	// secret verification precedes every state disclosure — expiry and
+	// revocation answers must never reach a caller who has not proven
+	// secret possession, or enrollment state scannable by id alone
+	// becomes an oracle. Constant-time comparison class of check.
 	secretRaw, err := base64.RawURLEncoding.DecodeString(req.Secret)
 	if err != nil || len(secretRaw) != 32 {
 		return nil, ErrBadSecret
@@ -134,6 +128,14 @@ func (m *Manager) ConsumeEnrollment(ctx context.Context, req *enroll.Request) (*
 	digest := sha256.Sum256(secretRaw)
 	if !constantTimeEq(hex.EncodeToString(digest[:]), row.SecretDigest) {
 		return nil, ErrBadSecret
+	}
+
+	now := m.now()
+	if exp, err := time.Parse(time.RFC3339, row.ExpiresAt); err == nil && now.After(exp) {
+		return nil, ErrEnrollmentExpired
+	}
+	if row.RevokedAt.Valid {
+		return nil, ErrEnrollmentRevoked
 	}
 
 	// proof of possession over the exact transcript
@@ -174,7 +176,12 @@ func (m *Manager) ConsumeEnrollment(ctx context.Context, req *enroll.Request) (*
 				ControlPath:      enroll.ControlWSPath,
 			}, nil
 		}
-		return nil, ErrEnrollmentConsumed
+		// Ref: §15 — "a different key is generic unauthorized": the
+		// enrollment is bound to its originally consumed key, so a valid
+		// signature from any other key is a possession-proof failure
+		// indistinguishable from a bad signature — never a consumable
+		// state oracle.
+		return nil, ErrBadSignature
 	}
 
 	// atomic consume+create — one transaction, either both or neither

@@ -52,25 +52,22 @@ func (o *Orchestrator) Upgrade(ctx context.Context, req UpgradeRequest) (string,
 	if !o.versionAvailable(version) {
 		return "", fmt.Errorf("artifact version %s unavailable — no trusted digest exists", version)
 	}
-	// serialization — the endpoint identity is the unit, exactly as
-	// bootstrap; concurrent assisted mutation never interleaves
+	// serialization — check-and-claim is one critical section, then the
+	// durable scan runs inside the claim's protection; concurrent
+	// same-endpoint requests can never both pass
 	key := endpointKey(prof.Host, int(prof.Port), prof.User)
-	o.mu.Lock()
-	if _, busy := o.running[key]; busy {
-		o.mu.Unlock()
+	opID := newOpID()
+	if !o.claimEndpoint(key, opID) {
 		return "", ErrEndpointBusy
 	}
-	o.mu.Unlock()
-	active, err := o.q.ListOpenNodeOps(ctx)
-	if err != nil {
-		return "", err
-	}
-	for _, op := range active {
-		if op.Kind == "bootstrap" || op.Kind == "upgrade" || op.Kind == "uninstall" {
-			if endpointKey(op.EndpointHost, int(op.EndpointPort.Int64), op.EndpointUser) == key {
-				return "", ErrEndpointBusy
-			}
+	claimed := false
+	defer func() {
+		if !claimed {
+			o.releaseEndpoint(key)
 		}
+	}()
+	if err := o.checkDurableBusy(ctx, key); err != nil {
+		return "", err
 	}
 
 	// validation-time compatibility gate: the artifact's host protocol
@@ -90,7 +87,6 @@ func (o *Orchestrator) Upgrade(ctx context.Context, req UpgradeRequest) (string,
 		}
 	}
 
-	opID := newOpID()
 	payload, _ := json.Marshal(map[string]any{
 		"artifact_version":             version,
 		"allow_unmanaged_incompatible": req.AllowUnmanagedIncompatible,
@@ -113,9 +109,7 @@ func (o *Orchestrator) Upgrade(ctx context.Context, req UpgradeRequest) (string,
 		hostKeyFP: hostKeyFP, profileID: req.SSHProfileID,
 	}
 	o.emitOp(st, "upgrade", "queued", "", "")
-	o.mu.Lock()
-	o.running[key] = opID
-	o.mu.Unlock()
+	claimed = true // the executor's completion now owns the release
 	go func() {
 		defer func() {
 			o.mu.Lock()

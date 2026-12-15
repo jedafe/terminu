@@ -88,6 +88,9 @@ type Config struct {
 	NodeDistMaxArtifacts      int
 	NodeBootstrapTimeoutSec   int
 	NodeSSHOpTimeoutSec       int
+	NodeBootstrapEnrollTTLSec int
+	NodeChannelWaitSec        int
+	NodeDrainTimeoutSec       int
 }
 
 // SessionHostUser is the effective account session-side filesystem and
@@ -204,6 +207,9 @@ func Load() (*Config, error) {
 		NodeDistMaxArtifacts:        10,
 		NodeBootstrapTimeoutSec:     180,
 		NodeSSHOpTimeoutSec:         300,
+		NodeBootstrapEnrollTTLSec:   600,
+		NodeChannelWaitSec:          90,
+		NodeDrainTimeoutSec:         60,
 	}
 	applyToml(c)
 	c.Port = getint("TU_PORT", c.Port)
@@ -280,6 +286,9 @@ func Load() (*Config, error) {
 		{"TU_NODE_DIST_MAX_ARTIFACTS", &c.NodeDistMaxArtifacts},
 		{"TU_NODE_BOOTSTRAP_TIMEOUT_S", &c.NodeBootstrapTimeoutSec},
 		{"TU_NODE_SSH_OP_TIMEOUT_S", &c.NodeSSHOpTimeoutSec},
+		{"TU_NODE_BOOTSTRAP_ENROLL_TTL_S", &c.NodeBootstrapEnrollTTLSec},
+		{"TU_NODE_CHANNEL_WAIT_S", &c.NodeChannelWaitSec},
+		{"TU_NODE_DRAIN_TIMEOUT_S", &c.NodeDrainTimeoutSec},
 	} {
 		n, err := strictPositiveInt(kv.key, *kv.dst)
 		if err != nil {

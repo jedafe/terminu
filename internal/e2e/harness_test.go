@@ -173,6 +173,14 @@ func (r *centralRig) createEnrollment() string {
 }
 
 // wsURL rewrites the central http URL into its wss form.
+
+// revokeEnrollment revokes one enrollment centrally — oracle tests use
+// it to probe state-disclosure ordering honestly.
+func (r *centralRig) revokeEnrollment(enrollmentID string) error {
+	_, err := r.q.RevokeNodeEnrollment(context.Background(), enrollmentID)
+	return err
+}
+
 func wsURL(httpURL, path string) string {
 	return "wss" + strings.TrimPrefix(httpURL, "https") + path
 }

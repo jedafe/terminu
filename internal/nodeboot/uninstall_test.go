@@ -2,9 +2,11 @@ package nodeboot
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/jedafe/terminu/internal/db/gen"
@@ -71,19 +73,54 @@ func TestUninstallValidationBadModeRefuses(t *testing.T) {
 	}
 }
 
-// Purge of an already-revoked node refuses — the trust-retirement
-// ordering is purge's own point of no return and cannot be skipped.
-func TestUninstallPurgeAlreadyRevokedRefuses(t *testing.T) {
+// Purge of an already-revoked node is LAWFUL — the point of no return
+// has already passed, so deletion cannot violate ordering. This is the
+// retry path for a purge that failed after its revoke stage: refusing
+// it would strand residue with no assisted recovery, forever.
+func TestUninstallPurgeAlreadyRevokedLawful(t *testing.T) {
 	rig := newBootRig(t, false)
 	seedNodeRow(t, rig, "n_un", 1, 1)
 	if _, err := rig.q.RevokeNode(context.Background(), gen.RevokeNodeParams{RevokeReason: "test", ID: "n_un"}); err != nil {
 		t.Fatal(err)
 	}
 	pid := rig.seedProfile(t)
-	if _, err := rig.o.Uninstall(context.Background(), UninstallRequest{
+	opID, err := rig.o.Uninstall(context.Background(), UninstallRequest{
 		NodeID: "n_un", SSHProfileID: pid, Mode: "purge", TerminateSessions: true,
-	}); err == nil {
-		t.Fatal("purge of an already-revoked node must refuse — ordering cannot be honored")
+	})
+	if err != nil {
+		t.Fatalf("already-revoked purge must pass validation — the retry path depends on it: %v", err)
+	}
+	if opID == "" {
+		t.Fatal("committed operation id missing")
+	}
+}
+
+// The vacuous revoke stage: an already-revoked node produces no new
+// mutation and no new audit — the durable payload is the evidence.
+func TestStageRevokeVacuousWhenAlreadyRevoked(t *testing.T) {
+	rig := newBootRig(t, false)
+	seedNodeRow(t, rig, "n_rv", 1, 1)
+	if _, err := rig.q.RevokeNode(context.Background(), gen.RevokeNodeParams{RevokeReason: "earlier attempt", ID: "n_rv"}); err != nil {
+		t.Fatal(err)
+	}
+	opID := newOpID()
+	if _, err := rig.q.CreateNodeOp(context.Background(), gen.CreateNodeOpParams{
+		ID: opID, Kind: "uninstall", State: "running", Stage: "revoke",
+		NodeID:  sql.NullString{String: "n_rv", Valid: true},
+		Payload: "{}", EndpointHost: "h", EndpointUser: "u",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	st := &opState{opID: opID, nodeID: "n_rv"}
+	if err := rig.o.stageRevoke(context.Background(), st, UninstallRequest{NodeID: "n_rv"}); err != nil {
+		t.Fatalf("vacuous revoke must succeed: %v", err)
+	}
+	op, err := rig.q.GetNodeOp(context.Background(), opID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(op.Payload, "already_revoked") {
+		t.Fatalf("vacuous evidence must be durable in the payload, got %q", op.Payload)
 	}
 }
 

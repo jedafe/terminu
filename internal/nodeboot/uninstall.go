@@ -44,8 +44,9 @@ func (o *Orchestrator) Uninstall(ctx context.Context, req UninstallRequest) (str
 	if req.Mode != "disable" && req.Mode != "purge" {
 		return "", fmt.Errorf("mode must be exactly disable or purge")
 	}
-	node, err := o.q.GetNode(ctx, req.NodeID)
-	if err != nil {
+	// existence is validated — a purge against a phantom node id must
+	// fail here, not mid-operation
+	if _, err := o.q.GetNode(ctx, req.NodeID); err != nil {
 		return "", fmt.Errorf("node: %w", err)
 	}
 	prof, err := o.q.GetSSHProfile(ctx, req.SSHProfileID)
@@ -67,31 +68,26 @@ func (o *Orchestrator) Uninstall(ctx context.Context, req UninstallRequest) (str
 			return "", UnsafePurgeRefusal{Live: live}
 		}
 	}
-	// an already-revoked node cannot purge — revocation is purge's own
-	// point of no return and must not be skipped; disable remains valid
-	if req.Mode == "purge" && node.RevokedAt.Valid {
-		return "", fmt.Errorf("node already revoked — purge's trust-retirement ordering cannot be honored; remove residue manually or forget the central record")
-	}
+	// an already-revoked node MAY purge — revocation is purge's point of
+	// no return, and if it has already passed the ordering is inherently
+	// satisfied: no deletion can precede a revocation that already exists.
+	// This is exactly the lawful retry path for a purge that failed after
+	// its revoke stage — refusing it would strand residue forever.
 	key := endpointKey(prof.Host, int(prof.Port), prof.User)
-	o.mu.Lock()
-	if _, busy := o.running[key]; busy {
-		o.mu.Unlock()
+	opID := newOpID()
+	if !o.claimEndpoint(key, opID) {
 		return "", ErrEndpointBusy
 	}
-	o.mu.Unlock()
-	active, err := o.q.ListOpenNodeOps(ctx)
-	if err != nil {
+	claimed := false
+	defer func() {
+		if !claimed {
+			o.releaseEndpoint(key)
+		}
+	}()
+	if err := o.checkDurableBusy(ctx, key); err != nil {
 		return "", err
 	}
-	for _, op := range active {
-		if op.Kind == "bootstrap" || op.Kind == "upgrade" || op.Kind == "uninstall" {
-			if endpointKey(op.EndpointHost, int(op.EndpointPort.Int64), op.EndpointUser) == key {
-				return "", ErrEndpointBusy
-			}
-		}
-	}
 
-	opID := newOpID()
 	payload, _ := json.Marshal(map[string]any{
 		"mode": req.Mode, "terminate_sessions": req.TerminateSessions,
 		"node_id": req.NodeID,
@@ -113,9 +109,7 @@ func (o *Orchestrator) Uninstall(ctx context.Context, req UninstallRequest) (str
 		hostKeyFP: hostKeyFP, profileID: req.SSHProfileID,
 	}
 	o.emitOp(st, "uninstall", "queued", "", "")
-	o.mu.Lock()
-	o.running[key] = opID
-	o.mu.Unlock()
+	claimed = true // the executor's completion now owns the release
 	go func() {
 		defer func() {
 			o.mu.Lock()
@@ -178,12 +172,9 @@ func (o *Orchestrator) executeUninstall(ctx context.Context, st *opState, req Un
 		}
 		// the surviving-PTY fact is explicit in the durable evidence —
 		// disable never claims process death
-		payload, _ := json.Marshal(map[string]any{
+		o.mergePayload(ctx, st.opID, map[string]any{
 			"disable_marker": "service_disabled",
 			"detail":         "control service stopped and disabled; already-running PTY hosts may survive unmanaged — that fact is explicit, never hidden",
-		})
-		_ = o.q.UpdateNodeOpPayload(ctx, gen.UpdateNodeOpPayloadParams{
-			Payload: string(payload), ID: st.opID,
 		})
 		o.setStage(ctx, st, "commit")
 		_, _ = o.q.CloseNodeOp(ctx, gen.CloseNodeOpParams{
@@ -242,8 +233,22 @@ func (o *Orchestrator) stageDisable(ctx context.Context, st *opState, c connHand
 
 // stageRevoke retires central trust with its own distinct audit — the
 // point of no return before credential deletion. The principal is the
-// operator whose confirmed intent this operation executes.
+// operator whose confirmed intent this operation executes. When the node
+// is already revoked (a retried purge whose first attempt failed after
+// revoking), the stage is vacuous: no new mutation occurs, so no new
+// audit is owed — the durable payload carries the evidence instead.
 func (o *Orchestrator) stageRevoke(ctx context.Context, st *opState, req UninstallRequest) error {
+	node, err := o.q.GetNode(ctx, st.nodeID)
+	if err != nil {
+		return fmt.Errorf("node state: %w", err)
+	}
+	if node.RevokedAt.Valid {
+		o.mergePayload(ctx, st.opID, map[string]any{
+			"revoke_mode": "already_revoked",
+			"detail":      "central trust was already retired — the point of no return passed in an earlier attempt; ordering is inherently satisfied",
+		})
+		return nil
+	}
 	op := broker.Op{
 		Actor:  req.Actor,
 		Action: "node.revoke", Target: st.nodeID,

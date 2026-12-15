@@ -105,7 +105,7 @@ func testOrchestrator(t *testing.T) *Orchestrator {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { d.Close() })
-	return &Orchestrator{q: gen.New(d)}
+	return &Orchestrator{q: gen.New(d), running: map[string]string{}}
 }
 
 func TestStageProbeRealTransport(t *testing.T) {

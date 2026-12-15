@@ -11,6 +11,7 @@ package nodeboot
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sync"
@@ -128,4 +129,74 @@ func (o *Orchestrator) verifyEndpointUnchanged(ctx context.Context, st *opState)
 			st.user, st.host, st.port, row.User, row.Host, row.Port)
 	}
 	return nil
+}
+
+// claimEndpoint atomically checks and reserves the endpoint — the
+// check-and-claim is one critical section, so concurrent same-endpoint
+// requests can never both pass (the durable open-op scan that follows
+// covers cross-restart residue; the in-memory claim covers everything
+// live). The caller owns the claim until either the executor's defer
+// releases it on completion or the caller itself releases on a failure
+// path before launch.
+func (o *Orchestrator) claimEndpoint(key, opID string) bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if _, busy := o.running[key]; busy {
+		return false
+	}
+	o.running[key] = opID
+	return true
+}
+
+// releaseEndpoint drops a claim whose operation never launched — the
+// failure-path unwind between claim and executor start.
+func (o *Orchestrator) releaseEndpoint(key string) {
+	o.mu.Lock()
+	delete(o.running, key)
+	o.mu.Unlock()
+}
+
+// checkDurableBusy refuses when an open assisted operation already
+// targets the endpoint — cross-restart residue the in-memory claim
+// cannot see. Runs after the claim so the scan itself is serialized.
+func (o *Orchestrator) checkDurableBusy(ctx context.Context, key string) error {
+	active, err := o.q.ListOpenNodeOps(ctx)
+	if err != nil {
+		return err
+	}
+	for _, op := range active {
+		if op.Kind == "bootstrap" || op.Kind == "upgrade" || op.Kind == "uninstall" {
+			if endpointKey(op.EndpointHost, int(op.EndpointPort.Int64), op.EndpointUser) == key {
+				return ErrEndpointBusy
+			}
+		}
+	}
+	return nil
+}
+
+// mergePayload folds new evidence keys into the durable operation
+// payload instead of overwriting — every stage's evidence survives the
+// stages that follow it, because the payload is the operation's audit
+// trail, not a scratchpad. Unparseable existing payload is preserved
+// under a raw key rather than silently dropped.
+func (o *Orchestrator) mergePayload(ctx context.Context, opID string, keys map[string]any) {
+	existing := map[string]any{}
+	if op, err := o.q.GetNodeOp(ctx, opID); err == nil && op.Payload != "" {
+		var parsed map[string]any
+		if err := json.Unmarshal([]byte(op.Payload), &parsed); err == nil {
+			existing = parsed
+		} else {
+			existing["raw_prior_payload"] = op.Payload
+		}
+	}
+	for k, v := range keys {
+		existing[k] = v
+	}
+	payload, err := json.Marshal(existing)
+	if err != nil {
+		return
+	}
+	_ = o.q.UpdateNodeOpPayload(ctx, gen.UpdateNodeOpPayloadParams{
+		Payload: string(payload), ID: opID,
+	})
 }

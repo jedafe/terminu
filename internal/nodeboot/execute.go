@@ -50,25 +50,23 @@ func (o *Orchestrator) Bootstrap(ctx context.Context, req BootstrapRequest) (str
 		return "", fmt.Errorf("artifact version %s unavailable — no trusted digest exists", version)
 	}
 
-	// 3. serialization — one assisted mutation per endpoint, live or
-	//    durable-active
+	// 3. serialization — check-and-claim is one critical section, so
+	//    concurrent same-endpoint requests can never both pass; the
+	//    durable scan runs inside the claim's protection and covers
+	//    cross-restart residue the in-memory map cannot see
 	key := endpointKey(prof.Host, int(prof.Port), prof.User)
-	o.mu.Lock()
-	if _, busy := o.running[key]; busy {
-		o.mu.Unlock()
+	opID := newOpID()
+	if !o.claimEndpoint(key, opID) {
 		return "", ErrEndpointBusy
 	}
-	o.mu.Unlock()
-	active, err := o.q.ListOpenNodeOps(ctx)
-	if err != nil {
-		return "", err
-	}
-	for _, op := range active {
-		if op.Kind == "bootstrap" || op.Kind == "upgrade" || op.Kind == "uninstall" {
-			if endpointKey(op.EndpointHost, int(op.EndpointPort.Int64), op.EndpointUser) == key {
-				return "", ErrEndpointBusy
-			}
+	claimed := false
+	defer func() {
+		if !claimed {
+			o.releaseEndpoint(key)
 		}
+	}()
+	if err := o.checkDurableBusy(ctx, key); err != nil {
+		return "", err
 	}
 
 	// 4. mint the enrollment — short-lived because assisted delivery
@@ -77,7 +75,11 @@ func (o *Orchestrator) Bootstrap(ctx context.Context, req BootstrapRequest) (str
 	if tlsMode == "" {
 		tlsMode = "webpki"
 	}
-	bundleText, bundle, err := o.nodes.MintEnrollment(ctx, 600, enroll.TLSTrust{
+	enrollTTL := 600
+	if o.cfg != nil && o.cfg.NodeBootstrapEnrollTTLSec > 0 {
+		enrollTTL = o.cfg.NodeBootstrapEnrollTTLSec
+	}
+	bundleText, bundle, err := o.nodes.MintEnrollment(ctx, enrollTTL, enroll.TLSTrust{
 		Mode: tlsMode, CAPEM: req.TLSCAPEM, SPKISHA256: req.TLSSPKI,
 	}, req.Actor)
 	if err != nil {
@@ -85,7 +87,6 @@ func (o *Orchestrator) Bootstrap(ctx context.Context, req BootstrapRequest) (str
 	}
 
 	// 5. commit the durable operation row — snapshot evidence complete
-	opID := newOpID()
 	payload, _ := json.Marshal(map[string]any{
 		"artifact_version": version, "allow_session_bound": req.AllowSessionBound,
 		"tls_mode": tlsMode, "enrollment_id": bundle.EnrollmentID,
@@ -115,9 +116,7 @@ func (o *Orchestrator) Bootstrap(ctx context.Context, req BootstrapRequest) (str
 		hostKeyFP: hostKeyFP, profileID: req.SSHProfileID,
 	}
 	o.emitOp(st, "bootstrap", "queued", "", "")
-	o.mu.Lock()
-	o.running[key] = opID
-	o.mu.Unlock()
+	claimed = true // the executor's completion now owns the release
 	go func() {
 		defer func() {
 			o.mu.Lock()

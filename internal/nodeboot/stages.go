@@ -7,7 +7,6 @@ import (
 	"strings"
 	"time"
 
-	"encoding/json"
 	"github.com/jedafe/terminu/internal/conn"
 	"github.com/jedafe/terminu/internal/db/gen"
 )
@@ -46,6 +45,25 @@ func (o *Orchestrator) opTimeout() time.Duration {
 		return time.Duration(o.cfg.NodeBootstrapTimeoutSec) * time.Second
 	}
 	return 180 * time.Second
+}
+
+// channelWait is the catalogued post-restart authenticated-channel wait.
+// The zero-value fallback exists only for unit rigs without config —
+// production config load never yields zero.
+func (o *Orchestrator) channelWait() time.Duration {
+	if o.cfg != nil && o.cfg.NodeChannelWaitSec > 0 {
+		return time.Duration(o.cfg.NodeChannelWaitSec) * time.Second
+	}
+	return 90 * time.Second
+}
+
+// drainTimeout is the catalogued uninstall drain wait — same fallback
+// discipline as channelWait.
+func (o *Orchestrator) drainTimeout() time.Duration {
+	if o.cfg != nil && o.cfg.NodeDrainTimeoutSec > 0 {
+		return time.Duration(o.cfg.NodeDrainTimeoutSec) * time.Second
+	}
+	return 60 * time.Second
 }
 
 // execute runs the stage sequence. Every stage boundary is durably
@@ -365,15 +383,12 @@ func (o *Orchestrator) stageService(ctx context.Context, st *opState, c connHand
 // records the install marker in the op payload.
 func (o *Orchestrator) stageCommit(ctx context.Context, st *opState, c connHandle) error {
 	o.setStage(ctx, st, "commit")
-	deadline := time.Now().Add(60 * time.Second)
+	deadline := time.Now().Add(o.channelWait())
 	for time.Now().Before(deadline) {
 		if o.nodes.State(st.nodeID).Online {
-			payload, _ := json.Marshal(map[string]any{
+			o.mergePayload(ctx, st.opID, map[string]any{
 				"install_marker": "healthy", "artifact": st.acquired.Artifact.SHA256,
 				"source": st.acquired.Source,
-			})
-			_ = o.q.UpdateNodeOpPayload(ctx, gen.UpdateNodeOpPayloadParams{
-				Payload: string(payload), ID: st.opID,
 			})
 			return nil
 		}

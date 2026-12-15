@@ -2,12 +2,9 @@ package nodeboot
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
-
-	"github.com/jedafe/terminu/internal/db/gen"
 )
 
 // stageUpgradePreflight resolves the remote arch, acquires the trusted
@@ -72,16 +69,13 @@ func (o *Orchestrator) stageUpgradeRestart(ctx context.Context, st *opState, c c
 // channel carrying the upgraded build — the only healthy-upgrade proof.
 // Identity is inherent: the channel authenticates this exact node id.
 func (o *Orchestrator) awaitUpgradedChannel(ctx context.Context, st *opState, version string) error {
-	deadline := time.Now().Add(90 * time.Second)
+	deadline := time.Now().Add(o.channelWait())
 	for time.Now().Before(deadline) {
 		st8 := o.nodes.State(st.nodeID)
 		if st8.Reconciled && buildMatches(st8.BuildVer, version) {
-			payload, _ := json.Marshal(map[string]any{
+			o.mergePayload(ctx, st.opID, map[string]any{
 				"upgrade_marker": "healthy", "artifact": st.acquired.Artifact.SHA256,
 				"source": st.acquired.Source, "build": st8.BuildVer,
-			})
-			_ = o.q.UpdateNodeOpPayload(ctx, gen.UpdateNodeOpPayloadParams{
-				Payload: string(payload), ID: st.opID,
 			})
 			return nil
 		}

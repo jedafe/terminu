@@ -37,6 +37,9 @@
 
 	// ---- enrollment creation ----
 	let ttl = $state('3600');
+	let tlsMode = $state('webpki');
+	let tlsPin = $state('');
+	let tlsCAPEM = $state('');
 	let bundle = $state('');
 	let enrollmentErr = $state('');
 	let enrollments = $state<EnrollmentView[]>([]);
@@ -54,8 +57,27 @@
 	async function createEnrollment() {
 		enrollmentErr = '';
 		bundle = '';
+		const ttlN = parseInt(ttl, 10);
+		if (!Number.isFinite(ttlN) || ttlN < 60 || ttlN > 86400) {
+			enrollmentErr = 'ttl must be a number of seconds between 60 and 86400';
+			return;
+		}
+		if (tlsMode === 'pin' && !/^[0-9a-f]{64}$/.test(tlsPin.trim())) {
+			enrollmentErr = 'pin mode requires the spki sha-256 as exactly 64 lowercase hex characters — never silently downgraded';
+			return;
+		}
+		if (tlsMode === 'ca' && !tlsCAPEM.trim()) {
+			enrollmentErr = 'ca mode requires the PEM of your private CA — never silently downgraded';
+			return;
+		}
+		const tls =
+			tlsMode === 'pin'
+				? { mode: 'pin', spki_sha256: tlsPin.trim() }
+				: tlsMode === 'ca'
+					? { mode: 'ca', ca_pem: tlsCAPEM.trim() }
+					: { mode: 'webpki' };
 		try {
-			const res = await api.createEnrollment(parseInt(ttl, 10) || 3600);
+			const res = await api.createEnrollment(ttlN, tls);
 			// the bundle is returned exactly once — render it now or never
 			bundle = res.bundle;
 			await loadEnrollments();
@@ -274,8 +296,22 @@
 		<div class="secthead">enroll a node</div>
 		<div class="enrollrow">
 			<input class="mt sm" type="text" bind:value={ttl} title="bundle ttl seconds" placeholder="ttl s" />
+			<select class="mt sm" bind:value={tlsMode} title="tls verification mode for the enrolling node">
+				<option value="webpki">public ca</option>
+				<option value="pin">cert pin</option>
+				<option value="ca">private ca</option>
+			</select>
 			<button class="cx" onclick={createEnrollment}>create manual bundle</button>
 		</div>
+		{#if tlsMode === 'pin'}
+			<div class="enrollrow">
+				<input class="mt" type="text" bind:value={tlsPin} placeholder="spki sha-256 pin — 64 lowercase hex characters" />
+			</div>
+		{:else if tlsMode === 'ca'}
+			<div class="enrollrow">
+				<input class="mt" type="text" bind:value={tlsCAPEM} placeholder="PEM of the private CA signing this server's certificate" />
+			</div>
+		{/if}
 		{#if enrollmentErr}<div class="errline">{enrollmentErr}</div>{/if}
 		{#if bundle}
 			<div class="bundlebox">

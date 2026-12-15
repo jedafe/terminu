@@ -43,16 +43,13 @@ func runUninstall(args []string) error {
 		return fmt.Errorf("mode must be exactly disable or purge")
 	}
 
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return err
-	}
-	stateDir := os.Getenv("TU_NODE_STATE_DIR")
-	if stateDir == "" {
-		stateDir = filepath.Join(home, ".local/state/terminu-node")
-	}
-	exe, _ := os.Executable()
-	exe, _ = filepath.EvalSymlinks(exe)
+	stateDir := nodeStateDir()
+	// the removal targets are the artifacts the installation owns: the
+	// canonical managed binary path plus — when the operator runs the
+	// uninstaller from the installed binary itself — the running binary.
+	// Removing only the invoker's copy while the real installation
+	// survives would be the exact opposite of purge.
+	binaries := uninstallBinaries()
 	unit := unitPathSilent()
 	unitExists := false
 	if unit != "" {
@@ -72,10 +69,15 @@ func runUninstall(args []string) error {
 	}
 	if mode == "purge" {
 		fmt.Printf("  state directory %s: removed (including keys.json — private key material)\n", stateDir)
-		fmt.Printf("  binary %s: removed\n", exe)
+		for _, b := range binaries {
+			fmt.Printf("  binary %s: removed\n", b)
+		}
+		if len(binaries) == 0 {
+			fmt.Println("  binary: none found at canonical or invoker paths — nothing to remove")
+		}
 	} else {
 		fmt.Printf("  state directory %s: untouched — enrollment and keys survive disable\n", stateDir)
-		fmt.Printf("  binary %s: untouched\n", exe)
+		fmt.Println("  binaries: untouched")
 	}
 	fmt.Println("  central node record: UNTOUCHED — this CLI cannot update central;")
 	fmt.Println("    if the intent is trust retirement, revoke the node centrally FIRST,")
@@ -122,12 +124,15 @@ func runUninstall(args []string) error {
 			return fmt.Errorf("state directory removal: %w", err)
 		}
 		fmt.Printf("removed state directory %s\n", stateDir)
-		// the binary removes itself last — Linux permits unlinking the
-		// running executable; the process exits immediately after
-		if err := os.Remove(exe); err != nil {
-			fmt.Fprintf(os.Stderr, "warning: binary removal: %v — remove manually\n", err)
-		} else {
-			fmt.Printf("removed binary %s\n", exe)
+		// binaries last — Linux permits unlinking the running executable,
+		// so self-removal is exact; failures are loud warnings with the
+		// manual cleanup path, never silent residue claims
+		for _, b := range binaries {
+			if err := os.Remove(b); err != nil {
+				fmt.Fprintf(os.Stderr, "warning: binary removal %s: %v — remove manually\n", b, err)
+			} else {
+				fmt.Printf("removed binary %s\n", b)
+			}
 		}
 		fmt.Println("purge complete locally — remember: central trust is NOT retired here; revoke the node centrally if that is the intent")
 		return nil
@@ -152,4 +157,42 @@ func stopOwnedHostUnits() {
 		}
 		_ = exec.Command("systemctl", "--user", "stop", fields[0]).Run()
 	}
+}
+
+// uninstallBinaries enumerates exactly the binary artifacts purge may
+// remove: the canonical managed path plus the running binary when it
+// differs — the invoker's stray copy is never the sole target, and the
+// real installation never silently survives. Tests substitute the seam
+// so the purge path never touches real binaries.
+var uninstallBinaries = func() []string {
+	exe, _ := os.Executable()
+	exe, _ = filepath.EvalSymlinks(exe)
+	canonical := ""
+	if home, herr := os.UserHomeDir(); herr == nil {
+		canonical = filepath.Join(home, ".local/bin/terminu-node")
+	}
+	binaries := []string{}
+	seen := map[string]bool{}
+	for _, b := range []string{canonical, exe} {
+		if b != "" && !seen[b] {
+			if _, err := os.Stat(b); err == nil {
+				binaries = append(binaries, b)
+				seen[b] = true
+			}
+		}
+	}
+	return binaries
+}
+
+// nodeStateDir resolves the node state directory exactly as the daemon
+// does — TU_NODE_STATE_DIR is the legitimate test/operator seam.
+func nodeStateDir() string {
+	if dir := os.Getenv("TU_NODE_STATE_DIR"); dir != "" {
+		return dir
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return filepath.Join(".", ".local/state/terminu-node")
+	}
+	return filepath.Join(home, ".local/state/terminu-node")
 }

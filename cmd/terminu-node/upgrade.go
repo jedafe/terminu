@@ -8,6 +8,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -16,6 +17,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 )
 
 // runUpgrade performs the manual upgrade: verify, gate, install, restart.
@@ -71,6 +73,11 @@ func runUpgrade(args []string) error {
 	// exist, unless the operator explicitly accepted unmanaged survival
 	facts, err := probeBuildFacts(file)
 	if err != nil {
+		// the common case is a downloaded artifact without its execute
+		// bit — diagnose that exactly instead of misreporting corruption
+		if fi, serr := os.Stat(file); serr == nil && fi.Mode()&0o111 == 0 {
+			return fmt.Errorf("artifact %s is not executable — chmod +x it first (downloaders often strip the bit); refusing to guess whether it is a terminu-node binary", file)
+		}
 		return fmt.Errorf("artifact cannot report build facts — not a terminu-node binary: %w", err)
 	}
 	current, err := probeBuildFacts(os.Args[0])
@@ -143,24 +150,73 @@ func probeBuildFacts(bin string) (*buildFactsShape, error) {
 	return &facts, nil
 }
 
-// hostGenerationEvidence reports whether any host-generation trace exists
-// in the state directory — journal or rendezvous residue is proof the
-// machine has run sessions whose management would be lost.
+// hostGenerationEvidence reports whether any live host generation exists
+// on this machine — the condition under which a breaking upgrade or a
+// purge orphans session management. The evidence is live processes, not
+// filesystem residue: hosts run as systemd transient units in managed
+// installs and as detached children otherwise, and the rendezvous is an
+// abstract socket that leaves no file. Undeterminable evidence resolves
+// to the safest assumption — generations exist.
 func hostGenerationEvidence() bool {
-	home, err := os.UserHomeDir()
+	// managed installs: live transient host units are exact proof
+	if out, err := exec.Command("systemctl", "--user", "list-units", "--no-legend", "--plain", "terminu-node-host-*").Output(); err == nil {
+		for _, line := range strings.Split(string(out), "\n") {
+			fields := strings.Fields(line)
+			if len(fields) > 0 && strings.HasPrefix(fields[0], "terminu-node-host-") {
+				return true
+			}
+		}
+	}
+	// universal truth, covering foreground and orphaned hosts: a live
+	// host process is the node binary running `pty-host` — argv shape is
+	// exactly `exe pty-host <generation> <instance> <rendezvous>`
+	return hostProcessesRunning()
+}
+
+// procRoot is the scan root — a seam so tests can plant deterministic
+// process evidence instead of depending on the real machine's processes.
+var procRoot = "/proc"
+
+// hostProcessesRunning scans the process table for same-uid processes
+// whose argv is a terminu-node host. Scan failure is undeterminable
+// evidence — the safest answer is that generations exist.
+func hostProcessesRunning() bool {
+	entries, err := os.ReadDir(procRoot)
 	if err != nil {
-		return true // unknown — safest assumption is generations exist
-	}
-	stateDir := os.Getenv("TU_NODE_STATE_DIR")
-	if stateDir == "" {
-		stateDir = filepath.Join(home, ".local/state/terminu-node")
-	}
-	matches, _ := filepath.Glob(filepath.Join(stateDir, "host-*.log*"))
-	if len(matches) > 0 {
 		return true
 	}
-	matches, _ = filepath.Glob(filepath.Join(stateDir, "rendezvous-*"))
-	return len(matches) > 0
+	self := os.Getuid()
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		cmdline, err := os.ReadFile(procRoot + "/" + e.Name() + "/cmdline")
+		if err != nil {
+			continue // kernel thread, or the process exited mid-scan
+		}
+		parts := bytes.Split(bytes.TrimRight(cmdline, "\x00"), []byte{0})
+		if len(parts) < 2 {
+			continue
+		}
+		if string(parts[1]) != "pty-host" {
+			continue
+		}
+		if !strings.Contains(string(parts[0]), "terminu-node") {
+			continue
+		}
+		fi, err := os.Stat(procRoot + "/" + e.Name())
+		if err != nil {
+			continue
+		}
+		st, ok := fi.Sys().(*syscall.Stat_t)
+		if !ok {
+			continue
+		}
+		if int(st.Uid) == self {
+			return true
+		}
+	}
+	return false
 }
 
 // unitPathSilent resolves the unit path without erroring when absent.

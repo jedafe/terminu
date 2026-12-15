@@ -758,7 +758,6 @@ func enrollmentErrorMapping(err error) (int, string) {
 		return 404, "node_enrollment_not_found"
 	case errors.Is(err, nodecentral.ErrEnrollmentExpired),
 		errors.Is(err, nodecentral.ErrEnrollmentRevoked),
-		errors.Is(err, nodecentral.ErrEnrollmentConsumed),
 		errors.Is(err, nodecentral.ErrNodeIDConflict):
 		return 409, "node_enrollment_conflict"
 	case errors.Is(err, nodecentral.ErrBadSecret),
