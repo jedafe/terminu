@@ -152,12 +152,13 @@ func (h *Host) handleSpawn(sp *hcontrol.Spawn) {
 		h.mu.Unlock()
 	}
 
+	// detection wiring precedes the read pump: the gate assignment must
+	// happen-before readLoop starts, since the pump consults it per frame
+	// — the trigger gate owns scan authorization with the
+	// central-propagated policy (§15 node-local detection)
+	h.startGate(s, sp.Detection.QuiescenceMS, sp.Detection.ScanBottomRows)
 	go h.readLoop(s)
 	go h.waitLoop(s, cmd)
-	// detection wiring: the trigger gate owns scan authorization with the
-	// central-propagated policy — host-side evaluation evidence flows
-	// through exactly correlated gate events (§15 node-local detection)
-	h.startGate(s, sp.Detection.QuiescenceMS, sp.Detection.ScanBottomRows)
 
 	result.Outcome = hcontrol.Spawned
 	h.send(result)

@@ -165,6 +165,7 @@ type Node struct {
 	LastConnID            string         `json:"last_conn_id"`
 	CreatedAt             string         `json:"created_at"`
 	UpdatedAt             string         `json:"updated_at"`
+	PendingKeyState       string         `json:"pending_key_state"`
 }
 
 type NodeEnrollment struct {

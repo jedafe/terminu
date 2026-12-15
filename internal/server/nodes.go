@@ -193,6 +193,11 @@ func (s *Server) revokeNode(w http.ResponseWriter, r *http.Request) {
 		}); err != nil {
 			return err
 		}
+		// revocation cancels rotation state as part of ending trust —
+		// pending key material must not survive the trust boundary
+		if err := s.q.AbortNodeRotation(r.Context(), n.ID); err != nil {
+			return err
+		}
 		if s.nodes != nil {
 			s.nodes.RevokeChannel(n.ID)
 		}
@@ -395,6 +400,41 @@ func (s *Server) revokeEnrollment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, map[string]any{"status": "revoked"})
+}
+
+// rotateNodeKey initiates the rotation state machine — brokered intent,
+// and the response is exactly initiation truth: the durable allocation
+// committed and rotate_key dispatched. Rotation completion is never
+// reported here — it is the channel reauthentication's own proof.
+func (s *Server) rotateNodeKey(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	n, err := s.q.GetNode(r.Context(), id)
+	if err != nil {
+		writeErr(w, 404, "node_not_found", "no such node")
+		return
+	}
+	op := broker.Op{
+		Actor: principal(r), Action: "node.key_rotate",
+		Target: n.ID, Risk: broker.RiskControlled,
+	}
+	err = s.br.Execute(r.Context(), op, func() error {
+		return s.nodes.InitiateRotation(r.Context(), id)
+	})
+	if broker.IsAuditError(err) {
+		writeAuditErr(w)
+		return
+	}
+	if err != nil {
+		if errors.Is(err, nodecentral.ErrRotationPending) || errors.Is(err, nodecentral.ErrRotationOffline) {
+			// one catalogued code for every rotation precondition failure —
+			// pending conflict, no online channel, incompatible state
+			writeErr(w, 409, "node_key_rotation_unavailable", err.Error())
+			return
+		}
+		writeErr(w, 400, "validation_failed", err.Error())
+		return
+	}
+	writeJSON(w, 202, map[string]any{"rotation": "initiated"})
 }
 
 // sshBootstrap commits the durable assisted-bootstrap operation after

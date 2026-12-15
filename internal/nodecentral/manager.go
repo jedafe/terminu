@@ -141,13 +141,18 @@ func (m *Manager) onlineChannel(nodeID string) *channel {
 
 // ChannelState is the operator-visible reachability projection input.
 type ChannelState struct {
-	Online   bool
-	Replaced bool
-	NodeID   string
-	ConnID   string
-	Instance string
-	Since    time.Time
-	BuildVer string
+	Online bool
+	// Reconciled reports dispatch-readiness: the inventory round-trip
+	// completed and central incorporated durable truth. Online alone is
+	// only authentication — operations lawfully refuse on an unreconciled
+	// channel, so callers needing dispatch-readiness must use this.
+	Reconciled bool
+	Replaced   bool
+	NodeID     string
+	ConnID     string
+	Instance   string
+	Since      time.Time
+	BuildVer   string
 }
 
 // State reports the node's current channel facts for reachability
@@ -161,7 +166,8 @@ func (m *Manager) State(nodeID string) ChannelState {
 	}
 	return ChannelState{
 		Online: true, NodeID: nodeID, ConnID: ch.connID,
-		Instance: ch.instance, Since: ch.activatedAt, BuildVer: ch.buildVer,
+		Reconciled: ch.reconciled(),
+		Instance:   ch.instance, Since: ch.activatedAt, BuildVer: ch.buildVer,
 	}
 }
 

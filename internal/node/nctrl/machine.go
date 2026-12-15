@@ -13,9 +13,19 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/jedafe/terminu/internal/node/binding"
 	"github.com/jedafe/terminu/internal/node/nclient"
 	"github.com/jedafe/terminu/internal/node/ncontrol"
 )
+
+// currentKeys reads the live key snapshot under the lock — rotation
+// activation replaces it mid-process, and authentication must never use
+// a stale copy.
+func (c *Control) currentKeys() *binding.Keys {
+	c.keysMu.RLock()
+	defer c.keysMu.RUnlock()
+	return c.keys
+}
 
 // machineLoop runs the central connection lifecycle forever — reconnect
 // backoff with jitter, never a credential retry storm, never insecure
@@ -96,7 +106,15 @@ func (m *mc) writeBinary(ctx context.Context, hdr *ncontrol.BinaryHeader, payloa
 // serveMachine runs one machine-channel incarnation: connect, inventory,
 // steady relay. Any failure ends the incarnation.
 func (c *Control) serveMachine(ctx context.Context) error {
-	cli, err := nclient.New(c.central, c.keys, nclient.BuildFacts{
+	// keys reload per incarnation — the startup snapshot must not pin a
+	// key that rotation activated while the previous channel was live;
+	// the durable file is the truth, exactly as crash recovery requires
+	if keys, err := c.store.LoadKeys(); err == nil && keys != nil {
+		c.keysMu.Lock()
+		c.keys = keys
+		c.keysMu.Unlock()
+	}
+	cli, err := nclient.New(c.central, c.currentKeys(), nclient.BuildFacts{
 		Version: version(), GOOS: runtime.GOOS, GOARCH: runtime.GOARCH,
 	})
 	if err != nil {
@@ -113,6 +131,10 @@ func (c *Control) serveMachine(ctx context.Context) error {
 	}
 	defer ch.WS.Close(websocket.StatusNormalClosure, "incarnation ending")
 	ch.WS.SetReadLimit(int64(c.cfg.ControlMaxFrameKB) * 1024)
+
+	// promotion confirmation: central's current-version report is the
+	// only evidence that lets the retired key leave the durable file
+	c.confirmPromotionIfReady(ch.ReadyKeyVersion)
 
 	mconn := &mc{ch: ch}
 	c.mcMu.Lock()

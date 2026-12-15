@@ -18,6 +18,12 @@ import (
 
 func (c *Control) machineControlFrame(ctx context.Context, mconn *mc, frame any) {
 	switch f := frame.(type) {
+	case *ncontrol.RotateKey:
+		c.handleRotateKey(ctx, mconn, f)
+	case *ncontrol.RotateKeyCommit:
+		c.handleRotateKeyCommit(ctx, mconn, f)
+	case *ncontrol.RotateKeyAbort:
+		c.handleRotateKeyAbort(f)
 	case *ncontrol.InventoryAck:
 		// central incorporated the evidence durably — input_final acks
 		// forward to the host; tombstone/generation acknowledgment means
@@ -115,10 +121,6 @@ func (c *Control) machineControlFrame(ctx context.Context, mconn *mc, frame any)
 			SessionID: f.SessionID,
 			Reason:    f.Reason,
 		}, f.SessionID)
-	case *ncontrol.RotateKey, *ncontrol.RotateKeyCommit, *ncontrol.RotateKeyAbort:
-		// rotation state machine — corpus scope decision pending; frames
-		// are vocabulary-complete but the node-side machinery is not yet
-		// active. Central in initial 7.05 never sends them.
 	case *ncontrol.ProbePermit:
 		c.onProbePermit(f)
 	case *ncontrol.ProbeDeny:

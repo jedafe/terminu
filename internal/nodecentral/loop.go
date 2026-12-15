@@ -132,7 +132,7 @@ func (ch *channel) controlFrame(ctx context.Context, data []byte) error {
 		ch.probeResult(f)
 		return nil
 	case *ncontrol.RotateKeyResponse:
-		return nil // rotation state machine — see corpus scope decision
+		return ch.m.handleRotateKeyResponse(ctx, ch, f)
 	case *ncontrol.Error:
 		// operation-level error frames are evidence, never channel-fatal
 		if f.SessionID != "" {
@@ -207,6 +207,10 @@ func (ch *channel) inventoryPart(ctx context.Context, inv *ncontrol.Inventory) e
 	ch.mu.Lock()
 	ch.phase = "reconciled"
 	ch.mu.Unlock()
+	// rotation recovery resumes only now — the channel is fully
+	// authenticated and reconciled, and the durable pending state alone
+	// decides which boundary resumption is lawful
+	ch.m.resumeRotation(ctx, ch)
 	return nil
 }
 

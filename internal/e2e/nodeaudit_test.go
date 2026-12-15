@@ -54,7 +54,7 @@ func TestNodeAuditRegistryConformance(t *testing.T) {
 	bundle := central.createEnrollment()
 	node := startNode(t, bundle)
 	waitFor(t, "node channel online", 10*time.Second, func() bool {
-		return central.nodes.State(node.nodeID).Online
+		return central.nodes.State(node.nodeID).Reconciled
 	})
 
 	code, out := central.do("POST", "/api/sessions",
@@ -143,7 +143,7 @@ func TestNodeAuditRevoke(t *testing.T) {
 	bundle := central.createEnrollment()
 	node := startNode(t, bundle)
 	waitFor(t, "node online", 10*time.Second, func() bool {
-		return central.nodes.State(node.nodeID).Online
+		return central.nodes.State(node.nodeID).Reconciled
 	})
 
 	// revoke through the operator API — confirmed brokered pair
@@ -176,7 +176,7 @@ func TestNodeAuditQueuedTerminate(t *testing.T) {
 	bundle := central.createEnrollment()
 	node := startNode(t, bundle)
 	waitFor(t, "node online", 10*time.Second, func() bool {
-		return central.nodes.State(node.nodeID).Online
+		return central.nodes.State(node.nodeID).Reconciled
 	})
 	code, out := central.do("POST", "/api/sessions",
 		`{"target":"node:`+node.nodeID+`","shell":"/bin/sh"}`)
@@ -228,7 +228,7 @@ func TestNodeAuditForceForget(t *testing.T) {
 	bundle := central.createEnrollment()
 	node := startNode(t, bundle)
 	waitFor(t, "node online", 10*time.Second, func() bool {
-		return central.nodes.State(node.nodeID).Online
+		return central.nodes.State(node.nodeID).Reconciled
 	})
 	code, out := central.do("POST", "/api/sessions",
 		`{"target":"node:`+node.nodeID+`","shell":"/bin/sh"}`)

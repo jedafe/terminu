@@ -48,6 +48,7 @@ type Control struct {
 	store   *binding.Store
 	central *binding.Central
 	keys    *binding.Keys
+	keysMu  sync.RWMutex
 	log     *slog.Logger
 
 	// generation identity — deterministic from the binary content and

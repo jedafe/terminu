@@ -19,6 +19,8 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/jedafe/terminu/internal/auth"
+	"github.com/jedafe/terminu/internal/broker"
 	"github.com/jedafe/terminu/internal/db/gen"
 	"github.com/jedafe/terminu/internal/node/ncontrol"
 )
@@ -34,6 +36,7 @@ const (
 	reasonIncompatible closeReason = "incompatible"
 	reasonProtocol     closeReason = "protocol_error"
 	reasonRateLimited  closeReason = "rate_limited"
+	reasonRotation     closeReason = "rotation_reauth"
 	reasonTransport    closeReason = "transport_loss"
 )
 
@@ -62,6 +65,10 @@ type channel struct {
 	buildVer   string
 
 	activatedAt time.Time
+
+	// rotationPromoted marks this incarnation as the activation proof —
+	// the pending key authenticated post-commit and promoted
+	rotationPromoted bool
 
 	// probe licensing — the small volatile permit cache, structurally
 	// channel-incarnation scoped: a new channel starts empty, so permits
@@ -245,16 +252,21 @@ func (ch *channel) handshake(ctx context.Context) error {
 		ch.closeClass = reasonRevoked
 		return fmt.Errorf("node revoked")
 	}
-	// Key version must be the current key — or the pending rotation key
-	// only while that exact rotation state is active.
+	// Key version must be the current key — or exactly the pending
+	// rotation key, and only after the durable commit_in_progress mark:
+	// before that point a new-key authentication is noncompliant evidence
+	// (the node cannot lawfully have activated), never early promotion.
+	pendingAuth := false
 	if hello.KeyVersion != int(node.KeyVersion) {
 		pendingOK := node.PendingKeyVersion.Valid &&
 			hello.KeyVersion == int(node.PendingKeyVersion.Int64) &&
-			node.PendingPublicKey.Valid
+			node.PendingPublicKey.Valid &&
+			node.PendingKeyState == "commit_in_progress"
 		if !pendingOK {
 			ch.closeClass = reasonStaleKey
 			return fmt.Errorf("stale key version %d (current %d)", hello.KeyVersion, node.KeyVersion)
 		}
+		pendingAuth = true
 	}
 	// Protocol overlap must exist before a challenge is even meaningful.
 	overlap := min(hello.ControlProtocol.Max, ncontrol.ProtoMax)
@@ -283,16 +295,16 @@ func (ch *channel) handshake(ctx context.Context) error {
 		ch.closeClass = reasonProtocol
 		return err
 	}
-	auth, ok := frame.(*ncontrol.AuthResponse)
+	authResp, ok := frame.(*ncontrol.AuthResponse)
 	if !ok {
 		ch.closeClass = reasonProtocol
 		return fmt.Errorf("expected auth_response")
 	}
 	// Downgrade discipline: central independently recomputes the maximum
 	// overlap; a signed selection below it is a protocol error.
-	if auth.SelectedProtocol != overlap {
+	if authResp.SelectedProtocol != overlap {
 		ch.closeClass = reasonIncompatible
-		return fmt.Errorf("selected protocol %d below maximum overlap %d — downgrade", auth.SelectedProtocol, overlap)
+		return fmt.Errorf("selected protocol %d below maximum overlap %d — downgrade", authResp.SelectedProtocol, overlap)
 	}
 	// Verify the transcript signature against the presented key version's
 	// stored public key.
@@ -305,16 +317,42 @@ func (ch *channel) handshake(ctx context.Context) error {
 		ch.closeClass = reasonProtocol
 		return fmt.Errorf("stored public key undecodable")
 	}
-	sig, err := base64.RawURLEncoding.DecodeString(auth.Signature)
+	sig, err := base64.RawURLEncoding.DecodeString(authResp.Signature)
 	if err != nil {
 		ch.closeClass = reasonProtocol
 		return fmt.Errorf("signature not base64url")
 	}
 	transcript := ncontrol.AuthTranscript(hello.NodeID, hello.ConnID,
-		hello.NodeNonce, centralNonce, auth.SelectedProtocol, hello.KeyVersion)
+		hello.NodeNonce, centralNonce, authResp.SelectedProtocol, hello.KeyVersion)
 	if !ncontrol.VerifySignature(pubRaw, transcript, sig) {
 		ch.closeClass = reasonProtocol
 		return fmt.Errorf("auth signature invalid")
+	}
+
+	// promotion: authentication with exactly the pending key after the
+	// commit point-of-no-return proves the node activated — promote
+	// atomically and audit completion. Never early: state-gating above
+	// already excluded every other path.
+	keyVersion := int(node.KeyVersion)
+	if pendingAuth {
+		promoted, err := m.q.PromoteNodeKey(ctx, node.ID)
+		if err != nil || promoted == 0 {
+			ch.closeClass = reasonProtocol
+			return fmt.Errorf("rotation promotion commit failed — never claiming completion")
+		}
+		keyVersion = int(node.PendingKeyVersion.Int64)
+		if m.br != nil {
+			if err := m.br.Audit(context.Background(), broker.Op{
+				Actor:  auth.NodePrincipal(node.ID),
+				Action: "node.key_rotate",
+				Target: node.ID,
+				Risk:   broker.RiskControlled,
+				Argv:   []string{"promote", fmt.Sprintf("version=%d", keyVersion)},
+			}, "ok"); err != nil {
+				slog.Warn("rotation promotion audit write failed", "node", node.ID, "err", err)
+			}
+		}
+		ch.rotationPromoted = true
 	}
 
 	ch.mu.Lock()
@@ -327,7 +365,7 @@ func (ch *channel) handshake(ctx context.Context) error {
 		SelectedProtocol: overlap,
 		CentralTimeMS:    m.now().UnixMilli(),
 		Build:            ncontrol.Build{Version: centralVersion()},
-		KeyVersion:       int(node.KeyVersion),
+		KeyVersion:       keyVersion,
 	})
 }
 

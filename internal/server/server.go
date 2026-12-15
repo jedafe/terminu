@@ -371,6 +371,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/nodes/operations/{op_id}", s.requireAuth(s.getNodeOperation))
 	s.mux.HandleFunc("GET /api/nodes/{id}", s.requireAuth(s.getNode))
 	s.mux.HandleFunc("PATCH /api/nodes/{id}", s.requireAuth(s.patchNode))
+	s.mux.HandleFunc("POST /api/nodes/{id}/rotate-key", s.requireAuth(s.rotateNodeKey))
 	s.mux.HandleFunc("POST /api/nodes/{id}/revoke", s.requireAuth(s.revokeNode))
 	s.mux.HandleFunc("DELETE /api/nodes/{id}", s.requireAuth(s.forgetNode))
 	s.mux.HandleFunc("GET /api/sessions/{id}/snapshots/{snapshot_id}", s.requireAuth(s.sessionSnapshot))

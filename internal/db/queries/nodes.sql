@@ -65,27 +65,47 @@ WHERE id = ? AND revoked_at IS NULL;
 -- reference the identity; no cascade performs that cleanup silently.
 DELETE FROM nodes WHERE id = ?;
 
--- name: SetNodeRotationPending :execrows
--- Rotation state machine lives in dedicated columns, never node_ops.
-UPDATE nodes SET pending_public_key = ?, pending_key_fingerprint = ?,
-    pending_key_version = ?, pending_key_nonce = ?,
+-- name: AllocateNodeRotation :execrows
+-- Durable allocation happens BEFORE rotate_key transmits - the monotonic
+-- version is reserved even if central crashes before the node responds,
+-- so a version is never reused across attempts. State enters `requested`;
+-- key material is unknown until the verified response arrives.
+UPDATE nodes SET pending_key_version = ?, pending_key_nonce = ?,
+    pending_key_state = 'requested',
     highest_key_version = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
-WHERE id = ? AND revoked_at IS NULL;
+WHERE id = ? AND revoked_at IS NULL AND pending_key_state = '';
+
+-- name: VerifyNodeRotation :execrows
+-- The both-key transcript verification is recorded atomically with the
+-- pending key material - a crash between them would otherwise lose which
+-- public key the node proved possession of.
+UPDATE nodes SET pending_public_key = ?, pending_key_fingerprint = ?,
+    pending_key_state = 'verified', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+WHERE id = ? AND pending_key_state = 'requested' AND pending_key_nonce = ?;
+
+-- name: MarkRotationCommitInProgress :execrows
+-- The point of no return: this durable mark commits BEFORE
+-- rotate_key_commit transmits - after it, central never aborts, because
+-- the node may already have activated.
+UPDATE nodes SET pending_key_state = 'commit_in_progress',
+    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+WHERE id = ? AND pending_key_state = 'verified' AND pending_key_nonce = ?;
 
 -- name: PromoteNodeKey :execrows
--- Commit: the pending key becomes current at its version and pending
--- state clears atomically.
+-- Promotion: the pending key becomes current at its version and pending
+-- state clears atomically - only the exact pending key authenticating
+-- post-commit may promote, enforced by the conditional match.
 UPDATE nodes SET public_key = pending_public_key,
     key_fingerprint = pending_key_fingerprint,
     key_version = pending_key_version,
     pending_public_key = NULL, pending_key_fingerprint = NULL,
-    pending_key_version = NULL, pending_key_nonce = NULL,
+    pending_key_version = NULL, pending_key_nonce = NULL, pending_key_state = '',
     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
-WHERE id = ? AND pending_public_key IS NOT NULL;
+WHERE id = ? AND pending_public_key IS NOT NULL AND pending_key_state = 'commit_in_progress';
 
 -- name: AbortNodeRotation :exec
 UPDATE nodes SET pending_public_key = NULL, pending_key_fingerprint = NULL,
-    pending_key_version = NULL, pending_key_nonce = NULL,
+    pending_key_version = NULL, pending_key_nonce = NULL, pending_key_state = '',
     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
 WHERE id = ?;
 
@@ -127,8 +147,8 @@ WHERE id = ?;
 
 -- name: InterruptActiveAssistedOps :exec
 -- Central boot sweep: a crash dropped the SSH transport and therefore
--- the operation's control evidence — active assisted operations become
--- interrupted/unknown, never reconstructed as success (§15).
+-- the operation's control evidence - active assisted operations become
+-- interrupted/unknown, never reconstructed as success (section 15).
 UPDATE node_ops SET state = 'interrupted', failure_class = 'central_restart',
     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
 WHERE kind IN ('bootstrap','upgrade','uninstall') AND state IN ('queued','running');

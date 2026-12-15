@@ -23,7 +23,7 @@ func TestReconnectTruthAndProcessSurvival(t *testing.T) {
 	bundle := central.createEnrollment()
 	node := startNode(t, bundle)
 	waitFor(t, "node online", 10*time.Second, func() bool {
-		return central.nodes.State(node.nodeID).Online
+		return central.nodes.State(node.nodeID).Reconciled
 	})
 
 	code, out := central.do("POST", "/api/sessions",
@@ -68,7 +68,7 @@ func TestReconnectTruthAndProcessSurvival(t *testing.T) {
 	// reconnect, echo proof-of-life — if the PTY had died, the shell
 	// would be gone and reconciliation would mark the session terminal.
 	waitFor(t, "channel restored", 15*time.Second, func() bool {
-		return central.nodes.State(node.nodeID).Online
+		return central.nodes.State(node.nodeID).Reconciled
 	})
 
 	// the session row must NOT be terminal — process survived
@@ -107,7 +107,7 @@ func TestInputBackpressuredWhileOffline(t *testing.T) {
 	bundle := central.createEnrollment()
 	node := startNode(t, bundle)
 	waitFor(t, "node online", 10*time.Second, func() bool {
-		return central.nodes.State(node.nodeID).Online
+		return central.nodes.State(node.nodeID).Reconciled
 	})
 	code, out := central.do("POST", "/api/sessions",
 		fmt.Sprintf(`{"target":"node:%s","shell":"/bin/sh"}`, node.nodeID))
@@ -154,7 +154,7 @@ func TestQueuedTerminateDrainsOnReconnect(t *testing.T) {
 	bundle := central.createEnrollment()
 	node := startNode(t, bundle)
 	waitFor(t, "node online", 10*time.Second, func() bool {
-		return central.nodes.State(node.nodeID).Online
+		return central.nodes.State(node.nodeID).Reconciled
 	})
 	code, out := central.do("POST", "/api/sessions",
 		fmt.Sprintf(`{"target":"node:%s","shell":"/bin/sh"}`, node.nodeID))
@@ -179,7 +179,7 @@ func TestQueuedTerminateDrainsOnReconnect(t *testing.T) {
 		t.Fatalf("expected queued terminate, got %d — %v", code, out)
 	}
 	waitFor(t, "channel restored", 15*time.Second, func() bool {
-		return central.nodes.State(node.nodeID).Online
+		return central.nodes.State(node.nodeID).Reconciled
 	})
 	waitFor(t, "session terminal after drain", 15*time.Second, func() bool {
 		c, o := central.do("GET", "/api/sessions/"+sessID, "")
@@ -210,7 +210,7 @@ func TestControlRestartAdoptsSurvivingHost(t *testing.T) {
 	node := startNode(t, bundle)
 
 	waitFor(t, "node channel online", 10*time.Second, func() bool {
-		return central.nodes.State(node.nodeID).Online
+		return central.nodes.State(node.nodeID).Reconciled
 	})
 
 	code, out := central.do("POST", "/api/sessions",
@@ -264,7 +264,7 @@ func TestControlRestartAdoptsSurvivingHost(t *testing.T) {
 	// adoption + reconnect: the machine channel returns carrying the
 	// surviving host's inventory
 	waitFor(t, "node re-onlined after restart", 15*time.Second, func() bool {
-		return central.nodes.State(node.nodeID).Online
+		return central.nodes.State(node.nodeID).Reconciled
 	})
 
 	// the adoption invariant: no second host ever launched — the slice

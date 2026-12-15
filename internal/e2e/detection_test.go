@@ -28,7 +28,7 @@ func TestDetectionConfirmPrompt(t *testing.T) {
 	node := startNode(t, bundle)
 
 	waitFor(t, "node channel online", 10*time.Second, func() bool {
-		return central.nodes.State(node.nodeID).Online
+		return central.nodes.State(node.nodeID).Reconciled
 	})
 
 	code, out := central.do("POST", "/api/sessions",
@@ -116,7 +116,7 @@ func main() {
 	node := startNode(t, bundle)
 
 	waitFor(t, "node channel online", 10*time.Second, func() bool {
-		return central.nodes.State(node.nodeID).Online
+		return central.nodes.State(node.nodeID).Reconciled
 	})
 
 	// shell spawn, then exec-replace into the fake CLI — the binary
@@ -202,7 +202,7 @@ func TestDetectionConvergesAcrossPartition(t *testing.T) {
 	node := startNode(t, bundle)
 
 	waitFor(t, "node channel online", 10*time.Second, func() bool {
-		return central.nodes.State(node.nodeID).Online
+		return central.nodes.State(node.nodeID).Reconciled
 	})
 
 	code, out := central.do("POST", "/api/sessions",
@@ -243,7 +243,7 @@ func TestDetectionConvergesAcrossPartition(t *testing.T) {
 	time.Sleep(4500 * time.Millisecond) // the delayed pipe answers partitioned
 
 	waitFor(t, "channel restored", 15*time.Second, func() bool {
-		return central.nodes.State(node.nodeID).Online
+		return central.nodes.State(node.nodeID).Reconciled
 	})
 
 	// the mandatory refresh must converge central truth back to working

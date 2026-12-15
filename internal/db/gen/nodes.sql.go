@@ -12,7 +12,7 @@ import (
 
 const abortNodeRotation = `-- name: AbortNodeRotation :exec
 UPDATE nodes SET pending_public_key = NULL, pending_key_fingerprint = NULL,
-    pending_key_version = NULL, pending_key_nonce = NULL,
+    pending_key_version = NULL, pending_key_nonce = NULL, pending_key_state = '',
     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
 WHERE id = ?
 `
@@ -35,6 +35,37 @@ type AdvanceNodeOpStageParams struct {
 func (q *Queries) AdvanceNodeOpStage(ctx context.Context, arg AdvanceNodeOpStageParams) error {
 	_, err := q.db.ExecContext(ctx, advanceNodeOpStage, arg.Stage, arg.ID)
 	return err
+}
+
+const allocateNodeRotation = `-- name: AllocateNodeRotation :execrows
+UPDATE nodes SET pending_key_version = ?, pending_key_nonce = ?,
+    pending_key_state = 'requested',
+    highest_key_version = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+WHERE id = ? AND revoked_at IS NULL AND pending_key_state = ''
+`
+
+type AllocateNodeRotationParams struct {
+	PendingKeyVersion sql.NullInt64  `json:"pending_key_version"`
+	PendingKeyNonce   sql.NullString `json:"pending_key_nonce"`
+	HighestKeyVersion int64          `json:"highest_key_version"`
+	ID                string         `json:"id"`
+}
+
+// Durable allocation happens BEFORE rotate_key transmits - the monotonic
+// version is reserved even if central crashes before the node responds,
+// so a version is never reused across attempts. State enters `requested`;
+// key material is unknown until the verified response arrives.
+func (q *Queries) AllocateNodeRotation(ctx context.Context, arg AllocateNodeRotationParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, allocateNodeRotation,
+		arg.PendingKeyVersion,
+		arg.PendingKeyNonce,
+		arg.HighestKeyVersion,
+		arg.ID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }
 
 const claimNodeOp = `-- name: ClaimNodeOp :execrows
@@ -73,11 +104,9 @@ func (q *Queries) CloseNodeOp(ctx context.Context, arg CloseNodeOpParams) (int64
 }
 
 const closeOpenNodeOpsForNode = `-- name: CloseOpenNodeOpsForNode :exec
-');
-
 UPDATE node_ops SET state = 'interrupted', failure_class = 'node_revoked',
     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
-WHERE node_id = ? AND state IN ('queued','runnin
+WHERE node_id = ? AND state IN ('queued','running')
 `
 
 // Revocation closes still-open rows interrupted with revocation as the
@@ -88,11 +117,9 @@ func (q *Queries) CloseOpenNodeOpsForNode(ctx context.Context, nodeID sql.NullSt
 }
 
 const closeOpenNodeOpsForSession = `-- name: CloseOpenNodeOpsForSession :exec
-?;
-
 UPDATE node_ops SET state = 'interrupted', failure_class = 'force_forget',
     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
-WHERE session_id = ? AND state IN ('queued','runnin
+WHERE session_id = ? AND state IN ('queued','running')
 `
 
 // Force-forget closes every open operation on the row interrupted -
@@ -132,10 +159,8 @@ func (q *Queries) ConsumeNodeEnrollment(ctx context.Context, arg ConsumeNodeEnro
 }
 
 const countLiveNodeSessionsForNode = `-- name: CountLiveNodeSessionsForNode :one
-');
-
 SELECT COUNT(1) FROM sessions
-WHERE target_kind = 'node' AND target_id = ? AND state NOT IN ('done','error','ende
+WHERE target_kind = 'node' AND target_id = ? AND state NOT IN ('done','error','ended')
 `
 
 func (q *Queries) CountLiveNodeSessionsForNode(ctx context.Context, targetID string) (int64, error) {
@@ -146,9 +171,7 @@ func (q *Queries) CountLiveNodeSessionsForNode(ctx context.Context, targetID str
 }
 
 const countOpenNodeOpsForNode = `-- name: CountOpenNodeOpsForNode :one
-');
-
-SELECT COUNT(1) FROM node_ops WHERE node_id = ? AND state IN ('queued','runnin
+SELECT COUNT(1) FROM node_ops WHERE node_id = ? AND state IN ('queued','running')
 `
 
 func (q *Queries) CountOpenNodeOpsForNode(ctx context.Context, nodeID sql.NullString) (int64, error) {
@@ -336,9 +359,7 @@ func (q *Queries) DeleteNode(ctx context.Context, id string) error {
 }
 
 const deleteTerminalNodeOpsForNode = `-- name: DeleteTerminalNodeOpsForNode :exec
-');
-
-DELETE FROM node_ops WHERE node_id = ? AND state NOT IN ('queued','runnin
+DELETE FROM node_ops WHERE node_id = ? AND state NOT IN ('queued','running')
 `
 
 // Node forget cleans dependent terminal rows inside its explicit
@@ -349,7 +370,7 @@ func (q *Queries) DeleteTerminalNodeOpsForNode(ctx context.Context, nodeID sql.N
 }
 
 const getNode = `-- name: GetNode :one
-SELECT id, enrollment_id, display_name, public_key, key_fingerprint, key_version, highest_key_version, pending_public_key, pending_key_fingerprint, pending_key_version, pending_key_nonce, revoked_at, revoke_reason, hostname, os_user, boot_id, build_version, goos, goarch, control_proto_min, control_proto_max, host_proto_min, host_proto_max, install_mode, tls_mode, central_url, enrolled_at, last_seen_at, last_conn_id, created_at, updated_at FROM nodes WHERE id = ?
+SELECT id, enrollment_id, display_name, public_key, key_fingerprint, key_version, highest_key_version, pending_public_key, pending_key_fingerprint, pending_key_version, pending_key_nonce, revoked_at, revoke_reason, hostname, os_user, boot_id, build_version, goos, goarch, control_proto_min, control_proto_max, host_proto_min, host_proto_max, install_mode, tls_mode, central_url, enrolled_at, last_seen_at, last_conn_id, created_at, updated_at, pending_key_state FROM nodes WHERE id = ?
 `
 
 func (q *Queries) GetNode(ctx context.Context, id string) (Node, error) {
@@ -387,6 +408,7 @@ func (q *Queries) GetNode(ctx context.Context, id string) (Node, error) {
 		&i.LastConnID,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.PendingKeyState,
 	)
 	return i, err
 }
@@ -446,11 +468,9 @@ func (q *Queries) GetNodeOp(ctx context.Context, id string) (NodeOp, error) {
 }
 
 const getSessionNodeTruth = `-- name: GetSessionNodeTruth :one
-?;
-
 SELECT process_truth_at, generation_key, generation_instance,
        input_epoch, input_highwater, input_final_through, input_evicted_through
-FROM sessions WHERE id
+FROM sessions WHERE id = ?
 `
 
 type GetSessionNodeTruthRow struct {
@@ -481,23 +501,21 @@ func (q *Queries) GetSessionNodeTruth(ctx context.Context, id string) (GetSessio
 const interruptActiveAssistedOps = `-- name: InterruptActiveAssistedOps :exec
 UPDATE node_ops SET state = 'interrupted', failure_class = 'central_restart',
     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
-WHERE kind IN ('bootstrap','upgrade','uninstall') AND state IN ('queued','runnin
+WHERE kind IN ('bootstrap','upgrade','uninstall') AND state IN ('queued','running')
 `
 
 // Central boot sweep: a crash dropped the SSH transport and therefore
-// the operation's control evidence — active assisted operations become
-// interrupted/unknown, never reconstructed as success (§15).
+// the operation's control evidence - active assisted operations become
+// interrupted/unknown, never reconstructed as success (section 15).
 func (q *Queries) InterruptActiveAssistedOps(ctx context.Context) error {
 	_, err := q.db.ExecContext(ctx, interruptActiveAssistedOps)
 	return err
 }
 
 const interruptRunningAssistedOps = `-- name: InterruptRunningAssistedOps :exec
-');
-
 UPDATE node_ops SET state = 'interrupted', failure_class = 'central_restart',
     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
-WHERE state = 'running' AND kind IN ('bootstrap','upgrade','uninstal
+WHERE state = 'running' AND kind IN ('bootstrap','upgrade','uninstall')
 `
 
 // Central restart cannot keep an SSH stage executor alive: previously
@@ -641,12 +659,10 @@ func (q *Queries) ListNodeOpsBySession(ctx context.Context, sessionID sql.NullSt
 }
 
 const listNodeTargetSessions = `-- name: ListNodeTargetSessions :many
-?;
-
 SELECT id, name, target_id, state, generation_key, generation_instance,
        input_epoch, input_highwater, input_final_through, input_evicted_through,
        process_truth_at
-FROM sessions WHERE target_kind = 'node' AND state NOT IN ('done','error','ende
+FROM sessions WHERE target_kind = 'node' AND state NOT IN ('done','error','ended')
 `
 
 type ListNodeTargetSessionsRow struct {
@@ -701,7 +717,7 @@ func (q *Queries) ListNodeTargetSessions(ctx context.Context) ([]ListNodeTargetS
 }
 
 const listNodes = `-- name: ListNodes :many
-SELECT id, enrollment_id, display_name, public_key, key_fingerprint, key_version, highest_key_version, pending_public_key, pending_key_fingerprint, pending_key_version, pending_key_nonce, revoked_at, revoke_reason, hostname, os_user, boot_id, build_version, goos, goarch, control_proto_min, control_proto_max, host_proto_min, host_proto_max, install_mode, tls_mode, central_url, enrolled_at, last_seen_at, last_conn_id, created_at, updated_at FROM nodes ORDER BY created_at DESC
+SELECT id, enrollment_id, display_name, public_key, key_fingerprint, key_version, highest_key_version, pending_public_key, pending_key_fingerprint, pending_key_version, pending_key_nonce, revoked_at, revoke_reason, hostname, os_user, boot_id, build_version, goos, goarch, control_proto_min, control_proto_max, host_proto_min, host_proto_max, install_mode, tls_mode, central_url, enrolled_at, last_seen_at, last_conn_id, created_at, updated_at, pending_key_state FROM nodes ORDER BY created_at DESC
 `
 
 func (q *Queries) ListNodes(ctx context.Context) ([]Node, error) {
@@ -745,6 +761,7 @@ func (q *Queries) ListNodes(ctx context.Context) ([]Node, error) {
 			&i.LastConnID,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+			&i.PendingKeyState,
 		); err != nil {
 			return nil, err
 		}
@@ -801,18 +818,41 @@ func (q *Queries) ListOpenNodeOps(ctx context.Context) ([]NodeOp, error) {
 	return items, nil
 }
 
+const markRotationCommitInProgress = `-- name: MarkRotationCommitInProgress :execrows
+UPDATE nodes SET pending_key_state = 'commit_in_progress',
+    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+WHERE id = ? AND pending_key_state = 'verified' AND pending_key_nonce = ?
+`
+
+type MarkRotationCommitInProgressParams struct {
+	ID              string         `json:"id"`
+	PendingKeyNonce sql.NullString `json:"pending_key_nonce"`
+}
+
+// The point of no return: this durable mark commits BEFORE
+// rotate_key_commit transmits - after it, central never aborts, because
+// the node may already have activated.
+func (q *Queries) MarkRotationCommitInProgress(ctx context.Context, arg MarkRotationCommitInProgressParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, markRotationCommitInProgress, arg.ID, arg.PendingKeyNonce)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const promoteNodeKey = `-- name: PromoteNodeKey :execrows
 UPDATE nodes SET public_key = pending_public_key,
     key_fingerprint = pending_key_fingerprint,
     key_version = pending_key_version,
     pending_public_key = NULL, pending_key_fingerprint = NULL,
-    pending_key_version = NULL, pending_key_nonce = NULL,
+    pending_key_version = NULL, pending_key_nonce = NULL, pending_key_state = '',
     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
-WHERE id = ? AND pending_public_key IS NOT NULL
+WHERE id = ? AND pending_public_key IS NOT NULL AND pending_key_state = 'commit_in_progress'
 `
 
-// Commit: the pending key becomes current at its version and pending
-// state clears atomically.
+// Promotion: the pending key becomes current at its version and pending
+// state clears atomically - only the exact pending key authenticating
+// post-commit may promote, enforced by the conditional match.
 func (q *Queries) PromoteNodeKey(ctx context.Context, id string) (int64, error) {
 	result, err := q.db.ExecContext(ctx, promoteNodeKey, id)
 	if err != nil {
@@ -855,38 +895,6 @@ func (q *Queries) RevokeNodeEnrollment(ctx context.Context, id string) (int64, e
 	return result.RowsAffected()
 }
 
-const setNodeRotationPending = `-- name: SetNodeRotationPending :execrows
-UPDATE nodes SET pending_public_key = ?, pending_key_fingerprint = ?,
-    pending_key_version = ?, pending_key_nonce = ?,
-    highest_key_version = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
-WHERE id = ? AND revoked_at IS NULL
-`
-
-type SetNodeRotationPendingParams struct {
-	PendingPublicKey      sql.NullString `json:"pending_public_key"`
-	PendingKeyFingerprint sql.NullString `json:"pending_key_fingerprint"`
-	PendingKeyVersion     sql.NullInt64  `json:"pending_key_version"`
-	PendingKeyNonce       sql.NullString `json:"pending_key_nonce"`
-	HighestKeyVersion     int64          `json:"highest_key_version"`
-	ID                    string         `json:"id"`
-}
-
-// Rotation state machine lives in dedicated columns, never node_ops.
-func (q *Queries) SetNodeRotationPending(ctx context.Context, arg SetNodeRotationPendingParams) (int64, error) {
-	result, err := q.db.ExecContext(ctx, setNodeRotationPending,
-		arg.PendingPublicKey,
-		arg.PendingKeyFingerprint,
-		arg.PendingKeyVersion,
-		arg.PendingKeyNonce,
-		arg.HighestKeyVersion,
-		arg.ID,
-	)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected()
-}
-
 const touchNodeLastSeen = `-- name: TouchNodeLastSeen :exec
 UPDATE nodes SET last_seen_at = strftime('%Y-%m-%dT%H:%M:%fZ','now'),
     last_conn_id = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
@@ -919,10 +927,8 @@ func (q *Queries) UpdateNodeDisplayName(ctx context.Context, arg UpdateNodeDispl
 }
 
 const updateNodeOpPayload = `-- name: UpdateNodeOpPayload :exec
-');
-
 UPDATE node_ops SET payload = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
-WHERE id
+WHERE id = ?
 `
 
 type UpdateNodeOpPayloadParams struct {
@@ -972,10 +978,8 @@ func (q *Queries) UpdateNodeReportedFacts(ctx context.Context, arg UpdateNodeRep
 }
 
 const updateSessionGenerationTruth = `-- name: UpdateSessionGenerationTruth :exec
-');
-
 UPDATE sessions SET process_truth_at = ?, generation_key = ?, generation_instance = ?
-WHERE id
+WHERE id = ?
 `
 
 type UpdateSessionGenerationTruthParams struct {
@@ -1000,9 +1004,7 @@ func (q *Queries) UpdateSessionGenerationTruth(ctx context.Context, arg UpdateSe
 }
 
 const updateSessionInputEpoch = `-- name: UpdateSessionInputEpoch :exec
-?;
-
-UPDATE sessions SET input_epoch = ?, input_highwater = 0 WHERE id
+UPDATE sessions SET input_epoch = ?, input_highwater = 0 WHERE id = ?
 `
 
 type UpdateSessionInputEpochParams struct {
@@ -1019,10 +1021,8 @@ func (q *Queries) UpdateSessionInputEpoch(ctx context.Context, arg UpdateSession
 }
 
 const updateSessionInputEvidence = `-- name: UpdateSessionInputEvidence :exec
-?;
-
 UPDATE sessions SET input_final_through = ?, input_evicted_through = ?
-WHERE id
+WHERE id = ?
 `
 
 type UpdateSessionInputEvidenceParams struct {
@@ -1041,9 +1041,7 @@ func (q *Queries) UpdateSessionInputEvidence(ctx context.Context, arg UpdateSess
 }
 
 const updateSessionInputHighwater = `-- name: UpdateSessionInputHighwater :exec
-?;
-
-UPDATE sessions SET input_highwater = ? WHERE id
+UPDATE sessions SET input_highwater = ? WHERE id = ?
 `
 
 type UpdateSessionInputHighwaterParams struct {
@@ -1059,11 +1057,9 @@ func (q *Queries) UpdateSessionInputHighwater(ctx context.Context, arg UpdateSes
 }
 
 const updateSessionNodeTruth = `-- name: UpdateSessionNodeTruth :exec
-');
-
 UPDATE sessions SET process_truth_at = ?, generation_key = ?, generation_instance = ?,
     input_epoch = ?, input_highwater = ?, input_final_through = ?, input_evicted_through = ?
-WHERE id
+WHERE id = ?
 `
 
 type UpdateSessionNodeTruthParams struct {
@@ -1092,4 +1088,33 @@ func (q *Queries) UpdateSessionNodeTruth(ctx context.Context, arg UpdateSessionN
 		arg.ID,
 	)
 	return err
+}
+
+const verifyNodeRotation = `-- name: VerifyNodeRotation :execrows
+UPDATE nodes SET pending_public_key = ?, pending_key_fingerprint = ?,
+    pending_key_state = 'verified', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+WHERE id = ? AND pending_key_state = 'requested' AND pending_key_nonce = ?
+`
+
+type VerifyNodeRotationParams struct {
+	PendingPublicKey      sql.NullString `json:"pending_public_key"`
+	PendingKeyFingerprint sql.NullString `json:"pending_key_fingerprint"`
+	ID                    string         `json:"id"`
+	PendingKeyNonce       sql.NullString `json:"pending_key_nonce"`
+}
+
+// The both-key transcript verification is recorded atomically with the
+// pending key material - a crash between them would otherwise lose which
+// public key the node proved possession of.
+func (q *Queries) VerifyNodeRotation(ctx context.Context, arg VerifyNodeRotationParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, verifyNodeRotation,
+		arg.PendingPublicKey,
+		arg.PendingKeyFingerprint,
+		arg.ID,
+		arg.PendingKeyNonce,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }

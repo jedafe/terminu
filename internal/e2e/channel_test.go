@@ -24,7 +24,7 @@ func TestEnrollConnectSpawnInputOutput(t *testing.T) {
 
 	// channel activation is asynchronous — wait for central reachability
 	waitFor(t, "node channel online", 10*time.Second, func() bool {
-		return central.nodes.State(node.nodeID).Online
+		return central.nodes.State(node.nodeID).Reconciled
 	})
 
 	// operator spawn through the REST surface — the asynchronous durable
@@ -121,7 +121,7 @@ func TestSpawnOfflineNodeRejected(t *testing.T) {
 	bundle := central.createEnrollment()
 	node := startNode(t, bundle)
 	waitFor(t, "node online", 10*time.Second, func() bool {
-		return central.nodes.State(node.nodeID).Online
+		return central.nodes.State(node.nodeID).Reconciled
 	})
 	// kill the node — reachability degrades; spawn must refuse
 	node.cancel()
@@ -146,7 +146,7 @@ func TestTerminateOfflineQueues(t *testing.T) {
 	bundle := central.createEnrollment()
 	node := startNode(t, bundle)
 	waitFor(t, "node online", 10*time.Second, func() bool {
-		return central.nodes.State(node.nodeID).Online
+		return central.nodes.State(node.nodeID).Reconciled
 	})
 	code, out := central.do("POST", "/api/sessions",
 		fmt.Sprintf(`{"target":"node:%s","shell":"/bin/sh"}`, node.nodeID))

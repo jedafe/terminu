@@ -42,6 +42,18 @@ type Keys struct {
 	StagedTLSMode      string `json:"staged_tls_mode,omitempty"`
 	StagedTLSCAPEM     string `json:"staged_tls_ca_pem,omitempty"`
 	StagedTLSSPKI      string `json:"staged_tls_spki_sha256,omitempty"`
+
+	// Rotation state is distinct from enrollment staging: a rotation
+	// candidate stages for an exact central-allocated nonce/version,
+	// activates only on commit, and the retired key survives activation
+	// inside the same atomic file until central's ready frame confirms
+	// promotion — deletion before that confirmation can lock the node
+	// out if the commit was lost (§15).
+	RotationKey     string `json:"rotation_key,omitempty"`     // staged rotation candidate seed
+	RotationVersion int    `json:"rotation_version,omitempty"` // central-allocated version
+	RotationNonce   string `json:"rotation_nonce,omitempty"`   // central-allocated nonce — idempotence key
+	RetiredKey      string `json:"retired_key,omitempty"`      // activated-away-from key, retained until promotion confirms
+	RetiredVersion  int    `json:"retired_version,omitempty"`
 }
 
 // Central is the enrolled binding metadata — where this node belongs.

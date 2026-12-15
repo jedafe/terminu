@@ -166,10 +166,13 @@ type Channel struct {
 	Nonce      string
 	Build      BuildFacts
 	keyVersion int
-	priv       ed25519.PrivateKey
-	nodeID     string
-	bootID     string
-	inst       string
+	// ReadyKeyVersion is central's current-version report from the ready
+	// frame — the rotation state machine's promotion-confirmation evidence
+	ReadyKeyVersion int
+	priv            ed25519.PrivateKey
+	nodeID          string
+	bootID          string
+	inst            string
 }
 
 func hex32() string {
@@ -294,12 +297,7 @@ func (ch *Channel) handshake(ctx context.Context, timeout time.Duration) error {
 		}
 		return fmt.Errorf("expected ready, got %T", frame)
 	}
-	if ready.KeyVersion != ch.keyVersion {
-		// central accepting a different version is rotation evidence —
-		// the rotation state machine owns that path; for now the channel
-		// lives on the key central accepted
-		_ = ready.KeyVersion
-	}
+	ch.ReadyKeyVersion = ready.KeyVersion
 	return nil
 }
 
