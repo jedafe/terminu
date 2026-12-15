@@ -134,6 +134,42 @@ export const api = {
 	// §08 SSH target profiles — CRUD plus the connect-test/trust pair.
 	// Secret material is write-only in: responses carry has_key/
 	// has_password presence booleans, never the material itself.
+	// §15 remote node management — every mutation is brokered server-side;
+	// operations are asynchronous and recovered through the operations list.
+	nodes: () => req<{ nodes: NodeView[] }>('/api/nodes'),
+	node: (id: string) => req<NodeView>(`/api/nodes/${id}`),
+	enrollments: () => req<{ enrollments: EnrollmentView[] }>('/api/nodes/enrollments'),
+	createEnrollment: (ttl_s: number) =>
+		req<{ enrollment_id: number; node_id: string; bundle: string; expires_at: string }>(
+			'/api/nodes/enrollments',
+			{
+				method: 'POST',
+				body: JSON.stringify({ delivery: 'manual', ttl_s, tls: { mode: 'webpki' } })
+			}
+		),
+	revokeEnrollment: (id: number) =>
+		req(`/api/nodes/enrollments/${id}`, { method: 'DELETE' }),
+	bootstrapNode: (o: { ssh_profile_id: number; artifact_version?: string; allow_session_bound?: boolean }) =>
+		req<{ op_id: string }>('/api/nodes/bootstrap', { method: 'POST', body: JSON.stringify(o) }),
+	nodeOperations: () => req<{ operations: NodeOperation[] }>('/api/nodes/operations'),
+	rotateNodeKey: (id: string) =>
+		req(`/api/nodes/${id}/rotate-key`, { method: 'POST', body: '{}' }),
+	revokeNode: (id: string) =>
+		req(`/api/nodes/${id}/revoke`, { method: 'POST', body: '{}' }),
+	forgetNode: (id: string) =>
+		req(`/api/nodes/${id}`, { method: 'DELETE' }),
+	upgradeNode: (id: string, o: { ssh_profile_id: number; artifact_version?: string; allow_unmanaged_incompatible?: boolean }) =>
+		req<{ op_id: string }>(`/api/nodes/${id}/upgrade`, {
+			method: 'POST',
+			body: JSON.stringify({ method: 'ssh', ...o })
+		}),
+	uninstallNode: (id: string, o: { ssh_profile_id: number; mode: 'disable' | 'purge'; terminate_sessions: boolean }) =>
+		req<{ op_id: string }>(`/api/nodes/${id}/uninstall`, {
+			method: 'POST',
+			body: JSON.stringify({ method: 'ssh', ...o })
+		}),
+	renameNode: (id: string, display_name: string) =>
+		req(`/api/nodes/${id}`, { method: 'PATCH', body: JSON.stringify({ display_name }) }),
 	sshProfiles: () =>
 		req<{ profiles: SSHProfile[] }>('/api/ssh/profiles'),
 	createSSHProfile: (p: SSHProfileInput) =>
@@ -584,4 +620,48 @@ export interface BuilderSurface {
 	tool: string;
 	entries: BuilderSurfaceEntry[];
 	partial: boolean;
+}
+
+// §15 node projections — mirrors the server's catalogued list/detail shape.
+export interface NodeView {
+	id: string;
+	display_name: string;
+	hostname: string;
+	os_user: string;
+	key_fingerprint: string;
+	key_version: number;
+	reachability: string;
+	enrolled_at: string;
+	build_version?: string;
+	goos?: string;
+	goarch?: string;
+	install_mode?: string;
+	control_protocol?: { min: number; max: number };
+	host_protocol?: { min: number; max: number };
+	pending_key?: { version: number; fingerprint: string };
+	revoked_at?: string;
+	revoke_reason?: string;
+}
+
+export interface EnrollmentView {
+	id: number;
+	candidate_node_id: string;
+	expires_at: string;
+	consumed_at?: string;
+	consumed_key_fingerprint?: string;
+	revoked_at?: string;
+	tls_mode: string;
+	created_by: string;
+}
+
+export interface NodeOperation {
+	op_id: string;
+	kind: string;
+	state: string;
+	stage: string;
+	created_at: string;
+	updated_at: string;
+	node_id?: string;
+	failure_class?: string;
+	endpoint?: { host: string; user: string; port: number };
 }

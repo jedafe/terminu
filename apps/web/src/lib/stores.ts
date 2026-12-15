@@ -231,7 +231,28 @@ export function sanitizePanels(v: unknown): { left: PanelSide; right: PanelSide 
 
 // Panel views are ephemeral — never persisted.
 export const rightView = writable<'session' | 'commands' | 'builder'>('session');
-export const leftView = writable<'sessions' | 'profiles' | 'ssh'>('sessions');
+export const nodes = writable<import('$lib/api').NodeView[]>([]);
+export const nodeOperations = writable<import('$lib/api').NodeOperation[]>([]);
+
+export async function refreshNodes() {
+	try {
+		const res = await api.nodes();
+		nodes.set(res.nodes);
+	} catch {
+		// unreachable server keeps the last projection — never blank
+	}
+}
+
+export async function refreshNodeOperations() {
+	try {
+		const res = await api.nodeOperations();
+		nodeOperations.set(res.operations);
+	} catch {
+		// same staleness discipline as the nodes list
+	}
+}
+
+export const leftView = writable<'sessions' | 'profiles' | 'ssh' | 'nodes'>('sessions');
 // The commands view's content mode: 'session' = live-context
 // cheat-sheet for the armed session (§04); an app name = that app's
 // manifest list from the ⌘ apps modal (session-free browsing).
@@ -631,6 +652,14 @@ export function wireEvents() {
 			void refreshAlerts();
 			return; // alert frames don't change the session rows
 		}
+		if (e.type === 'node.operation') {
+			// assisted lifecycle deltas — operation state changed and the
+			// node rows it touches may have (bootstrap enrolls, uninstall
+			// revokes); both refreshes are the honest catch-up
+			void refreshNodeOperations().catch(() => {});
+			void refreshNodes().catch(() => {});
+			return;
+		}
 		if (e.type === 'commands.changed' && e.session_id) {
 			const ev = e as { session_id: string };
 			commandsVersion.update((m) => ({
@@ -657,6 +686,8 @@ export function wireEvents() {
 			void refreshSessions().catch(() => {});
 			void refreshAgents().catch(() => {});
 			void refreshAlerts().catch(() => {});
+			void refreshNodes().catch(() => {});
+			void refreshNodeOperations().catch(() => {});
 			void refreshSSHProfiles().catch(() => {});
 		}
 	);

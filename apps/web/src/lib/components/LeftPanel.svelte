@@ -5,6 +5,7 @@
 <script lang="ts">
 	import { api, ApiError, type LaunchProfile, type Session } from '$lib/api';
 	import SSHProfiles from '$lib/components/SSHProfiles.svelte';
+	import NodesPanel from '$lib/components/NodesPanel.svelte';
 	import {
 		orderedSessions,
 		sessions,
@@ -86,6 +87,7 @@
 	$effect(() => {
 		if ($leftView === 'profiles') void refreshProfiles();
 		if ($leftView === 'ssh') void refreshSSHProfiles();
+		if ($leftView === 'nodes') void refreshSSHProfiles(); // bootstrap/uninstall pickers resolve profiles here
 		if ($leftView === 'sessions') void refreshSSHProfiles(); // target badges resolve names here too
 	});
 	async function pick(fn: () => Promise<void> | void) {
@@ -165,7 +167,13 @@
 </script>
 
 <div class="pwrap">
-	{#if $leftView === 'ssh'}
+	{#if $leftView === 'nodes'}
+		<div class="dhead">
+			<button class="tb" onclick={() => leftView.set('sessions')}>‹ back</button>
+			<span>nodes</span>
+		</div>
+		<NodesPanel />
+	{:else if $leftView === 'ssh'}
 		<div class="dhead">
 			<button class="tb" onclick={() => leftView.set('sessions')}>‹ back</button>
 			<span>ssh targets</span>
@@ -242,6 +250,7 @@
 		<div class="dhead">
 			<span>sessions</span>
 			<span class="dnav">
+				<button class="tb" onclick={() => leftView.set('nodes')}>nodes</button>
 				<button class="tb" onclick={() => leftView.set('ssh')}>ssh</button>
 				<button class="tb" onclick={() => leftView.set('profiles')}>profiles</button>
 			</span>
