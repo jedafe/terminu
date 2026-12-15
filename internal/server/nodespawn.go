@@ -92,6 +92,14 @@ func (s *Server) spawnNodeSession(w http.ResponseWriter, r *http.Request, req do
 		CreatedAt: time.Now().UTC(),
 	}
 
+	// intent argv evidence: the requested shell+argv exactly as asked —
+	// central paths mean nothing node-side, but the operator's request is
+	// audit truth wherever it executes
+	if shell != "" {
+		op.Argv = append([]string{shell}, argv...)
+	} else {
+		op.Argv = argv
+	}
 	var opID string
 	err = s.br.Execute(r.Context(), op, func() error {
 		// write-first discipline: the session row (durable intent) and
@@ -184,6 +192,11 @@ func (s *Server) killNodeSession(w http.ResponseWriter, r *http.Request, rec *do
 			writeErr(w, 409, "invalid_transition", "force-forget requires the node to be not online — the remote process may still be manageable")
 			return
 		}
+		// the registered action is exactly session.force_forget — never
+		// the kill spelling: this forgets central's record and neither
+		// terminates nor proves the remote process; confirmed risk because
+		// central truth is destroyed while the process fate stays unknown
+		op.Action, op.Risk = "session.force_forget", broker.RiskConfirmed
 		err := s.br.Execute(r.Context(), op, func() error {
 			// close open operations as interrupted/effect-unknown, then
 			// hard-delete the central record — never reported as ended
@@ -209,24 +222,26 @@ func (s *Server) killNodeSession(w http.ResponseWriter, r *http.Request, rec *do
 
 	var opID string
 	queued := false
-	err := s.br.Execute(r.Context(), op, func() error {
+	err := s.br.ExecuteResult(r.Context(), op, func() (string, error) {
 		var err error
 		opID, err = s.nodes.CreateOp(r.Context(), "terminate", nodeID, rec.ID, nil)
 		if err != nil {
-			return err
+			return "", err
 		}
 		if st.Online {
 			if err := s.nodes.DispatchTerminate(r.Context(), nodeID, opID, rec.ID); err != nil {
 				if errors.Is(err, nodecentral.ErrChannelOffline) {
 					queued = true // raced offline — the row is durable intent
-					return nil
+					return "queued:" + opID, nil
 				}
-				return err
+				return "", err
 			}
-			return nil
+			return "", nil
 		}
 		queued = true
-		return nil
+		// the outcome row spells queued-with-correlation, never "ok" —
+		// neither the response nor the audit may read as termination (§15)
+		return "queued:" + opID, nil
 	})
 	if broker.IsAuditError(err) {
 		writeAuditErr(w)

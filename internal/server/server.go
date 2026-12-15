@@ -111,6 +111,7 @@ func (s *Server) watchCatalogInstallExits() {
 
 // SetNodes wires the central node-control plane and its event fanout.
 func (s *Server) SetNodes(n *nodecentral.Manager) {
+	n.SetBroker(s.br)
 	s.nodes = n
 	n.SetDetectionHandler(s.handleNodeDetection)
 	n.SetEmitter(func(event string, payload map[string]any) {

@@ -11,6 +11,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"github.com/jedafe/terminu/internal/auth"
+	"github.com/jedafe/terminu/internal/broker"
 	"log/slog"
 	"sync"
 	"time"
@@ -28,14 +30,17 @@ type Manager struct {
 	cfg *config.Config
 	q   *gen.Queries
 	db  *sql.DB // raw handle for the atomic consume+create transaction
+	br  *broker.Broker
 
 	mu        sync.Mutex
 	channels  map[string]*channel // node ID → active channel
 	enrollLog map[string][]time.Time
 
 	// replaceLog bounds authenticated replacement cadence per node —
-	// copied state directories must not flap forever.
-	replaceLog map[string][]time.Time
+	// copied state directories must not flap forever. replaceDenyLog
+	// bounds the audit cardinality of rejections separately.
+	replaceLog     map[string][]time.Time
+	replaceDenyLog map[string][]time.Time
 
 	// halfOpen tracks pre-auth upgrades globally — the distributed-probe
 	// bound per-IP limiting cannot provide.
@@ -57,19 +62,27 @@ type Manager struct {
 	now func() time.Time
 }
 
+// SetBroker wires the execution-broker reference used for machine-evidence
+// audit rows — enrollment consumption writes its security evidence inside
+// the consume transaction itself, so identity creation and its audit never
+// exist one without the other. Optional only for test harnesses; production
+// wiring is mandatory.
+func (m *Manager) SetBroker(br *broker.Broker) { m.br = br }
+
 // New constructs the central node plane.
 func New(cfg *config.Config, q *gen.Queries, db *sql.DB) *Manager {
 	return &Manager{
-		cfg:        cfg,
-		q:          q,
-		db:         db,
-		channels:   map[string]*channel{},
-		enrollLog:  map[string][]time.Time{},
-		replaceLog: map[string][]time.Time{},
-		halfOpen:   map[string]int{},
-		halfOpenAt: map[string][]time.Time{},
-		mirrors:    map[string]*Mirror{},
-		now:        time.Now,
+		cfg:            cfg,
+		q:              q,
+		db:             db,
+		channels:       map[string]*channel{},
+		enrollLog:      map[string][]time.Time{},
+		replaceLog:     map[string][]time.Time{},
+		replaceDenyLog: map[string][]time.Time{},
+		halfOpen:       map[string]int{},
+		halfOpenAt:     map[string][]time.Time{},
+		mirrors:        map[string]*Mirror{},
+		now:            time.Now,
 	}
 }
 
@@ -276,19 +289,48 @@ func (m *Manager) MirrorFor(sessionID string) *Mirror {
 
 // activation is the channel registry insert with replacement discipline:
 // a second fully authenticated channel for the same node closes the
-// older one with reason replaced, rate-bounded and audited.
+// older one with reason replaced, rate-bounded and audited. Replacements
+// are machine-originated security evidence under the node principal;
+// beyond-rate rejections audit at bounded cardinality — one evidence row
+// per node per minute, never attacker-controlled row volume (§09).
 func (m *Manager) activation(ch *channel) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if !rateLimitSlot(m.replaceLog, ch.nodeID, m.cfg.NodeChannelReplacePerMin, m.now()) {
+		if rateLimitSlot(m.replaceDenyLog, ch.nodeID, 1, m.now()) {
+			m.auditChannelReplace(ch, nil, "deny:rate_limited")
+		}
 		return fmt.Errorf("replacement cadence exceeded")
 	}
 	if old := m.channels[ch.nodeID]; old != nil && old != ch {
 		slog.Info("node channel replaced", "node", ch.nodeID, "old_conn", old.connID, "new_conn", ch.connID)
+		m.auditChannelReplace(ch, old, "ok")
 		go old.closeWithReason("replaced", "superseded by newer authenticated channel")
 	}
 	m.channels[ch.nodeID] = ch
 	return nil
+}
+
+// auditChannelReplace writes the registered replacement evidence —
+// connection/instance correlation in argv, never key material.
+func (m *Manager) auditChannelReplace(ch *channel, old *channel, result string) {
+	if m.br == nil || m.q == nil {
+		return
+	}
+	oldConn, oldInst := "", ""
+	if old != nil {
+		oldConn, oldInst = old.connID, old.instance
+	}
+	argv := []string{oldConn, ch.connID, oldInst, ch.instance}
+	if err := m.br.Audit(context.Background(), broker.Op{
+		Actor:  auth.NodePrincipal(ch.nodeID),
+		Action: "node.channel_replace",
+		Target: ch.nodeID,
+		Risk:   broker.RiskControlled,
+		Argv:   argv,
+	}, result); err != nil {
+		slog.Warn("channel replace audit write failed", "node", ch.nodeID, "err", err)
+	}
 }
 
 func (m *Manager) deactivation(ch *channel) {

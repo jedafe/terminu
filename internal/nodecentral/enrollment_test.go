@@ -5,6 +5,8 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/json"
+	"github.com/jedafe/terminu/internal/broker"
 	"os"
 	"testing"
 	"time"
@@ -30,7 +32,9 @@ func testManager(t *testing.T) (*Manager, *gen.Queries) {
 		t.Fatalf("db: %v", err)
 	}
 	q := gen.New(d)
-	return New(cfg, q, d), q
+	m := New(cfg, q, d)
+	m.SetBroker(broker.New(q))
+	return m, q
 }
 
 func mintAndBuildRequest(t *testing.T, m *Manager) (*enroll.Bundle, *enroll.Request, ed25519.PrivateKey) {
@@ -150,5 +154,72 @@ func TestConsumedDifferentKeyRejected(t *testing.T) {
 	bad.KeySignature = base64.RawURLEncoding.EncodeToString(make([]byte, 64))
 	if _, err := m.ConsumeEnrollment(context.Background(), &bad); err == nil {
 		t.Fatal("different-key reuse accepted")
+	}
+}
+
+// --- channel replacement audit (§09 node.channel_replace) -------------
+
+func TestChannelReplaceAudited(t *testing.T) {
+	m, q := testManager(t)
+	first := &channel{m: m, ws: &fakeWS{}, closed: make(chan struct{}), nodeID: "n_rep", connID: "conn-old", instance: "inst-old"}
+	if err := m.activation(first); err != nil {
+		t.Fatalf("first activation: %v", err)
+	}
+	second := &channel{m: m, ws: &fakeWS{}, closed: make(chan struct{}), nodeID: "n_rep", connID: "conn-new", instance: "inst-new"}
+	if err := m.activation(second); err != nil {
+		t.Fatalf("replacement activation: %v", err)
+	}
+	rows, err := q.ListAudit(context.Background(), 20)
+	if err != nil {
+		t.Fatalf("list audit: %v", err)
+	}
+	var found bool
+	for _, r := range rows {
+		if r.Action != "node.channel_replace" {
+			continue
+		}
+		found = true
+		if r.Actor != "node:n_rep" {
+			t.Fatalf("actor = %q — explicit node principal required", r.Actor)
+		}
+		if r.Result != "ok" {
+			t.Fatalf("result = %q, want ok", r.Result)
+		}
+		var argv []string
+		if err := json.Unmarshal([]byte(r.Argv), &argv); err != nil {
+			t.Fatalf("argv not JSON: %v", err)
+		}
+		if len(argv) != 4 || argv[0] != "conn-old" || argv[1] != "conn-new" || argv[2] != "inst-old" || argv[3] != "inst-new" {
+			t.Fatalf("argv = %v — want old/new conn+instance correlation", argv)
+		}
+	}
+	if !found {
+		t.Fatal("no node.channel_replace row — replacement unaudited")
+	}
+}
+
+func TestChannelReplaceRejectionBounded(t *testing.T) {
+	m, q := testManager(t)
+	m.cfg.NodeChannelReplacePerMin = 1
+	m.channels["n_flap"] = &channel{m: m, ws: &fakeWS{}, closed: make(chan struct{}), nodeID: "n_flap", connID: "live"}
+	// first replacement consumes the within-rate slot
+	if err := m.activation(&channel{m: m, ws: &fakeWS{}, closed: make(chan struct{}), nodeID: "n_flap", connID: "c1"}); err != nil {
+		t.Fatalf("within-rate replacement: %v", err)
+	}
+	// subsequent attempts reject; only the first rejection audits per minute
+	for i := 0; i < 5; i++ {
+		if err := m.activation(&channel{m: m, ws: &fakeWS{}, closed: make(chan struct{}), nodeID: "n_flap", connID: "cx"}); err == nil {
+			t.Fatal("beyond-rate replacement must reject")
+		}
+	}
+	rows, _ := q.ListAudit(context.Background(), 50)
+	denials := 0
+	for _, r := range rows {
+		if r.Action == "node.channel_replace" && r.Result == "deny:rate_limited" {
+			denials++
+		}
+	}
+	if denials != 1 {
+		t.Fatalf("denial rows = %d, want exactly 1 — bounded cardinality against row-volume attack", denials)
 	}
 }

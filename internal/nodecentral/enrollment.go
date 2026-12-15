@@ -13,6 +13,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"github.com/jedafe/terminu/internal/auth"
+	"github.com/jedafe/terminu/internal/broker"
 	"strings"
 	"time"
 
@@ -220,6 +222,24 @@ func (m *Manager) ConsumeEnrollment(ctx context.Context, req *enroll.Request) (*
 			return nil, ErrNodeIDConflict
 		}
 		return nil, fmt.Errorf("node row: %w", err)
+	}
+	// security evidence inside the same transaction: identity creation
+	// and its audit row commit atomically — neither exists without the
+	// other (ADR-004's no-silent-privileged-mutation applied to machine
+	// evidence). The idempotent retry path above writes no second row —
+	// the evidence exists from the original consumption. Argv carries the
+	// registry-required correlation: enrollment ID, key fingerprint, TLS
+	// mode, delivery — never secret material.
+	if m.br != nil {
+		if err := m.br.AuditTx(ctx, tx, broker.Op{
+			Actor:  auth.NodePrincipal(req.NodeID),
+			Action: "node.enroll",
+			Target: req.NodeID,
+			Risk:   broker.RiskControlled,
+			Argv:   []string{req.EnrollmentID, fp, row.TlsMode, row.Delivery},
+		}, "ok"); err != nil {
+			return nil, fmt.Errorf("enrollment audit: %w", err)
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, fmt.Errorf("consume+create commit: %w", err)

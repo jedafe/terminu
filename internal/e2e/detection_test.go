@@ -148,7 +148,7 @@ func main() {
 			return false
 		}
 		for _, r := range rows {
-			if r.Action == "node_probe_license" && r.Result == "permit" && r.Target == exePath {
+			if r.Action == "node.adapter_pin_probe" && r.Result == "permit" && r.Target == exePath {
 				return true
 			}
 		}

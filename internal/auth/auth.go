@@ -224,3 +224,12 @@ func ClearCookie(w http.ResponseWriter) {
 // gate-driven probes have no HTTP request behind them. UserID 0 is no
 // user row; audit stores NULL for it.
 var SystemPrincipal = &Principal{Username: "system", Role: "admin"}
+
+// NodePrincipal is the audit actor for machine-originated node evidence —
+// enrollment exchanges and centrally licensed probe execution have no
+// operator request behind them, and "anonymous" is never acceptable for
+// security evidence (§09: explicit system/node principal, never a daemon
+// fast path). UserID 0 like the system principal — no user row exists.
+func NodePrincipal(nodeID string) *Principal {
+	return &Principal{Username: "node:" + nodeID, Role: "admin"}
+}

@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -19,25 +18,6 @@ import (
 	"github.com/jedafe/terminu/internal/node/enroll"
 	"github.com/jedafe/terminu/internal/nodecentral"
 )
-
-// nodeAudit writes the registered control-plane audit actions through the
-// broker — machine/node security evidence, never payload material.
-func (s *Server) nodeAudit(r *http.Request, action, target, result string) {
-	op := broker.Op{
-		Actor: principal(r), Action: action,
-		Target: target, Risk: broker.RiskControlled,
-	}
-	if err := s.br.Audit(r.Context(), op, result); err != nil {
-		// audit failure is loud in logs; the mutation already committed —
-		// operators must consult the trail before retrying (sshprofiles
-		// deletion precedent)
-		s.logAuditFailure(action, target, err)
-	}
-}
-
-func (s *Server) logAuditFailure(action, target string, err error) {
-	slog.Error("node audit write failed", "action", action, "target", target, "err", err)
-}
 
 // reachabilityOf derives the projection enum — never stored node truth.
 // The boot-grace rule (§15): central restart marks previously-connected
@@ -187,16 +167,29 @@ func (s *Server) revokeNode(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 409, "node_revoked", "node already revoked — revocation is irreversible")
 		return
 	}
-	if _, err := s.q.RevokeNode(r.Context(), gen.RevokeNodeParams{
-		RevokeReason: body.Reason, ID: n.ID,
-	}); err != nil {
-		writeErr(w, 500, "internal", err.Error())
+	op := broker.Op{
+		Actor: principal(r), Action: "node.revoke",
+		Target: n.ID, Risk: broker.RiskConfirmed,
+	}
+	err = s.br.Execute(r.Context(), op, func() error {
+		if _, err := s.q.RevokeNode(r.Context(), gen.RevokeNodeParams{
+			RevokeReason: body.Reason, ID: n.ID,
+		}); err != nil {
+			return err
+		}
+		if s.nodes != nil {
+			s.nodes.RevokeChannel(n.ID)
+		}
+		return nil
+	})
+	if broker.IsAuditError(err) {
+		writeAuditErr(w)
 		return
 	}
-	if s.nodes != nil {
-		s.nodes.RevokeChannel(n.ID)
+	if err != nil {
+		s.internalErr(w, err)
+		return
 	}
-	s.nodeAudit(r, "node.revoke", n.ID, "ok")
 	s.nodesEmitEvent("node.changed", n.ID)
 	writeJSON(w, 200, map[string]any{"status": "revoked"})
 }
@@ -225,11 +218,21 @@ func (s *Server) forgetNode(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 409, "node_forget_unsafe", "open operations still reference this node")
 		return
 	}
-	if err := s.q.DeleteNode(r.Context(), n.ID); err != nil {
-		writeErr(w, 500, "internal", err.Error())
+	op := broker.Op{
+		Actor: principal(r), Action: "node.forget",
+		Target: n.ID, Risk: broker.RiskControlled,
+	}
+	err = s.br.Execute(r.Context(), op, func() error {
+		return s.q.DeleteNode(r.Context(), n.ID)
+	})
+	if broker.IsAuditError(err) {
+		writeAuditErr(w)
 		return
 	}
-	s.nodeAudit(r, "node.forget", n.ID, "ok")
+	if err != nil {
+		s.internalErr(w, err)
+		return
+	}
 	writeJSON(w, 200, map[string]any{"status": "forgotten"})
 }
 
@@ -265,16 +268,29 @@ func (s *Server) createEnrollment(w http.ResponseWriter, r *http.Request) {
 	if p != nil {
 		actor = p.Username
 	}
-	bundleText, bundle, err := s.nodes.MintEnrollment(r.Context(), body.TTLSec, enroll.TLSTrust{
-		Mode:       body.TLS.Mode,
-		CAPEM:      body.TLS.CAPEM,
-		SPKISHA256: body.TLS.SPKISHA256,
-	}, actor)
+	var bundleText string
+	var bundle *enroll.Bundle
+	op := broker.Op{
+		Actor: principal(r), Action: "node.enrollment_create",
+		Target: "node-enroll", Risk: broker.RiskControlled,
+	}
+	err := s.br.Execute(r.Context(), op, func() error {
+		var merr error
+		bundleText, bundle, merr = s.nodes.MintEnrollment(r.Context(), body.TTLSec, enroll.TLSTrust{
+			Mode:       body.TLS.Mode,
+			CAPEM:      body.TLS.CAPEM,
+			SPKISHA256: body.TLS.SPKISHA256,
+		}, actor)
+		return merr
+	})
+	if broker.IsAuditError(err) {
+		writeAuditErr(w)
+		return
+	}
 	if err != nil {
 		writeErr(w, 400, "validation_failed", err.Error())
 		return
 	}
-	s.nodeAudit(r, "node.enrollment_create", bundle.EnrollmentID, "ok")
 	// the plaintext bundle is returned once here — never persisted,
 	// never audited, never logged
 	writeJSON(w, 201, map[string]any{
@@ -346,11 +362,22 @@ func (s *Server) revokeEnrollment(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 409, "node_enrollment_conflict", "a consumed enrollment is never revoked-as-delete")
 		return
 	}
-	if _, err := s.q.RevokeNodeEnrollment(r.Context(), e.ID); err != nil {
-		writeErr(w, 500, "internal", err.Error())
+	op := broker.Op{
+		Actor: principal(r), Action: "node.enrollment_revoke",
+		Target: e.ID, Risk: broker.RiskControlled,
+	}
+	err = s.br.Execute(r.Context(), op, func() error {
+		_, err := s.q.RevokeNodeEnrollment(r.Context(), e.ID)
+		return err
+	})
+	if broker.IsAuditError(err) {
+		writeAuditErr(w)
 		return
 	}
-	s.nodeAudit(r, "node.enrollment_revoke", e.ID, "ok")
+	if err != nil {
+		s.internalErr(w, err)
+		return
+	}
 	writeJSON(w, 200, map[string]any{"status": "revoked"})
 }
 
@@ -441,8 +468,8 @@ func (s *Server) machineEnroll(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, status, code, err.Error())
 		return
 	}
-	// machine/control-plane security evidence — never secret material
-	s.nodeAudit(r, "node.enroll", req.NodeID, "ok")
+	// the security-evidence audit row committed atomically inside the
+	// consumption transaction — nothing further is written here
 	// the enrollment exchange is a machine endpoint with its own wire
 	// contract — the exact flat response shape, never the operator
 	// envelope (§15)

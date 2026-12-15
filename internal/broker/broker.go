@@ -108,6 +108,18 @@ func IsAuditError(err error) bool {
 // write later fails, the started row still proves the op entered execution
 // and IsAuditError remains the loud caller-visible failure.
 func (b *Broker) Execute(ctx context.Context, op Op, fn func() error) error {
+	return b.ExecuteResult(ctx, op, func() (string, error) {
+		return "", fn()
+	})
+}
+
+// ExecuteResult is Execute with mechanics reporting the honest outcome
+// string: an empty success outcome stays "ok", but asynchronous dispatches
+// must not flatten queued intent into the same spelling as completed
+// dispatch — the node terminate path reports `queued:<op_id>` so the audit
+// outcome row can never be read as process termination (§15). Failure
+// outcomes remain "error" regardless; the custom string is success-only.
+func (b *Broker) ExecuteResult(ctx context.Context, op Op, fn func() (string, error)) error {
 	if err := b.Check(op); err != nil {
 		return err
 	}
@@ -124,6 +136,7 @@ func (b *Broker) Execute(ctx context.Context, op Op, fn func() error) error {
 	// A panic in mechanics is still an executed privileged op: write its
 	// outcome before re-panicking rather than leaving only the intent row.
 	var runErr error
+	var outcome string
 	var panicValue any
 	panicked := true
 	func() {
@@ -132,9 +145,12 @@ func (b *Broker) Execute(ctx context.Context, op Op, fn func() error) error {
 				panicked = false
 			}
 		}()
-		runErr = fn()
+		outcome, runErr = fn()
 	}()
-	res := "ok"
+	res := outcome
+	if res == "" {
+		res = "ok"
+	}
 	if runErr != nil || panicked {
 		res = "error"
 	}
@@ -147,12 +163,27 @@ func (b *Broker) Execute(ctx context.Context, op Op, fn func() error) error {
 	return runErr
 }
 
+// AuditTx is the Audit row write inside a caller-owned transaction — for
+// mutations whose security evidence must commit atomically with the state
+// change itself (the enrollment consumption: the evidence of identity
+// creation must not exist without the identity nor vice versa). Same row
+// shape, same redaction — never a forked audit format.
+func (b *Broker) AuditTx(ctx context.Context, tx *sql.Tx, op Op, result string) error {
+	return b.auditWith(b.q.WithTx(tx), ctx, op, result)
+}
+
 // Audit appends the op + result — write failure fails the op (no silent
-// privileged actions, ADR-004).
+// privileged actions, ADR-004). The TEXT column carries a canonical JSON
+// array — space-joining would destroy the very argument boundaries literal
+// audit is meant to prove; clients/tests parse the JSON while older rows
+// remain plain text.
 func (b *Broker) Audit(ctx context.Context, op Op, result string) error {
-	// The TEXT column carries a canonical JSON array. Space-joining would
-	// destroy the very argument boundaries literal audit is meant to prove;
-	// clients/tests can parse the JSON while older rows remain plain text.
+	return b.auditWith(b.q, ctx, op, result)
+}
+
+// auditWith is the single row-shape writer — every audit row in the
+// system lands here whether standalone or tx-scoped.
+func (b *Broker) auditWith(q *gen.Queries, ctx context.Context, op Op, result string) error {
 	argvBytes, _ := json.Marshal(redactArgv(op.Argv))
 	argv := string(argvBytes)
 	var uid sql.NullInt64
@@ -165,7 +196,7 @@ func (b *Broker) Audit(ctx context.Context, op Op, result string) error {
 			uid = sql.NullInt64{Int64: op.Actor.UserID, Valid: true}
 		}
 	}
-	return b.q.WriteAudit(ctx, gen.WriteAuditParams{
+	return q.WriteAudit(ctx, gen.WriteAuditParams{
 		Actor: actor, ActorID: uid,
 		Action: op.Action, Target: op.Target, Argv: argv, Result: result,
 	})

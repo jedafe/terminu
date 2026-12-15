@@ -72,7 +72,14 @@ func newSSHRig(t *testing.T) *sshTestRig {
 	bus := session.NewEventBus()
 	trust := conn.NewTrustStore(filepath.Join(dir, "known_hosts"))
 	mgr := conn.NewManager(store, trust, conn.Config{
-		ConnectTimeout: 3 * time.Second, Keepalive: 200 * time.Millisecond,
+		ConnectTimeout: 3 * time.Second,
+		// 2s keepalive — the probe timeout derives at cadence/2 (1s here,
+		// floored at 100ms). 200ms/100ms makes a routine goroutine
+		// scheduling stall under full-suite parallel load fatal to the
+		// connection, which is a test-environment artifact: no real
+		// deployment runs anywhere near the production 30s default.
+		// Nothing under test asserts keepalive timing itself.
+		Keepalive: 2 * time.Second,
 	}, func(profileID string, state conn.ConnState, reason string) {
 		bus.Pub(session.Event{
 			Type: "ssh.connection", ProfileID: profileID,

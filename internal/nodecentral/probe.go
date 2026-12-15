@@ -12,6 +12,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/jedafe/terminu/internal/auth"
+	"github.com/jedafe/terminu/internal/broker"
 	"log/slog"
 	"path"
 
@@ -152,18 +154,31 @@ func (m *Manager) auditProbe(ctx context.Context, nodeID string, f *ncontrol.Pro
 	if m.q == nil {
 		return
 	}
-	argv, _ := json.Marshal(f.ArgvShape)
 	result := "permit"
 	if !permit {
 		result = "deny:" + reason
 	}
-	if err := m.q.WriteAudit(ctx, gen.WriteAuditParams{
-		Actor:  "node:" + nodeID,
-		Action: "node_probe_license",
-		Target: f.Executable,
-		Argv:   string(argv),
-		Result: result,
-	}); err != nil {
+	write := func() error {
+		if m.br != nil {
+			return m.br.Audit(ctx, broker.Op{
+				Actor:  auth.NodePrincipal(nodeID),
+				Action: "node.adapter_pin_probe",
+				Target: f.Executable,
+				Risk:   broker.RiskControlled,
+				Argv:   append([]string(nil), f.ArgvShape...),
+			}, result)
+		}
+		// broker-unwired unit harnesses — direct row, same shape
+		argv, _ := json.Marshal(f.ArgvShape)
+		return m.q.WriteAudit(ctx, gen.WriteAuditParams{
+			Actor:  "node:" + nodeID,
+			Action: "node.adapter_pin_probe",
+			Target: f.Executable,
+			Argv:   string(argv),
+			Result: result,
+		})
+	}
+	if err := write(); err != nil {
 		slog.Warn("probe license audit write failed", "node", nodeID, "err", err)
 	}
 }
