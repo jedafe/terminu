@@ -22,6 +22,7 @@ import (
 	"github.com/jedafe/terminu/internal/db/gen"
 	"github.com/jedafe/terminu/internal/domain"
 	"github.com/jedafe/terminu/internal/nodecentral"
+	"github.com/jedafe/terminu/internal/nodedist"
 	"github.com/jedafe/terminu/internal/registry"
 	"github.com/jedafe/terminu/internal/secrets"
 	"github.com/jedafe/terminu/internal/session"
@@ -29,6 +30,7 @@ import (
 
 type Server struct {
 	cfg  *config.Config
+	dist *nodedist.Store
 	q    *gen.Queries
 	auth *auth.Service
 	br   *broker.Broker
@@ -84,6 +86,12 @@ func New(cfg *config.Config, q *gen.Queries, a *auth.Service, b *broker.Broker, 
 	s := &Server{cfg: cfg, q: q, auth: a, br: b, mgr: m, bus: bus, reg: reg, mux: http.NewServeMux(),
 		throttle: loginThrottle{fails: map[string][]time.Time{}}, probeAt: map[string]time.Time{},
 		startedAt: time.Now()}
+	// artifact distribution is best-effort at construction: a malformed
+	// distribution base URL degrades assisted operations honestly rather
+	// than refusing central boot — the endpoints report unavailability
+	if dist, err := nodedist.New(cfg.NodeDistDir, cfg.NodeDistBaseURL, cfg.NodeDistMaxArtifacts); err == nil {
+		s.dist = dist
+	}
 	// §04: slash detection rides gate events — a rendered /-menu lands
 	// in the store without waiting for a context fetch.
 	m.SetSlashDetect(s.slashDetect)
@@ -313,6 +321,7 @@ func (s *Server) routes() {
 
 	// nodes — operator surface (catalog: static segments before {id})
 	s.mux.HandleFunc("GET /api/nodes", s.requireAuth(s.listNodes))
+	s.mux.HandleFunc("GET /api/nodes/artifacts", s.requireAuth(s.listNodeArtifacts))
 	s.mux.HandleFunc("POST /api/nodes/enrollments", s.requireAuth(s.createEnrollment))
 	s.mux.HandleFunc("GET /api/nodes/enrollments", s.requireAuth(s.listEnrollments))
 	s.mux.HandleFunc("GET /api/nodes/enrollments/{id}", s.requireAuth(s.getEnrollment))

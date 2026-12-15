@@ -59,6 +59,11 @@ func main() {
 			fmt.Fprintf(os.Stderr, "terminu-node run: %v\n", err)
 			os.Exit(1)
 		}
+	case "build-facts":
+		// internal release-pipeline invocation — never operator surface:
+		// the digest manifest's protocol ranges must come from the exact
+		// binary being distributed, not a duplicated constant
+		runBuildFacts()
 	case "service":
 		if err := runService(os.Args[2:]); err != nil {
 			fmt.Fprintf(os.Stderr, "terminu-node service: %v\n", err)

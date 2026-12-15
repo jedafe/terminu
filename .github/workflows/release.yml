@@ -29,6 +29,10 @@ jobs:
             version="$GITHUB_REF_NAME"
           fi
           echo "TERMINU_VERSION=$version" >> "$GITHUB_ENV"
+      - name: build node companion artifacts + digest manifest
+        # ordering is load-bearing: node artifacts are hashed BEFORE the
+        # central build so the embedded manifest can serve their trust
+        run: scripts/release/build-node-artifacts.sh dist
       - name: build single-binary artifact
         run: scripts/release/build-binary.sh dist/terminu-server-linux-amd64
       - name: build budget harness
@@ -54,10 +58,11 @@ jobs:
           path: |
             dist/terminu-server-linux-amd64
             dist/terminu-server-linux-amd64.sha256
+            dist/terminu-node-linux-*
           retention-days: 14
       - name: rehearse publish commands without network
         run: |
-          scripts/release/publish-binary.sh "$GITHUB_REF_NAME" dist/terminu-server-linux-amd64 dist/terminu-server-linux-amd64.sha256 --dry-run
+          scripts/release/publish-binary.sh "$GITHUB_REF_NAME" dist/terminu-server-linux-amd64 dist/terminu-server-linux-amd64.sha256 dist/terminu-node-linux-amd64 dist/terminu-node-linux-amd64.sha256 dist/terminu-node-linux-arm64 dist/terminu-node-linux-arm64.sha256 --dry-run
           scripts/release/publish-container.sh terminu:release "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" --dry-run
       - name: publish OCI image
         if: startsWith(github.ref, 'refs/tags/')
@@ -69,4 +74,4 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: scripts/release/publish-binary.sh "$GITHUB_REF_NAME" dist/terminu-server-linux-amd64 dist/terminu-server-linux-amd64.sha256
+        run: scripts/release/publish-binary.sh "$GITHUB_REF_NAME" dist/terminu-server-linux-amd64 dist/terminu-server-linux-amd64.sha256 dist/terminu-node-linux-amd64 dist/terminu-node-linux-amd64.sha256 dist/terminu-node-linux-arm64 dist/terminu-node-linux-arm64.sha256

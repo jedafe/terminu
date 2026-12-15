@@ -50,14 +50,28 @@ func nodeListProjection(s *Server, n gen.Node) map[string]any {
 		name = n.Hostname
 	}
 	out := map[string]any{
-		"id":              n.ID,
-		"display_name":    name,
-		"hostname":        n.Hostname,
-		"os_user":         n.OsUser,
-		"key_fingerprint": n.KeyFingerprint,
-		"key_version":     n.KeyVersion,
-		"reachability":    s.reachabilityOf(n),
-		"enrolled_at":     n.EnrolledAt,
+		"id":               n.ID,
+		"display_name":     name,
+		"hostname":         n.Hostname,
+		"os_user":          n.OsUser,
+		"key_fingerprint":  n.KeyFingerprint,
+		"key_version":      n.KeyVersion,
+		"reachability":     s.reachabilityOf(n),
+		"enrolled_at":      n.EnrolledAt,
+		"build_version":    n.BuildVersion,
+		"goos":             n.Goos,
+		"goarch":           n.Goarch,
+		"install_mode":     n.InstallMode,
+		"control_protocol": map[string]any{"min": n.ControlProtoMin, "max": n.ControlProtoMax},
+		"host_protocol":    map[string]any{"min": n.HostProtoMin, "max": n.HostProtoMax},
+	}
+	if n.PendingKeyVersion.Valid {
+		// rotation truth is list-visible: an in-flight rotation is
+		// security-relevant operator state, not detail-endpoint trivia
+		out["pending_key"] = map[string]any{
+			"version":     n.PendingKeyVersion.Int64,
+			"fingerprint": n.PendingKeyFingerprint.String,
+		}
 	}
 	if n.LastSeenAt.Valid {
 		out["last_seen_at"] = n.LastSeenAt.String
@@ -495,4 +509,26 @@ func enrollmentErrorMapping(err error) (int, string) {
 	default:
 		return 400, "validation_failed"
 	}
+}
+
+// listNodeArtifacts projects trusted artifact metadata for manual/
+// assisted install UX — digests and protocol ranges, never bytes; the
+// unavailability of distribution is honest degradation, not a fake list.
+func (s *Server) listNodeArtifacts(w http.ResponseWriter, r *http.Request) {
+	if s.dist == nil {
+		writeJSON(w, 200, map[string]any{
+			"artifacts": []any{}, "available": false,
+			"degraded": []string{"artifact distribution unavailable: distribution base URL misconfigured"},
+		})
+		return
+	}
+	artifacts, degraded, err := s.dist.ListArtifacts()
+	if err != nil {
+		writeErr(w, 500, "internal", err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{
+		"artifacts": artifacts, "available": len(artifacts) > 0,
+		"degraded": degraded,
+	})
 }
