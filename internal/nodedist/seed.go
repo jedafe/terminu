@@ -1,6 +1,8 @@
 package nodedist
 
 import (
+	"syscall"
+
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -42,6 +44,14 @@ func VerifyDirOwnership(dir string) error {
 	}
 	if st.Mode().Perm()&0077 != 0 {
 		return fmt.Errorf("distribution directory is group/world-accessible (mode %o) — write access here is the operator-provisioned trust root; tighten ownership/mode or the directory is not trusted", st.Mode().Perm())
+	}
+	// ownership is verified, not assumed — a foreign-owned directory at
+	// permissive-for-its-owner modes must never be a trust root even
+	// where permission bits happen to admit the daemon
+	if stat, ok := st.Sys().(*syscall.Stat_t); ok {
+		if int(stat.Uid) != os.Getuid() && int(stat.Uid) != 0 {
+			return fmt.Errorf("distribution directory owned by uid %d, not the daemon user — write access here is the operator-provisioned trust root", stat.Uid)
+		}
 	}
 	return nil
 }

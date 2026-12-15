@@ -1041,16 +1041,18 @@ func (q *Queries) UpdateSessionInputEvidence(ctx context.Context, arg UpdateSess
 }
 
 const updateSessionInputHighwater = `-- name: UpdateSessionInputHighwater :exec
-UPDATE sessions SET input_highwater = ? WHERE id = ?
+UPDATE sessions SET input_highwater = MAX(COALESCE(input_highwater, 0), ?1) WHERE id = ?2
 `
 
 type UpdateSessionInputHighwaterParams struct {
-	InputHighwater int64  `json:"input_highwater"`
-	ID             string `json:"id"`
+	InputHighwater interface{} `json:"input_highwater"`
+	ID             string      `json:"id"`
 }
 
 // Per-frame send truth - positions are uncertainty metadata only, never
 // input payload bytes.
+// Max-semantics: ordering inversion between concurrent forwards must never
+// regress the durable position truth.
 func (q *Queries) UpdateSessionInputHighwater(ctx context.Context, arg UpdateSessionInputHighwaterParams) error {
 	_, err := q.db.ExecContext(ctx, updateSessionInputHighwater, arg.InputHighwater, arg.ID)
 	return err

@@ -32,6 +32,15 @@ func (m *Manager) ForwardInput(sessionID string, payload []byte) InputOutcome {
 	if mir == nil {
 		return InputOffline
 	}
+	// the full forward is one critical section per mirror: assignment
+	// order must equal write order exactly, because the node rejects
+	// holes and out-of-order positions inside an epoch as protocol
+	// errors — concurrent tabs forwarding to one session otherwise
+	// invert write order or rewind positions other goroutines already
+	// consumed, both channel-fatal. Keystroke-rate serialization here is
+	// cheap; correctness is not negotiable.
+	mir.inputFwdMu.Lock()
+	defer mir.inputFwdMu.Unlock()
 	if !mir.inputWindowOpen(m.cfg.NodeInputWindowFrames) {
 		return InputWindowFull
 	}
@@ -42,20 +51,29 @@ func (m *Manager) ForwardInput(sessionID string, payload []byte) InputOutcome {
 		}
 		return InputNoEpoch
 	}
-	ch := m.onlineChannel(mir.NodeID)
-	if ch == nil {
-		// rewind the position — unsent input never consumes seq truth
+	fail := func() InputOutcome {
+		// rewind is safe exactly because the critical section excludes
+		// interleaving — no other goroutine can have consumed positions
+		mir.inputUnsent()
 		mir.rewindInputSeq()
 		return InputOffline
+	}
+	// in-flight accounting precedes the write inside the section — an
+	// ack can never arrive before the frame exists, so increment-first
+	// makes the window arithmetic exact rather than racy
+	mir.inputSent()
+	ch := m.onlineChannel(mir.NodeID)
+	if ch == nil {
+		return fail()
 	}
 	// high-water durability precedes the write: a crash after the frame
 	// left but before persistence must not undercount positions the node
 	// may have received — overcounting degrades to honest uncertainty,
-	// undercounting would lie
+	// undercounting would lie. The update itself is max-semantics, so
+	// even persistence reordering can never regress the durable truth.
 	if err := m.q.UpdateSessionInputHighwater(context.Background(),
 		gen.UpdateSessionInputHighwaterParams{InputHighwater: int64(seq), ID: sessionID}); err != nil {
-		mir.rewindInputSeq()
-		return InputOffline
+		return fail()
 	}
 	hdr := &ncontrol.BinaryHeader{
 		V: 1, Type: ncontrol.BInput,
@@ -64,10 +82,8 @@ func (m *Manager) ForwardInput(sessionID string, payload []byte) InputOutcome {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := ch.writeInput(ctx, hdr, payload); err != nil {
-		mir.rewindInputSeq()
-		return InputOffline
+		return fail()
 	}
-	mir.inputSent()
 	return InputSent
 }
 

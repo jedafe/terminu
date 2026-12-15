@@ -8,7 +8,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"log/slog"
 
 	"github.com/jedafe/terminu/internal/auth"
 	"github.com/jedafe/terminu/internal/broker"
@@ -111,11 +110,23 @@ func (m *Manager) handleRotateKeyResponse(ctx context.Context, ch *channel, f *n
 	if err != nil || !ncontrol.VerifySignature(newPub, transcript, newSig) {
 		return fmt.Errorf("new-key rotation signature invalid — possession unproven")
 	}
-	// both possession proofs verified — record pending material atomically
-	// with the verification boundary, then audit exactly that verification
+	// both possession proofs verified — the verification transition and
+	// its audit row commit in ONE transaction, exactly the enrollment
+	// discipline: a privileged security transition must never exist
+	// without its evidence nor the reverse. Best-effort audit after the
+	// fact would let unaudited rotations through on write failure.
 	fp := fingerprint(newPub)
 	if node.PendingKeyState == "requested" {
-		verified, err := m.q.VerifyNodeRotation(ctx, gen.VerifyNodeRotationParams{
+		if m.db == nil {
+			return fmt.Errorf("nodecentral: raw db handle not wired")
+		}
+		tx, err := m.db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = tx.Rollback() }()
+		tq := gen.New(m.db).WithTx(tx)
+		verified, err := tq.VerifyNodeRotation(ctx, gen.VerifyNodeRotationParams{
 			PendingPublicKey:      sql.NullString{String: f.NewPublicKey, Valid: true},
 			PendingKeyFingerprint: sql.NullString{String: fp, Valid: true},
 			ID:                    node.ID,
@@ -125,15 +136,18 @@ func (m *Manager) handleRotateKeyResponse(ctx context.Context, ch *channel, f *n
 			return fmt.Errorf("rotation verification commit failed")
 		}
 		if m.br != nil {
-			if err := m.br.Audit(context.Background(), broker.Op{
+			if err := m.br.AuditTx(ctx, tx, broker.Op{
 				Actor:  auth.NodePrincipal(node.ID),
 				Action: "node.key_rotate",
 				Target: node.ID,
 				Risk:   broker.RiskControlled,
 				Argv:   []string{"verify", fmt.Sprintf("version=%d", f.NewKeyVersion), "fingerprint=" + fp},
 			}, "ok"); err != nil {
-				slog.Warn("rotation verification audit write failed", "node", node.ID, "err", err)
+				return fmt.Errorf("rotation verification audit: %w — the transition rolls back rather than exist unaudited", err)
 			}
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("rotation verification commit: %w", err)
 		}
 	}
 	// the durable point of no return — commit marks BEFORE transmitting,

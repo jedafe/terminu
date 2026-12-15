@@ -110,6 +110,11 @@ func (s *Store) Acquire(ctx context.Context, name, release string) (*Acquired, e
 	if VerifyDirOwnership(s.Dir) != nil {
 		return nil, ErrDistUntrusted
 	}
+	// download, verification, and index mutation are one serialized
+	// region — the index is the eviction truth and last-writer-wins
+	// corruption is a leak, never acceptable bookkeeping drift
+	s.downloadMu.Lock()
+	defer s.downloadMu.Unlock()
 	if err := s.download(ctx, *trusted); err != nil {
 		return nil, err
 	}

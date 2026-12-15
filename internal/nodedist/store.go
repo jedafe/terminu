@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 )
 
 // Store is the central artifact-distribution surface.
@@ -20,6 +21,12 @@ type Store struct {
 	// TLSConfig is test-only injection — production pins nothing here
 	// because distribution trust is the digest hierarchy, not transport.
 	TLSConfig *tls.Config
+
+	// downloadMu serializes download+index mutation: concurrent
+	// acquisitions for different releases otherwise last-writer-win the
+	// index, and a lost entry is never evicted — it reads as operator-
+	// provisioned forever, a slow unbounded leak.
+	downloadMu sync.Mutex
 }
 
 var (

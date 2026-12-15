@@ -6,12 +6,9 @@ package nodecentral
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
-	"errors"
 	"fmt"
 	"log/slog"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/jedafe/terminu/internal/db/gen"
@@ -661,7 +658,3 @@ func (m *Manager) DropMirror(sessionID string) {
 	}
 	m.mirrorsMu.Unlock()
 }
-
-var errJSON = json.Marshal
-var _ = errors.Is
-var _ = strings.HasPrefix

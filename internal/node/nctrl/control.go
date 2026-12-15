@@ -77,6 +77,11 @@ type Control struct {
 	// no new host launches; the survivor dials in
 	adoptingRestart bool
 
+	// journal is the bounded metadata-only diagnostic journal — nil when
+	// the open failed, because journal failure must never block control
+	// truth (§15). Writes are best-effort single lines.
+	journalWriter *journal.Writer
+
 	// launchHostFn is the host-launch seam — production execs the same
 	// binary detached; tests substitute an in-process host through the
 	// same rendezvous, keeping the IPC path genuinely exercised
@@ -199,6 +204,16 @@ func New(cfg nodecfg.Config, store *binding.Store, central *binding.Central, key
 		detStop:         make(chan struct{}),
 		probes:          newProbeState(),
 	}
+	// the diagnostic journal opens at construction — bounded, rotating,
+	// metadata-only. Open failure degrades to journalless operation with
+	// the fact in the operator log, never a control-truth blocker.
+	if jw, err := journal.Open(journalPath(cfg, "control"), "control", cfg.JournalMaxKB, cfg.JournalMaxFiles); err != nil {
+		log.Warn("diagnostic journal unavailable — control continues without it", "err", err)
+	} else {
+		c.journalWriter = jw
+	}
+	c.jlog("control_start generation=%s instance=%s boot_id=%s", c.generation, c.instance, c.bootID)
+
 	// restart adoption: a persisted pairing for the SAME generation means
 	// a surviving host may be retrying its rendezvous — reuse the exact
 	// instance identity so the rendezvous name matches what it dials
@@ -367,6 +382,9 @@ func (c *Control) Run(ctx context.Context) error {
 	}
 	if !c.hostAdopted() {
 		c.log.Warn("host adoption grace expired — central connection proceeds with degraded truth")
+		c.jlog("host_adoption_grace_expired instance=%s", c.instance)
+	} else {
+		c.jlog("host_adopted instance=%s", c.instance)
 	}
 
 	return c.machineLoop(ctx)
@@ -391,13 +409,16 @@ func (c *Control) launchHost(ctx context.Context) error {
 		// rendezvous we now own — launching a second copy would fork the
 		// generation into competing instances
 		c.log.Info("awaiting surviving host adoption", "instance", c.instance)
+		c.jlog("host_adoption_await instance=%s", c.instance)
 		return nil
 	}
 	if err := c.savePairing(); err != nil {
 		return fmt.Errorf("pairing persistence before launch: %w", err)
 	}
 	if c.launchHostFn != nil {
-		return c.launchHostFn(ctx, c.generation, c.instance, c.rendAddr)
+		err := c.launchHostFn(ctx, c.generation, c.instance, c.rendAddr)
+		c.jlog("host_launch generation=%s instance=%s err=%v", c.generation, c.instance, err != nil)
+		return err
 	}
 	exe, err := os.Executable()
 	if err != nil {
@@ -430,6 +451,7 @@ func (c *Control) launchHost(ctx context.Context) error {
 	go func() {
 		_ = cmd.Wait()
 		c.log.Warn("pty-host exited", "generation", c.generation)
+		c.jlog("host_exited generation=%s instance=%s", c.generation, c.instance)
 		c.hostDied()
 	}()
 	return nil
@@ -474,4 +496,19 @@ func journalPath(cfg nodecfg.Config, plane string) string {
 	return filepath.Join(cfg.StateDir, "journals", plane)
 }
 
-var _ = journal.Open
+// jlog appends one bounded metadata line — event name plus key=value
+// facts, never payloads, secrets, or argv/env values. Best-effort per
+// spec: journal write failure is itself degradation evidence in the
+// operator log once, never a control-truth blocker.
+func (c *Control) jlog(format string, args ...any) {
+	if c.journalWriter == nil {
+		return
+	}
+	line := time.Now().UTC().Format(time.RFC3339) + " " + fmt.Sprintf(format, args...) + "\n"
+	if len(line) > 512 {
+		line = line[:512] + "\n" // hard line bound — metadata stays metadata
+	}
+	if _, err := c.journalWriter.Write([]byte(line)); err != nil {
+		c.log.Warn("diagnostic journal write failed", "err", err)
+	}
+}

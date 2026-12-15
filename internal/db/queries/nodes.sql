@@ -238,4 +238,6 @@ WHERE id = ?;
 -- name: UpdateSessionInputHighwater :exec
 -- Per-frame send truth - positions are uncertainty metadata only, never
 -- input payload bytes.
-UPDATE sessions SET input_highwater = ? WHERE id = ?;
+-- Max-semantics: ordering inversion between concurrent forwards must never
+-- regress the durable position truth.
+UPDATE sessions SET input_highwater = MAX(COALESCE(input_highwater, 0), sqlc.arg(input_highwater)) WHERE id = sqlc.arg(id);

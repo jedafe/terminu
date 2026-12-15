@@ -335,22 +335,41 @@ func (ch *channel) handshake(ctx context.Context) error {
 	// already excluded every other path.
 	keyVersion := int(node.KeyVersion)
 	if pendingAuth {
-		promoted, err := m.q.PromoteNodeKey(ctx, node.ID)
+		// promotion and its audit commit in one transaction — the same
+		// discipline as verification: a privileged security transition
+		// never exists without its evidence
+		if m.db == nil {
+			ch.closeClass = reasonProtocol
+			return fmt.Errorf("nodecentral: raw db handle not wired")
+		}
+		tx, err := m.db.BeginTx(ctx, nil)
+		if err != nil {
+			ch.closeClass = reasonProtocol
+			return err
+		}
+		promoted, err := gen.New(m.db).WithTx(tx).PromoteNodeKey(ctx, node.ID)
 		if err != nil || promoted == 0 {
+			_ = tx.Rollback()
 			ch.closeClass = reasonProtocol
 			return fmt.Errorf("rotation promotion commit failed — never claiming completion")
 		}
 		keyVersion = int(node.PendingKeyVersion.Int64)
 		if m.br != nil {
-			if err := m.br.Audit(context.Background(), broker.Op{
+			if err := m.br.AuditTx(ctx, tx, broker.Op{
 				Actor:  auth.NodePrincipal(node.ID),
 				Action: "node.key_rotate",
 				Target: node.ID,
 				Risk:   broker.RiskControlled,
 				Argv:   []string{"promote", fmt.Sprintf("version=%d", keyVersion)},
 			}, "ok"); err != nil {
-				slog.Warn("rotation promotion audit write failed", "node", node.ID, "err", err)
+				_ = tx.Rollback()
+				ch.closeClass = reasonProtocol
+				return fmt.Errorf("rotation promotion audit: %w — the transition rolls back rather than exist unaudited", err)
 			}
+		}
+		if err := tx.Commit(); err != nil {
+			ch.closeClass = reasonProtocol
+			return fmt.Errorf("rotation promotion commit: %w", err)
 		}
 		ch.rotationPromoted = true
 	}

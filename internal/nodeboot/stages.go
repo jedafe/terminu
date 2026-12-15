@@ -235,9 +235,14 @@ func (o *Orchestrator) stagePreflight(ctx context.Context, st *opState, c connHa
 		}
 	}
 	// systemd user manager presence — without it no persistent service
-	// exists at all and bootstrap cannot proceed under any override
-	out, err := capture(ctx, c, "systemctl", "--user", "is-system-running")
-	if err != nil && out == "" {
+	// exists at all and bootstrap cannot proceed under any override.
+	// Presence is reachability, never health: is-system-running exits
+	// nonzero for degraded state, capture discards stdout on nonzero
+	// exit, and a degraded manager (any failed user unit — common on
+	// real systems) would otherwise be indistinguishable from absence
+	// and fail with a false diagnosis. list-units exits zero whenever
+	// the manager is reachable regardless of system state.
+	if _, err := capture(ctx, c, "systemctl", "--user", "list-units", "--no-legend", "--plain"); err != nil {
 		return fmt.Errorf("no systemd user manager on the endpoint — assisted bootstrap requires user-level systemd; manual enrollment remains available")
 	}
 	// lingering decides logout survival; absence fails honestly unless the

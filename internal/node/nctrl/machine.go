@@ -46,9 +46,11 @@ func (c *Control) machineLoop(ctx context.Context) error {
 		if err != nil {
 			if errors.Is(err, errRevoked) {
 				c.log.Error("node revoked by central — trust ended, not retrying", "err", err)
+				c.jlog("central_revoked err=%v", err)
 				return err
 			}
 			c.log.Info("machine channel ended", "err", err)
+			c.jlog("central_channel_end err=%v", err)
 		}
 		select {
 		case <-ctx.Done():
@@ -131,6 +133,7 @@ func (c *Control) serveMachine(ctx context.Context) error {
 	}
 	defer ch.WS.Close(websocket.StatusNormalClosure, "incarnation ending")
 	ch.WS.SetReadLimit(int64(c.cfg.ControlMaxFrameKB) * 1024)
+	c.jlog("central_connected key_version=%d", ch.ReadyKeyVersion)
 
 	// promotion confirmation: central's current-version report is the
 	// only evidence that lets the retired key leave the durable file

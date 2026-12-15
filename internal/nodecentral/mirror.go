@@ -163,6 +163,14 @@ type Mirror struct {
 	inputAcked    uint64
 	inputInFlight int
 
+	// inputFwdMu serializes one full forward operation — position
+	// assignment, highwater persistence, and the frame write are a single
+	// critical section. The node rejects holes/out-of-order positions
+	// inside an epoch as protocol errors, so assignment order must equal
+	// write order exactly; concurrent tabs forwarding to one session
+	// otherwise invert write order and kill the channel.
+	inputFwdMu sync.Mutex
+
 	clients map[*Client]struct{}
 
 	// terminal truth
@@ -548,6 +556,17 @@ func (m *Mirror) rewindInputSeq() {
 func (m *Mirror) inputSent() {
 	m.mu.Lock()
 	m.inputInFlight++
+	m.mu.Unlock()
+}
+
+// inputUnsent reverses the accounting for a frame that never left —
+// valid exactly because the forwarding critical section excludes
+// interleaving acks for positions that were never written.
+func (m *Mirror) inputUnsent() {
+	m.mu.Lock()
+	if m.inputInFlight > 0 {
+		m.inputInFlight--
+	}
 	m.mu.Unlock()
 }
 
