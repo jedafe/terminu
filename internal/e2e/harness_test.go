@@ -233,7 +233,14 @@ func startNode(t *testing.T, bundleText string) *nodeRig {
 
 	// real enrollment exchange — key staging, transcript signature,
 	// atomic commit; nothing mocked
-	_, priv, err := store.StageEnrollmentKey()
+	_, priv, err := store.StageEnrollmentKey(binding.EnrollmentCandidate{
+		EnrollmentID: bundle.EnrollmentID,
+		NodeID:       bundle.NodeID,
+		CentralURL:   bundle.CentralURL,
+		TLSMode:      bundle.TLS.Mode,
+		TLSCAPEM:     bundle.TLS.CAPEM,
+		TLSSPKI:      bundle.TLS.SPKISHA256,
+	})
 	if err != nil {
 		t.Fatalf("stage key: %v", err)
 	}

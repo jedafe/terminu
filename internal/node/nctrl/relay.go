@@ -406,7 +406,7 @@ func (c *Control) sendMachineInventory(ctx context.Context, mconn *mc) error {
 		Part:        0,
 		Last:        true,
 		BootID:      c.bootID,
-		InstallMode: "manual",
+		InstallMode: detectInstallMode(),
 		ControlBuild: ncontrol.Build{
 			Version: version(), GOOS: runtime.GOOS, GOARCH: runtime.GOARCH,
 		},

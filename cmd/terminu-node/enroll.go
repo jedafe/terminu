@@ -5,6 +5,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
@@ -12,7 +13,10 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"strings"
 	"time"
+
+	"golang.org/x/term"
 
 	"github.com/jedafe/terminu/internal/node/binding"
 	"github.com/jedafe/terminu/internal/node/buildinfo"
@@ -24,10 +28,63 @@ import (
 	"runtime"
 )
 
-// runEnroll performs the manual enrollment path: parse the bundle
-// strictly, stage the key durably before the network exchange, sign the
-// exact transcript, and write the binding only after central answers.
-func runEnroll(bundleText string) error {
+// runEnroll performs the manual enrollment path: read the bundle from a
+// file or echo-disabled stdin — never a positional argument, because
+// command lines are visible in process tables and shell history — parse
+// it strictly, stage the key durably before the network exchange, sign
+// the exact transcript, and write the binding only after central answers.
+func runEnroll(args []string) error {
+	var bundleFile string
+	var bundleStdin, reEnroll bool
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--bundle-file":
+			if i+1 >= len(args) {
+				return fmt.Errorf("--bundle-file requires a path")
+			}
+			i++
+			bundleFile = args[i]
+		case "--bundle-stdin":
+			bundleStdin = true
+		case "--re-enroll":
+			reEnroll = true
+		default:
+			return fmt.Errorf("unknown enroll flag %q — the bundle never rides the command line; use --bundle-file or --bundle-stdin", args[i])
+		}
+	}
+	if (bundleFile == "") == !bundleStdin {
+		return fmt.Errorf("exactly one of --bundle-file <path> or --bundle-stdin is required")
+	}
+	var bundleText string
+	if bundleFile != "" {
+		buf, err := os.ReadFile(bundleFile)
+		if err != nil {
+			return fmt.Errorf("bundle file: %w", err)
+		}
+		bundleText = strings.TrimSpace(string(buf))
+	} else {
+		in := os.Stdin
+		if term.IsTerminal(int(in.Fd())) {
+			// echo disabled — the bundle is a possession secret; it must
+			// not persist in visible terminal scrollback. ReadPassword
+			// manipulates termios for exactly this: canonical line input
+			// with ECHO cleared, restored on return.
+			fmt.Fprintln(os.Stderr, "paste enrollment bundle, then Enter (echo disabled):")
+			buf, err := term.ReadPassword(int(in.Fd()))
+			fmt.Fprintln(os.Stderr)
+			if err != nil {
+				return fmt.Errorf("bundle read: %w", err)
+			}
+			bundleText = strings.TrimSpace(string(buf))
+		} else {
+			reader := bufio.NewReader(in)
+			line, err := reader.ReadString('\n')
+			if err != nil && line == "" {
+				return fmt.Errorf("bundle read: %w", err)
+			}
+			bundleText = strings.TrimSpace(line)
+		}
+	}
 	cfg, err := nodecfg.Load()
 	if err != nil {
 		return err
@@ -51,11 +108,18 @@ func runEnroll(bundleText string) error {
 	if err != nil {
 		return err
 	}
-	if existing != nil {
-		return fmt.Errorf("already enrolled to node %s — purge the binding before re-enrolling", existing.NodeID)
+	if existing != nil && !reEnroll {
+		return fmt.Errorf("already enrolled as node %s — re-enrollment is an explicit identity replacement requiring --re-enroll", existing.NodeID)
 	}
 
-	keys, priv, err := store.StageEnrollmentKey()
+	keys, priv, err := store.StageEnrollmentKey(binding.EnrollmentCandidate{
+		EnrollmentID: bundle.EnrollmentID,
+		NodeID:       bundle.NodeID,
+		CentralURL:   bundle.CentralURL,
+		TLSMode:      bundle.TLS.Mode,
+		TLSCAPEM:     bundle.TLS.CAPEM,
+		TLSSPKI:      bundle.TLS.SPKISHA256,
+	})
 	if err != nil {
 		return fmt.Errorf("key staging: %w", err)
 	}

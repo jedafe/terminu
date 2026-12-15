@@ -19,15 +19,25 @@ func usage() {
 
 usage:
   terminu-node version
-  terminu-node enroll <enrollment-bundle>
+  terminu-node enroll (--bundle-file <path> | --bundle-stdin) [--re-enroll]
   terminu-node run
   terminu-node identity
+  terminu-node service install|start|stop|status|uninstall
   terminu-node pty-host <generation-key> <generation-instance> <rendezvous>
 
 enroll performs the one-time enrollment exchange against central using an
-operator-issued bundle; run executes the control plane. pty-host is the
-internal control-plane invocation that owns PTYs for one host-runtime
-generation; it is launched by node-control, never directly by operators.
+operator-issued bundle. The bundle never rides the command line — process
+tables and shell history are visible; pass it through a tightly
+permissioned file or stdin (echo disabled when stdin is a terminal).
+--re-enroll is required when a complete binding already exists, because
+re-enrollment explicitly replaces identity.
+
+service manages the systemd user unit for persistent node-control;
+manual foreground run is valid but non-persistent.
+
+pty-host is the internal control-plane invocation that owns PTYs for one
+host-runtime generation; it is launched by node-control, never directly
+by operators.
 `)
 	os.Exit(2)
 }
@@ -40,16 +50,18 @@ func main() {
 	case "version", "--version", "-v":
 		fmt.Println("terminu-node", buildinfo.Version)
 	case "enroll":
-		if len(os.Args) != 3 {
-			usage()
-		}
-		if err := runEnroll(os.Args[2]); err != nil {
+		if err := runEnroll(os.Args[2:]); err != nil {
 			fmt.Fprintf(os.Stderr, "terminu-node enroll: %v\n", err)
 			os.Exit(1)
 		}
 	case "run":
 		if err := runControl(); err != nil {
 			fmt.Fprintf(os.Stderr, "terminu-node run: %v\n", err)
+			os.Exit(1)
+		}
+	case "service":
+		if err := runService(os.Args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "terminu-node service: %v\n", err)
 			os.Exit(1)
 		}
 	case "identity":

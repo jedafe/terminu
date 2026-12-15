@@ -32,6 +32,16 @@ type Keys struct {
 	ActiveVersion int    `json:"active_version"` // central-visible key version
 	StagedKey     string `json:"staged_key"`     // enrollment/rotation candidate seed, empty when none
 	StagedVersion int    `json:"staged_version"` // version the staged key enrolls/rotates as
+	// enrollment-candidate identity the staged key belongs to: a retry
+	// presenting the same enrollment/node/central/trust resumes the staged
+	// attempt; one differing in any of it is a local conflict, never silent
+	// replacement (§15). Empty when no enrollment is staged.
+	StagedEnrollmentID string `json:"staged_enrollment_id,omitempty"`
+	StagedNodeID       string `json:"staged_node_id,omitempty"`
+	StagedCentralURL   string `json:"staged_central_url,omitempty"`
+	StagedTLSMode      string `json:"staged_tls_mode,omitempty"`
+	StagedTLSCAPEM     string `json:"staged_tls_ca_pem,omitempty"`
+	StagedTLSSPKI      string `json:"staged_tls_spki_sha256,omitempty"`
 }
 
 // Central is the enrolled binding metadata — where this node belongs.
@@ -172,11 +182,38 @@ func (s *Store) SaveCentral(c *Central) error {
 	return atomicWrite(s.Dir, CentralFile, 0600, buf)
 }
 
+// EnrollmentCandidate is the identity/trust material one staged
+// enrollment attempt belongs to — the resume/conflict comparison key.
+type EnrollmentCandidate struct {
+	EnrollmentID string
+	NodeID       string
+	CentralURL   string
+	TLSMode      string
+	TLSCAPEM     string
+	TLSSPKI      string
+}
+
+func (k *Keys) stagedCandidate() EnrollmentCandidate {
+	return EnrollmentCandidate{
+		EnrollmentID: k.StagedEnrollmentID, NodeID: k.StagedNodeID,
+		CentralURL: k.StagedCentralURL, TLSMode: k.StagedTLSMode,
+		TLSCAPEM: k.StagedTLSCAPEM, TLSSPKI: k.StagedTLSSPKI,
+	}
+}
+
+// ErrEnrollmentConflict means a staged in-progress enrollment exists for
+// different identity/trust material — local conflict, never silent
+// replacement. The operator completes, re-issues the identical bundle, or
+// deliberately purges state first.
+var ErrEnrollmentConflict = errors.New("a different incomplete enrollment is already staged — complete it or purge the state directory first")
+
 // StageEnrollmentKey implements the crash-recovery ordering: the
 // enrollment-candidate key is durably staged BEFORE the network exchange,
 // and the same staged key is reused across transport/process retries so
-// the idempotent same-key retry cannot fail because the key changed.
-func (s *Store) StageEnrollmentKey() (*Keys, ed25519.PrivateKey, error) {
+// the idempotent same-key retry cannot fail because the key changed. A
+// retry for the identical enrollment/node/central/trust resumes; a
+// differing one conflicts.
+func (s *Store) StageEnrollmentKey(cand EnrollmentCandidate) (*Keys, ed25519.PrivateKey, error) {
 	k, err := s.LoadKeys()
 	if err != nil {
 		return nil, nil, err
@@ -187,6 +224,9 @@ func (s *Store) StageEnrollmentKey() (*Keys, ed25519.PrivateKey, error) {
 	if k.StagedKey != "" {
 		seed, err := base64.RawURLEncoding.DecodeString(k.StagedKey)
 		if err == nil && len(seed) == ed25519.SeedSize {
+			if k.StagedEnrollmentID != "" && k.stagedCandidate() != cand {
+				return nil, nil, ErrEnrollmentConflict
+			}
 			return k, ed25519.NewKeyFromSeed(seed), nil
 		}
 		// corrupt staged material is overwritten — it never enrolled
@@ -198,6 +238,12 @@ func (s *Store) StageEnrollmentKey() (*Keys, ed25519.PrivateKey, error) {
 	}
 	k.StagedKey = base64.RawURLEncoding.EncodeToString(priv.Seed())
 	k.StagedVersion = 1
+	k.StagedEnrollmentID = cand.EnrollmentID
+	k.StagedNodeID = cand.NodeID
+	k.StagedCentralURL = cand.CentralURL
+	k.StagedTLSMode = cand.TLSMode
+	k.StagedTLSCAPEM = cand.TLSCAPEM
+	k.StagedTLSSPKI = cand.TLSSPKI
 	if err := s.SaveKeys(k); err != nil {
 		return nil, nil, err
 	}
@@ -218,6 +264,12 @@ func (s *Store) PromoteStagedKey() error {
 	k.ActiveVersion = k.StagedVersion
 	k.StagedKey = ""
 	k.StagedVersion = 0
+	k.StagedEnrollmentID = ""
+	k.StagedNodeID = ""
+	k.StagedCentralURL = ""
+	k.StagedTLSMode = ""
+	k.StagedTLSCAPEM = ""
+	k.StagedTLSSPKI = ""
 	return s.SaveKeys(k)
 }
 

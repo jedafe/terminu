@@ -402,6 +402,17 @@ func (c *Control) launchHost(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	// the user manager — not node-control — should parent host generations
+	// where it exists (§15): a systemd-user install gets transient-service
+	// hosts with correct environment propagation; elsewhere the detached
+	// direct exec is the fallback mode the spec calls manual/fallback
+	if systemdUserAvailable() {
+		if err := launchHostSystemd(ctx, exe, c.generation, c.instance, c.rendAddr, c.cfg.StateDir); err != nil {
+			return err
+		}
+		c.log.Info("pty-host launched as transient user service", "generation", c.generation)
+		return nil
+	}
 	cmd := exec.Command(exe, "pty-host", c.generation, c.instance, c.rendAddr)
 	cmd.Stdout = nil
 	cmd.Stderr = nil
