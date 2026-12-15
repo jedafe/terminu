@@ -86,8 +86,9 @@ func fakeTerminuNode(t *testing.T, scratch string, identityOut string) string {
 	}
 	bin := filepath.Join(scratch, ".local/bin/terminu-node")
 	script := "#!/bin/sh\n" +
-		"if [ \"$1\" = identity ]; then printf '%s\\n' '" + identityOut + "'; exit 0; fi\n" +
+		"if [ \"$1\" = identity ]; then printf '%b\\n' \"" + identityOut + "\"; exit 0; fi\n" +
 		"if [ \"$1\" = enroll ]; then cat >/dev/null; echo enrolled; exit 0; fi\n" +
+		"if [ \"$1\" = service ]; then exit 0; fi\n" +
 		"exit 1\n"
 	if err := os.WriteFile(bin, []byte(script), 0700); err != nil {
 		t.Fatal(err)

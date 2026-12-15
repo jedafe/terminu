@@ -509,6 +509,143 @@ func (s *Server) sshBootstrap(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 202, map[string]any{"op_id": opID})
 }
 
+// upgradeNode is the SSH-assisted upgrade endpoint — brokered confirmed
+// intent whose confirmation surface renders the endpoint, artifact digest,
+// and any breaking host-protocol consequence. The response is the op id;
+// upgrade health is the restarted control's own channel proof, never this
+// dispatch.
+func (s *Server) upgradeNode(w http.ResponseWriter, r *http.Request) {
+	if s.boot == nil {
+		writeErr(w, 409, "node_distribution_unavailable", "assisted upgrade requires artifact distribution and SSH transport")
+		return
+	}
+	id := r.PathValue("id")
+	if _, err := s.q.GetNode(r.Context(), id); err != nil {
+		writeErr(w, 404, "node_not_found", "no such node")
+		return
+	}
+	var body struct {
+		SSHProfileID               int64  `json:"ssh_profile_id"`
+		ArtifactVersion            string `json:"artifact_version"`
+		AllowUnmanagedIncompatible bool   `json:"allow_unmanaged_incompatible"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 8192)).Decode(&body); err != nil {
+		writeErr(w, 400, "validation_failed", "malformed JSON")
+		return
+	}
+	if body.SSHProfileID == 0 {
+		writeErr(w, 400, "validation_failed", "ssh_profile_id is required")
+		return
+	}
+	var opID string
+	op := broker.Op{
+		Actor: principal(r), Action: "node.upgrade",
+		Target: id,
+		Argv:   []string{"upgrade", body.ArtifactVersion},
+		Risk:   broker.RiskConfirmed,
+	}
+	err := s.br.ExecuteResult(r.Context(), op, func() (string, error) {
+		var berr error
+		opID, berr = s.boot.Upgrade(r.Context(), nodeboot.UpgradeRequest{
+			NodeID:                     id,
+			SSHProfileID:               body.SSHProfileID,
+			ArtifactVersion:            body.ArtifactVersion,
+			AllowUnmanagedIncompatible: body.AllowUnmanagedIncompatible,
+		})
+		if berr != nil {
+			return "", berr
+		}
+		return "queued:" + opID, nil
+	})
+	if broker.IsAuditError(err) {
+		writeAuditErr(w)
+		return
+	}
+	if err != nil {
+		if errors.Is(err, nodeboot.ErrEndpointBusy) {
+			writeErr(w, 409, "node_operation_conflict", err.Error())
+			return
+		}
+		var incomp nodeboot.IncompatibleRefusal
+		if errors.As(err, &incomp) {
+			writeErr(w, 409, "node_protocol_incompatible", err.Error())
+			return
+		}
+		writeErr(w, 400, "validation_failed", err.Error())
+		return
+	}
+	writeJSON(w, 202, map[string]any{"op_id": opID})
+}
+
+// uninstallNode is the SSH-assisted disable/purge endpoint — brokered
+// confirmed intent. Purge without explicit terminate_sessions refuses
+// synchronously while live generations remain; the response is otherwise
+// the op id, never a claim of remote removal.
+func (s *Server) uninstallNode(w http.ResponseWriter, r *http.Request) {
+	if s.boot == nil {
+		writeErr(w, 409, "node_distribution_unavailable", "assisted uninstall requires SSH transport")
+		return
+	}
+	id := r.PathValue("id")
+	if _, err := s.q.GetNode(r.Context(), id); err != nil {
+		writeErr(w, 404, "node_not_found", "no such node")
+		return
+	}
+	var body struct {
+		SSHProfileID      int64  `json:"ssh_profile_id"`
+		Mode              string `json:"mode"`
+		TerminateSessions bool   `json:"terminate_sessions"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 8192)).Decode(&body); err != nil {
+		writeErr(w, 400, "validation_failed", "malformed JSON")
+		return
+	}
+	if body.SSHProfileID == 0 {
+		writeErr(w, 400, "validation_failed", "ssh_profile_id is required")
+		return
+	}
+	p := principal(r)
+	var opID string
+	op := broker.Op{
+		Actor: p, Action: "node.uninstall",
+		Target: id,
+		Argv:   []string{"uninstall", body.Mode},
+		Risk:   broker.RiskConfirmed,
+	}
+	err := s.br.ExecuteResult(r.Context(), op, func() (string, error) {
+		var berr error
+		opID, berr = s.boot.Uninstall(r.Context(), nodeboot.UninstallRequest{
+			NodeID:            id,
+			SSHProfileID:      body.SSHProfileID,
+			Mode:              body.Mode,
+			TerminateSessions: body.TerminateSessions,
+			Actor:             p,
+		})
+		if berr != nil {
+			return "", berr
+		}
+		return "queued:" + opID, nil
+	})
+	if broker.IsAuditError(err) {
+		writeAuditErr(w)
+		return
+	}
+	if err != nil {
+		if errors.Is(err, nodeboot.ErrEndpointBusy) {
+			writeErr(w, 409, "node_operation_conflict", err.Error())
+			return
+		}
+		var unsafe nodeboot.UnsafePurgeRefusal
+		if errors.As(err, &unsafe) {
+			writeErr(w, 409, "node_uninstall_unsafe", err.Error())
+			return
+		}
+		writeErr(w, 400, "validation_failed", err.Error())
+		return
+	}
+	writeJSON(w, 202, map[string]any{"op_id": opID})
+}
+
 // --- operations projection (durable truth for assisted lifecycle; the
 // dispatch machinery itself is the later management surface) ---
 

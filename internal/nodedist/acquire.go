@@ -79,6 +79,17 @@ func (s *Store) trustedDigest(name, release string) (*Artifact, string, error) {
 	return nil, "", ErrUnavailable
 }
 
+// Resolve exposes trusted metadata for one artifact/version — callers
+// needing protocol ranges or digest facts before acquisition. Metadata
+// trust is distinct from byte presence, exactly as in Acquire.
+func (s *Store) Resolve(name, release string) (Artifact, error) {
+	a, _, err := s.trustedDigest(name, release)
+	if err != nil {
+		return Artifact{}, err
+	}
+	return *a, nil
+}
+
 func (s *Store) Acquire(ctx context.Context, name, release string) (*Acquired, error) {
 	trusted, provenance, err := s.trustedDigest(name, release)
 	if err != nil {

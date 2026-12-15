@@ -97,7 +97,7 @@ func (o *Orchestrator) Bootstrap(ctx context.Context, req BootstrapRequest) (str
 	// the authenticated channel proves the node exists.
 	_, err = o.q.CreateNodeOp(ctx, gen.CreateNodeOpParams{
 		ID: opID, Kind: "bootstrap", State: "queued",
-		Stage:        "validate",
+		Stage:        "",
 		EndpointHost: prof.Host, EndpointPort: sqlNullInt64(int64(prof.Port)),
 		EndpointUser: prof.User, HostKeyFp: hostKeyFP,
 		Payload: string(payload),
@@ -109,12 +109,12 @@ func (o *Orchestrator) Bootstrap(ctx context.Context, req BootstrapRequest) (str
 	}
 
 	st := &opState{
-		opID: opID, nodeID: bundle.NodeID, enrollID: bundle.EnrollmentID,
+		opID: opID, kind: "bootstrap", nodeID: bundle.NodeID, enrollID: bundle.EnrollmentID,
 		bundle: bundleText,
 		host:   prof.Host, port: int(prof.Port), user: prof.User,
 		hostKeyFP: hostKeyFP, profileID: req.SSHProfileID,
 	}
-	o.emitOp(st, "bootstrap", "queued", "validate", "")
+	o.emitOp(st, "bootstrap", "queued", "", "")
 	o.mu.Lock()
 	o.running[key] = opID
 	o.mu.Unlock()

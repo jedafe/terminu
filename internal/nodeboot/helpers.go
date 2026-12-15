@@ -8,6 +8,7 @@ import (
 	"fmt"
 
 	"github.com/jedafe/terminu/internal/conn"
+	"github.com/jedafe/terminu/internal/nodedist"
 )
 
 func newOpID() string {
@@ -79,3 +80,16 @@ func (o *Orchestrator) defaultArtifactVersion() string {
 }
 
 var _ = conn.QuoteArgv // quoting discipline lives at the transport boundary
+
+// artifactFacts resolves the trusted metadata for one artifact/version —
+// validation needs the protocol ranges before any remote contact.
+func (o *Orchestrator) artifactFacts(version, goos, goarch string) (nodedist.Artifact, bool) {
+	if o.dist == nil {
+		return nodedist.Artifact{}, false
+	}
+	art, err := o.dist.Resolve("terminu-node-"+goos+"-"+goarch, version)
+	if err != nil {
+		return nodedist.Artifact{}, false
+	}
+	return art, true
+}

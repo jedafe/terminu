@@ -28,7 +28,7 @@ func connProfileOf(prof gen.SshProfile, secretRef string) conn.Profile {
 
 func (o *Orchestrator) setStage(ctx context.Context, st *opState, stage string) {
 	_ = o.q.AdvanceNodeOpStage(ctx, gen.AdvanceNodeOpStageParams{Stage: stage, ID: st.opID})
-	o.emitOp(st, "bootstrap", "running", stage, "")
+	o.emitOp(st, st.kind, "running", stage, "")
 }
 
 func (o *Orchestrator) revokeEnrollmentBestEffort(ctx context.Context, st *opState) {
@@ -142,6 +142,13 @@ func capture(ctx context.Context, c connHandle, argv ...string) (string, error) 
 // structured commands — unsupported platforms fail before mutation.
 func (o *Orchestrator) stageProbe(ctx context.Context, st *opState, c connHandle) error {
 	o.setStage(ctx, st, "probe")
+	return o.probePlatform(ctx, st, c)
+}
+
+// probePlatform is the stageless probe mechanics — upgrade performs the
+// same probe inside its own registered preflight stage, since its stage
+// vocabulary has no probe step.
+func (o *Orchestrator) probePlatform(ctx context.Context, st *opState, c connHandle) error {
 	// endpoint-exactness is enforced at validation time and before the
 	// dial; mid-operation profile mutation kills the transport itself —
 	// the conn manager treats endpoint change as invalidation, so no

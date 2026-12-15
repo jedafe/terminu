@@ -99,6 +99,7 @@ type stageEvidence struct {
 // opState carries one execution's resolved facts.
 type opState struct {
 	opID       string
+	kind       string // bootstrap/upgrade/uninstall — emission identity
 	nodeID     string
 	enrollID   string
 	bundle     string // possession secret — memory only, never durable
