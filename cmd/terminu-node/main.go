@@ -69,6 +69,16 @@ func main() {
 			fmt.Fprintf(os.Stderr, "terminu-node service: %v\n", err)
 			os.Exit(1)
 		}
+	case "upgrade":
+		if err := runUpgrade(os.Args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "terminu-node upgrade: %v\n", err)
+			os.Exit(1)
+		}
+	case "uninstall":
+		if err := runUninstall(os.Args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "terminu-node uninstall: %v\n", err)
+			os.Exit(1)
+		}
 	case "identity":
 		if err := runIdentity(); err != nil {
 			fmt.Fprintf(os.Stderr, "terminu-node identity: %v\n", err)
