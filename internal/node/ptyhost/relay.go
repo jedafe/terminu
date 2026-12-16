@@ -14,6 +14,7 @@ import (
 
 	"github.com/jedafe/terminu/internal/node/gridv1"
 	"github.com/jedafe/terminu/internal/node/hcontrol"
+	"github.com/jedafe/terminu/internal/screen"
 )
 
 // pendingSnapshot is one capture insertion point: the frame must reach the
@@ -135,13 +136,20 @@ func (h *Host) pumpSession(conn *hcontrol.Conn, s *hostSession) (progress bool) 
 			}
 			if cursor < byteLimit {
 				if cursor < base {
-					// the cursor fell behind the ring — the resume path
-					// owns loss emission; here the relay could not keep
-					// up. Loss surfaces at the next resume, never a
-					// silent skip.
-					s.mu.Lock()
-					s.relayOpen = false
-					s.mu.Unlock()
+					// the cursor fell behind the ring on a LIVE relay.
+					// Closing the relay and waiting for a resume nothing
+					// sends is the silent freeze the contract forbids —
+					// within one healthy incarnation the loss would never
+					// surface and the frozen mirror would be
+					// indistinguishable from an idle terminal. The loss
+					// is explicit here instead: exact interval by
+					// transport ordering, frontier checkpoint, then the
+					// relay continues — §15's "explicit rather than
+					// silent" for the backpressure geometry.
+					if h.emitOverrunLoss(s, cursor) {
+						progress = true
+						continue
+					}
 					return progress
 				}
 				take := int(byteLimit - cursor)
@@ -150,9 +158,12 @@ func (h *Host) pumpSession(conn *hcontrol.Conn, s *hostSession) (progress bool) 
 				}
 				out, avail := s.ring.read(cursor, take)
 				if !avail {
-					s.mu.Lock()
-					s.relayOpen = false
-					s.mu.Unlock()
+					// positions raced eviction between the read above —
+					// same overrun, same explicit contract
+					if h.emitOverrunLoss(s, cursor) {
+						progress = true
+						continue
+					}
 					return progress
 				}
 				if len(out) > 0 {
@@ -182,6 +193,52 @@ func (h *Host) pumpSession(conn *hcontrol.Conn, s *hostSession) (progress bool) 
 		return progress
 	}
 	return progress
+}
+
+// emitOverrunLoss surfaces ring eviction over a live relay cursor as
+// explicit loss plus a frontier checkpoint, then repositions the relay
+// to continue from the frontier. The interval is exact by transport
+// ordering: every byte below the cursor is already on the ordered wire
+// ahead of this frame, so central's consumption position equals the
+// cursor when the loss is processed (in-transit drops are corruption-
+// fatal independently). Bytes in the loss interval are evicted and
+// unrecoverable; bytes between the ring base and the repair frontier are
+// checkpoint-covered by the snapshot — never re-sent, since post-repair
+// central must not apply pre-frontier output regardless. On capture
+// failure the same frame carries the stable snapshot error and central
+// performs its explicit unknown-screen reset; the relay continues either
+// way — loss is a discontinuity in truth, never a freeze.
+func (h *Host) emitOverrunLoss(s *hostSession, cursor uint64) bool {
+	snapID, snapData, base, next, snapErr := h.captureSnapshotAtomic(s)
+	if cursor >= base {
+		// eviction never actually overtook the cursor — the positions
+		// raced ahead between detection and capture; nothing is lost,
+		// the ordinary relay continues untouched
+		return false
+	}
+	loss := &hcontrol.StreamLoss{
+		Envelope:   hcontrol.Envelope{V: 1, Type: hcontrol.TStreamLoss},
+		SessionID:  s.id,
+		LostFrom:   cursor,
+		LostTo:     base - 1,
+		BaseSeq:    base,
+		NextSeq:    next,
+		RepairSeq:  next,
+		SnapshotID: snapID,
+	}
+	if snapErr != "" {
+		loss.SnapshotErr = snapErr
+	}
+	if err := h.send(loss); err != nil {
+		return false // dead incarnation — resume owns the loss truth again
+	}
+	s.mu.Lock()
+	s.relayCursor = next
+	if snapErr == "" && snapData != nil {
+		s.pendingSnapshot = &pendingSnapshot{atSeq: next, id: snapID, data: snapData}
+	}
+	s.mu.Unlock()
+	return true
 }
 
 // emitExit writes the ordered exit frame after the final admissible bytes.
@@ -262,10 +319,9 @@ func newSnapshotID() string {
 	return "snap_" + hex.EncodeToString(b)
 }
 
-// captureSnapshot encodes the current screen within the caps — failure is
+// encodeSnapshot encodes one captured grid within the caps — failure is
 // the honest negative reason, never silent omission.
-func (h *Host) captureSnapshot(s *hostSession) (id string, compressed []byte, errClass string) {
-	snap := s.scr.Capture()
+func (h *Host) encodeSnapshot(snap screen.Snapshot) (id string, compressed []byte, errClass string) {
 	payload, cls := encodeCapture(snap, h.cfg.SnapshotMaxBytes())
 	if cls != "" {
 		return "", nil, cls
@@ -279,4 +335,21 @@ func (h *Host) captureSnapshot(s *hostSession) (id string, compressed []byte, er
 		return "", nil, SnapErrOversize
 	}
 	return newSnapshotID(), z, ""
+}
+
+// captureSnapshotAtomic captures the grid and the exact ring frontier it
+// describes under the read pump's write serialization — §15's atomicity
+// requirement: "the captured grid and seq describe one exact output
+// position, never a screen sample assembled while unaccounted output was
+// mutating it." base/next travel with the capture so every consumer —
+// repair frontier, loss interval — is the same atomic moment. Failure
+// still returns the frontier truth: the positions are exact regardless
+// of the encode outcome.
+func (h *Host) captureSnapshotAtomic(s *hostSession) (id string, compressed []byte, base, next uint64, errClass string) {
+	s.ioMu.Lock()
+	snap := s.scr.Capture()
+	base, next = s.ring.positions()
+	s.ioMu.Unlock()
+	id, compressed, errClass = h.encodeSnapshot(snap)
+	return id, compressed, base, next, errClass
 }

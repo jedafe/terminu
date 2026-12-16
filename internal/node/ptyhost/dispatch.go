@@ -278,9 +278,17 @@ func (h *Host) handleStreamResume(f *hcontrol.StreamResume) error {
 	var snapID, snapErr string
 	var snapData []byte
 	if wantSnapshot {
-		// capture frontier is the current end of stream truth
-		repairSeq = next
-		snapID, snapData, snapErr = h.captureSnapshot(s)
+		// the frontier is the capture's own atomic moment — never a
+		// position read apart from the grid, which would let the snapshot
+		// absorb output the frontier does not account for (§15)
+		var capBase, capNext uint64
+		snapID, snapData, capBase, capNext, snapErr = h.captureSnapshotAtomic(s)
+		repairSeq = capNext
+		// the loss interval must describe the same atomic moment as the
+		// repair frontier — eviction may have advanced the ring past the
+		// validation read above
+		base = capBase
+		next = capNext
 	}
 
 	// resume truth first
@@ -310,11 +318,10 @@ func (h *Host) handleStreamResume(f *hcontrol.StreamResume) error {
 	if s.relayCursor < base {
 		s.relayCursor = base // retained pre-frontier bytes start here
 	}
-	if f.GrantUpto > s.grantUpto {
-		s.grantUpto = f.GrantUpto
-	} else {
-		s.grantUpto = f.GrantUpto // resume re-establishes credit absolutely
-	}
+	// resume re-establishes credit absolutely, never monotonically: the
+	// new incarnation's consumption namespace starts fresh, and central's
+	// own high-water discipline upstream is what keeps the frontier honest
+	s.grantUpto = f.GrantUpto
 	if wantSnapshot && snapErr == "" && snapData != nil {
 		s.pendingSnapshot = &pendingSnapshot{atSeq: repairSeq, id: snapID, data: snapData}
 	}
@@ -330,12 +337,9 @@ func (h *Host) handleSnapshotRequest(f *hcontrol.SnapshotRequest) {
 	if s == nil {
 		return
 	}
-	_, next := s.ring.positions()
-	id, data, errClass := h.captureSnapshot(s)
+	id, data, _, next, errClass := h.captureSnapshotAtomic(s)
 	if errClass != "" {
 		// honest negative — stream_state carries the failure reason
-		s.mu.Lock()
-		s.mu.Unlock()
 		st := &hcontrol.StreamState{
 			Envelope:    hcontrol.Envelope{V: 1, Type: hcontrol.TStreamState},
 			SessionID:   s.id,

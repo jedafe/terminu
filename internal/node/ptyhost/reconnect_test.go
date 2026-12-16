@@ -116,10 +116,14 @@ func TestLossRepairRingOverflow(t *testing.T) {
 	if res.Outcome != hcontrol.Spawned {
 		t.Fatalf("not spawned")
 	}
-	// let output flood and overflow the ring without consuming it all
+	// let output flood and overflow the ring without consuming it all.
+	// Production is bounded (head -c 20000), so the burst — and with it
+	// any proactive overrun loss the live relay emits, the explicit-loss
+	// contract doing exactly its job — settles inside this window.
 	time.Sleep(400 * time.Millisecond)
 	h.mu2.Lock()
-	h.binary = nil // drop mirrored bytes — the test cares about the repair
+	h.binary = nil  // drop mirrored bytes — the test cares about the repair
+	h.control = nil // drop proactive overrun losses — the resume's own loss is what this test asserts
 	h.mu2.Unlock()
 
 	h.host.mu.Lock()

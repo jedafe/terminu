@@ -535,6 +535,16 @@ func (m *Manager) streamLoss(ctx context.Context, ch *channel, f *ncontrol.Strea
 	mir.appendBarrier(itemLoss, &from, &to, f.RepairSeq, f.SnapshotID, f.SnapshotErr,
 		"output bytes lost before node ring retention")
 	mir.resetContinuity(f.RepairSeq)
+	// Credit reissue at the new frontier is mandatory, not optional
+	// (§15): the mirror's cursor just jumped past the loss, and the
+	// outstanding grant was computed from the stale cursor — after a
+	// long partition every byte the relay could send sits beyond it.
+	// Renewal only fires on received output and no output can arrive
+	// inside the dead frontier, so without this grant the stream is
+	// frozen on a perfectly healthy channel. The frontier is monotonic
+	// by construction: repair_seq is production-side truth ahead of
+	// every consumption position the mirror has ever held.
+	ch.maybeGrant(f.RepairSeq+uint64(m.cfg.NodeOutputCreditKB*1024), f.SessionID)
 	return nil
 }
 
@@ -552,13 +562,13 @@ func (m *Manager) outputBytes(ch *channel, hdr *ncontrol.BinaryHeader, payload [
 	if err := mir.acceptOutput(hdr.Seq, payload); err != nil {
 		return err // continuity corruption — protocol error up the stack
 	}
-	// credit renewal: as the mirror consumes, keep the grant frontier
-	// ahead — lack of credit never blocks the PTY, it only stops mirroring
+	// credit renewal: as the mirror consumes, keep the grant frontier one
+	// window ahead of the consumption cursor — lack of credit never
+	// blocks the PTY, it only stops mirroring. next is monotonic within
+	// the incarnation, so renewals satisfy the mirror's high-water rule
+	// by construction.
 	_, next, _ := mir.Positions()
-	grantFloor := next + uint64(m.cfg.NodeOutputCreditKB*1024)/2
-	if next+uint64(m.cfg.NodeOutputCreditKB*1024) > 0 {
-		ch.maybeGrant(grantFloor+uint64(m.cfg.NodeOutputCreditKB*1024)/2, hdr.SessionID)
-	}
+	ch.maybeGrant(next+uint64(m.cfg.NodeOutputCreditKB*1024), hdr.SessionID)
 	return nil
 }
 
