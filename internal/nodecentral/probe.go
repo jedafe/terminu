@@ -104,9 +104,23 @@ func (ch *channel) probeRequest(ctx context.Context, f *ncontrol.ProbeRequest) e
 		return ch.writeProbeDecision(ctx, f.ProbeID, false, cls)
 	}
 
-	// cardinality bound: beyond the registered per-node tunable the
-	// honest answer is deny, never unbounded growth
-	if len(ch.probeDecisions) >= ch.m.cfg.NodeProbeMaxInFlight {
+	// cardinality bound: the registered tunable is the count of licenses
+	// OUTSTANDING — permitted and not yet consumed. Spent licenses and
+	// denials are terminal answers, nothing is in flight for them, and
+	// counting them means a long-lived channel silently ceases probing
+	// after a fixed lifetime total: detection degrading to unverified
+	// pins for exactly the steady-state deployments the channel is
+	// designed to sustain. Retained tombstones still serve idempotent
+	// retransmission and conflicting-reuse detection; their memory is
+	// bounded in practice by probe rarity and channel lifetime, and a
+	// node minting garbage IDs is already inside the trust boundary.
+	inFlight := 0
+	for _, d := range ch.probeDecisions {
+		if d.permit && !d.consumed {
+			inFlight++
+		}
+	}
+	if inFlight >= ch.m.cfg.NodeProbeMaxInFlight {
 		ch.mu.Unlock()
 		ch.m.auditProbe(ctx, ch.nodeID, f, false, "rate_limited")
 		return ch.writeProbeDecision(ctx, f.ProbeID, false, "rate_limited")

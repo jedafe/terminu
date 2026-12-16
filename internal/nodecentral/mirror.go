@@ -221,9 +221,15 @@ func (m *Mirror) acceptOutput(nodeSeq uint64, payload []byte) error {
 	}
 	end := nodeSeq + uint64(len(payload))
 	if m.nodeHas {
-		if end <= m.nodeNext && nodeSeq < m.nodeNext {
-			// overlapping or fully stale duplicate — trim exact duplicates
-			// but never re-render positions already consumed
+		if nodeSeq < m.nodeNext {
+			// overlapping or fully stale positions — the positional byte
+			// model makes overlapped bytes identical by construction, so
+			// the already-consumed prefix is trimmed, never re-rendered.
+			// Partial overlap is not corruption: on a loss resume whose
+			// snapshot capture failed, the node's replay is not truncated
+			// at the repair frontier (no pending snapshot enforces it),
+			// so contiguous replay chunks legitimately straddle the
+			// post-reset continuity point.
 			overlap := m.nodeNext - nodeSeq
 			if overlap >= uint64(len(payload)) {
 				return nil

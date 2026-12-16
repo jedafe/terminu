@@ -194,47 +194,42 @@ func (c *Control) onProbeDeny(f *ncontrol.ProbeDeny) {
 // the legacy form honestly reports unparseable under a --version probe;
 // parsed version only, raw output never crosses upward.
 func (c *Control) executeProbe(argv []string) (version, outcome, errClass string) {
-	for _, argv = range [][]string{argv} {
-		if len(argv) != 2 {
-			return "", "failed", "shape_invalid"
-		}
-		ctx, cancel := context.WithTimeout(context.Background(),
-			time.Duration(c.cfg.ProbeTimeoutS)*time.Second)
-		cmd := exec.CommandContext(ctx, argv[0], argv[1])
-		// scrubbed minimal environment — TU_* never enters a probe child;
-		// PATH is irrelevant because argv[0] is absolute
-		env := make([]string, 0, 4)
-		for _, e := range os.Environ() {
-			if strings.HasPrefix(e, "TU_") {
-				continue
-			}
-			if strings.HasPrefix(e, "HOME=") || strings.HasPrefix(e, "USER=") || strings.HasPrefix(e, "LANG=") {
-				env = append(env, e)
-			}
-		}
-		cmd.Env = env
-		cap := int64(c.cfg.ProbeOutputMaxKB * 1024)
-		pr, pw := io.Pipe()
-		cmd.Stdout = pw
-		cmd.Stderr = pw // several CLIs print versions on stderr
-		if err := cmd.Start(); err != nil {
-			cancel()
-			_ = pr.Close()
+	if len(argv) != 2 {
+		return "", "failed", "shape_invalid"
+	}
+	ctx, cancel := context.WithTimeout(context.Background(),
+		time.Duration(c.cfg.ProbeTimeoutS)*time.Second)
+	cmd := exec.CommandContext(ctx, argv[0], argv[1])
+	// scrubbed minimal environment — TU_* never enters a probe child;
+	// PATH is irrelevant because argv[0] is absolute
+	env := make([]string, 0, 4)
+	for _, e := range os.Environ() {
+		if strings.HasPrefix(e, "TU_") {
 			continue
 		}
-		go func() {
-			_ = cmd.Wait()
-			_ = pw.Close()
-		}()
-		out, _ := io.ReadAll(io.LimitReader(pr, cap+1))
+		if strings.HasPrefix(e, "HOME=") || strings.HasPrefix(e, "USER=") || strings.HasPrefix(e, "LANG=") {
+			env = append(env, e)
+		}
+	}
+	cmd.Env = env
+	cap := int64(c.cfg.ProbeOutputMaxKB * 1024)
+	pr, pw := io.Pipe()
+	cmd.Stdout = pw
+	cmd.Stderr = pw // several CLIs print versions on stderr
+	if err := cmd.Start(); err != nil {
 		cancel()
 		_ = pr.Close()
-		if len(out) == 0 {
-			continue // shape unsupported — try the next permitted form
-		}
-		if v := probeVersionRe.FindString(string(out)); v != "" {
-			return v, "ok", ""
-		}
+		return "", "failed", "version_unparseable"
+	}
+	go func() {
+		_ = cmd.Wait()
+		_ = pw.Close()
+	}()
+	out, _ := io.ReadAll(io.LimitReader(pr, cap+1))
+	cancel()
+	_ = pr.Close()
+	if v := probeVersionRe.FindString(string(out)); v != "" {
+		return v, "ok", ""
 	}
 	return "", "failed", "version_unparseable"
 }

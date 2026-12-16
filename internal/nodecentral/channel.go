@@ -11,7 +11,6 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -169,7 +168,20 @@ func (m *Manager) serve(ctx context.Context, wsconn wsConn, sourceKey string) {
 		sessions: map[string]struct{}{},
 	}
 	m.halfOpenBegin(sourceKey)
-	defer m.halfOpenEnd(sourceKey)
+	// Exactly-once tier exit: the connection is half-open until it
+	// authenticates or dies pre-auth, whichever comes first. A plain
+	// defer + explicit end would decrement twice — and the deferred fire
+	// for an authenticated channel lands when the channel closes, possibly
+	// days later, silently erasing whatever handshakes share the source
+	// key by then.
+	inHalfOpen := true
+	leaveHalfOpen := func() {
+		if inHalfOpen {
+			inHalfOpen = false
+			m.halfOpenEnd(sourceKey)
+		}
+	}
+	defer leaveHalfOpen()
 
 	fail := func(class closeReason, msg string) {
 		ch.closeWithReason(class, msg)
@@ -187,7 +199,7 @@ func (m *Manager) serve(ctx context.Context, wsconn wsConn, sourceKey string) {
 		fail(reasonRateLimited, err.Error())
 		return
 	}
-	m.halfOpenEnd(sourceKey) // authenticated — leaves the half-open tier
+	leaveHalfOpen() // authenticated — leaves the half-open tier
 	m.emitEvent("node.connection", map[string]any{
 		"node_id": ch.nodeID, "state": "online", "conn_id": ch.connID,
 	})
@@ -412,6 +424,3 @@ func fingerprint(pubRaw []byte) string {
 	sum := sha256.Sum256(pubRaw)
 	return hex.EncodeToString(sum[:])
 }
-
-// ensure json import is exercised for follow-up stream decoding
-var _ = json.Marshal

@@ -31,7 +31,11 @@ jobs:
       - name: go test (adapter fixtures ride the suite)
         run: go test ./...
       - name: race-critical packages
-        run: go test -race ./internal/session ./internal/server ./internal/gate ./internal/screen ./internal/adapter
+        # The node-daemon surface is the most concurrent code in the
+        # repository — channels, mirrors, generations, relays — and e2e
+        # is the cross-node isolation proof; both must stay race-clean
+        # in CI, not just in one-off local evidence.
+        run: go test -race ./internal/session ./internal/server ./internal/gate ./internal/screen ./internal/adapter ./internal/conn ./internal/nodecentral ./internal/node/ptyhost ./internal/node/nctrl ./internal/e2e
       - name: build
         run: go build ./...
 

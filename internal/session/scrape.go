@@ -13,6 +13,8 @@ package session
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"strconv"
 	"sync"
 	"time"
@@ -165,13 +167,7 @@ func (s *scraper) scrape(ctx context.Context, profileID int64, ps *profileScrape
 	// Like spawn, the scrape must not cross a mutation/deletion boundary
 	// on the pre-mutation machine. The probe is daemon-originated, but it
 	// is still bytes executed at the endpoint and obeys the same race rule.
-	current, err := s.mgr.q.GetSSHProfile(ctx, profileID)
-	if err != nil {
-		s.mgr.sshConn.Drop(cp.ID)
-		return
-	}
-	if !cp.EndpointEquals(current.Host, int(current.Port), current.User) {
-		s.mgr.sshConn.Drop(cp.ID)
+	if !s.revalidateEndpoint(ctx, cp, profileID) {
 		return
 	}
 	// Snapshot the channel set once per cycle: the table and the
@@ -213,6 +209,29 @@ func (s *scraper) scrape(ctx context.Context, profileID int64, ps *profileScrape
 	ps.bound = bound
 	ps.scrapedAt = time.Now()
 	ps.mu.Unlock()
+}
+
+// revalidateEndpoint enforces the mutation/deletion boundary between
+// connect and probe: false means the scrape must not execute. The drop is
+// deletion-or-mutation-only: any other read failure — above all the
+// loop's own cancellation when the last session untracks — is not
+// evidence about the endpoint, and dropping the multiplexed transport
+// for it can kill sessions a concurrent re-track just spawned (SSH death
+// is honest death; there is no resume to paper over a spurious drop).
+// remote.go's spawn path already encodes exactly this split.
+func (s *scraper) revalidateEndpoint(ctx context.Context, cp conn.Profile, profileID int64) bool {
+	current, err := s.mgr.q.GetSSHProfile(ctx, profileID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			s.mgr.sshConn.Drop(cp.ID)
+		}
+		return false
+	}
+	if !cp.EndpointEquals(current.Host, int(current.Port), current.User) {
+		s.mgr.sshConn.Drop(cp.ID)
+		return false
+	}
+	return true
 }
 
 // scrapeConnProfile re-derives the connection profile — the same

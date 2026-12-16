@@ -118,6 +118,42 @@ func TestCorrelateAmbiguityDegrades(t *testing.T) {
 	}
 }
 
+// The basename fallback crosses distinct paths: a descriptor rooted at
+// an out-of-PATH shell copy still matches a foreign login shell through
+// basename+tail, and the pair degrades exactly like identical argvs.
+// This is the contract consumers must shape their evidence around —
+// measured live, shared-host test shells colliding through this fallback
+// were indistinguishable from correlation failure.
+func TestCorrelateBasenameFallbackCrossMatchDegrades(t *testing.T) {
+	dup := fixtureTable + `   2000    2000     900 ?        Ss   sshd            sshd: devin [priv]
+   2005    2005    2000 ?        S    sshd            sshd: devin@pts/3
+   2010    2010    2005 pts/3    Ss+  sh              /opt/copy/sh -l
+`
+	table := ParsePS(dup)
+	// the descriptor's absolute path does not exist verbatim anywhere
+	// in the table — only the pts/3 copy matches exactly, and the pts/0
+	// fixture shell matches through basename+tail: two roots, no binding.
+	got := Correlate(table, []ChannelDescriptor{
+		{SessionID: "s_copy", Argv: []string{"/opt/copy/sh", "-l"}},
+	})
+	if len(got) != 0 {
+		t.Errorf("basename-crossed shells must degrade, got %+v", got)
+	}
+	// without the foreign shell the exact match binds — the fallback
+	// never prevents a genuinely unique identity from resolving.
+	single := ParsePS(`      1       1       0 ?        Ss   systemd         /usr/lib/systemd/systemd --system
+   2000    2000     900 ?        Ss   sshd            sshd: devin [priv]
+   2005    2005    2000 ?        S    sshd            sshd: devin@pts/3
+   2010    2010    2005 pts/3    Ss+  sh              /opt/copy/sh -l
+`)
+	got = Correlate(single, []ChannelDescriptor{
+		{SessionID: "s_copy", Argv: []string{"/opt/copy/sh", "-l"}},
+	})
+	if fg, ok := got["s_copy"]; !ok || fg.PID != 2010 {
+		t.Errorf("unique exact match must bind, got %+v ok=%v", got["s_copy"], ok)
+	}
+}
+
 // env-overlayed spawns exec through — the scrape sees the inner argv.
 func TestCorrelateEnvOverlayExecThrough(t *testing.T) {
 	table := ParsePS(fixtureTable)

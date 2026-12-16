@@ -7,7 +7,11 @@ package server
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -26,6 +30,31 @@ func psProbes(rig *sshTestRig) int {
 	return n
 }
 
+// uniqueShellPath links the host /bin/sh under a per-test, uniquely
+// NAMED path so the iteration's remote argv is unique on the SHARED host
+// process table — in exact form AND in basename. Correlation here is
+// kernel truth, not a sandbox: shells left lingering by other tests —
+// real sshd reaps dead transport connections only after its own timeout,
+// so a matrix iteration's interactive shell can outlive it by minutes —
+// and parallel packages spawn login shells of their own. Two shells
+// matching on basename+tail are correctly unbindable (the conservative-
+// correlation contract), so any generic shell identity makes the binding
+// assertions environment-dependent rather than evidence: measured live,
+// a foreign `/bin/sh -l` root defeats plain unique-path isolation through
+// argvMatch's login-shell basename fallback.
+func uniqueShellPath(t *testing.T) string {
+	t.Helper()
+	var randBytes [4]byte
+	if _, err := rand.Read(randBytes[:]); err != nil {
+		t.Fatalf("rand: %v", err)
+	}
+	link := filepath.Join(t.TempDir(), "sh"+hex.EncodeToString(randBytes[:]))
+	if err := os.Symlink("/bin/sh", link); err != nil {
+		t.Fatalf("shell link: %v", err)
+	}
+	return link
+}
+
 // The flagship: a live ssh session is scraped on cadence, the remote
 // shell binds, and a foreground job change surfaces as the new
 // foreground process — remote detection producing the same Info shape
@@ -34,8 +63,9 @@ func TestSSHScrapeEndToEnd(t *testing.T) {
 	rig := newSSHRig(t)
 	id := trustedProfile(t, rig)
 
+	shellPath := uniqueShellPath(t)
 	status, env := rig.do(t, "POST", "/api/sessions",
-		fmt.Sprintf(`{"target":"ssh:%d","shell":"/bin/sh","cols":100,"rows":30}`, id))
+		fmt.Sprintf(`{"target":"ssh:%d","shell":%q,"cols":100,"rows":30}`, id, shellPath))
 	if status != 201 {
 		t.Fatalf("spawn status %d: %v", status, env)
 	}
@@ -59,12 +89,13 @@ func TestSSHScrapeEndToEnd(t *testing.T) {
 		}
 		return info.Name()
 	}
+	shellName := filepath.Base(shellPath)
 	deadline = time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) && fgName() == "" {
 		time.Sleep(150 * time.Millisecond)
 	}
-	if got := fgName(); got != "sh" {
-		t.Fatalf("foreground = %q, want sh — channel root never bound", got)
+	if got := fgName(); got != shellName {
+		t.Fatalf("foreground = %q, want %q — channel root never bound", got, shellName)
 	}
 
 	// Drive a foreground job over the WS byte plane: sleep becomes the
@@ -123,7 +154,7 @@ func TestSSHScrapeIdleNeverScraped(t *testing.T) {
 
 	// Spawn then kill a session: scraping stops with the last death.
 	status, env := rig.do(t, "POST", "/api/sessions",
-		fmt.Sprintf(`{"target":"ssh:%d","shell":"/bin/sh","cols":100,"rows":30}`, id))
+		fmt.Sprintf(`{"target":"ssh:%d","shell":%q,"cols":100,"rows":30}`, id, uniqueShellPath(t)))
 	if status != 201 {
 		t.Fatalf("spawn %d: %v", status, env)
 	}
