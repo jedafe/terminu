@@ -155,6 +155,30 @@ func (h *Host) prepare() error {
 	return nil
 }
 
+// ExitedForTest reports whether the host lifecycle has ended — the
+// retiring drain completing closes exitNow, which is exactly process
+// exit for a real deployment. Test harnesses use it to prove drain
+// completion; production never observes itself this way.
+func (h *Host) ExitedForTest() bool {
+	select {
+	case <-h.exitNow:
+		return true
+	default:
+		return false
+	}
+}
+
+// writeRetiredMarker persists the clean-retirement fact — the evidence
+// that lets a later control distinguish drained-and-exited from crashed.
+// Failure is logged, never fatal: tombstones remain the load-bearing
+// exit truth and the worst case is conservative misclassification.
+func (h *Host) writeRetiredMarker() {
+	buf := []byte(fmt.Sprintf(`{"retired":true,"time_ms":%d}`, time.Now().UnixMilli()))
+	if err := atomicWrite(h.meta.dir, "retired.json", buf); err != nil {
+		h.log.Warn("retirement marker write failed — classification degrades conservatively", "err", err)
+	}
+}
+
 // StopForTest force-drains the host — every session terminated with
 // real process-group semantics, then the lifecycle exits. Production
 // never calls this: host survival across control death is the entire

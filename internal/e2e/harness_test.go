@@ -217,6 +217,15 @@ type nodeRig struct {
 
 func startNode(t *testing.T, bundleText string) *nodeRig {
 	t.Helper()
+	return startNodeGen(t, bundleText, "")
+}
+
+// startNodeGen starts the node with an optional build-generation override —
+// the upgrade simulation needs deterministic generation identity rather
+// than the shared test binary's measurement, because every control in one
+// test binary would otherwise measure the same generation.
+func startNodeGen(t *testing.T, bundleText, generation string) *nodeRig {
+	t.Helper()
 	dir := t.TempDir()
 	cfg := nodecfg.Defaults()
 	cfg.StateDir = dir
@@ -287,6 +296,9 @@ func startNode(t *testing.T, bundleText string) *nodeRig {
 	ctl, err := newTestControl(cfg, central, keys, log, &hosts)
 	if err != nil {
 		t.Fatalf("control construct: %v", err)
+	}
+	if generation != "" {
+		ctl.SetGenerationForTest(generation)
 	}
 	rig.ctl = ctl
 	cctx, ccancel := context.WithCancel(context.Background())

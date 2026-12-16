@@ -134,8 +134,11 @@ func TestBudgetDetectionLatency(t *testing.T) {
 	central := startCentral(t)
 	bundle := central.createEnrollment()
 	node := startNode(t, bundle)
-	waitFor(t, "node channel online", 10*time.Second, func() bool {
-		return central.nodes.State(node.nodeID).Online
+	// dispatch-readiness is reconciliation, never mere authentication —
+	// operations lawfully refuse on an unreconciled channel, so measuring
+	// anything through a spawn requires the durable-truth round trip
+	waitFor(t, "node channel reconciled", 10*time.Second, func() bool {
+		return central.nodes.State(node.nodeID).Reconciled
 	})
 	code, out := central.do("POST", "/api/sessions",
 		fmt.Sprintf(`{"target":"node:%s","shell":"/bin/sh"}`, node.nodeID))

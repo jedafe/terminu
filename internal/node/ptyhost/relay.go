@@ -237,6 +237,11 @@ func (h *Host) checkRetireDrain() {
 	}
 	h.mu.Unlock()
 	if drained {
+		// the retirement marker is control's post-restart classification
+		// evidence: a drained host exiting by design must never read as
+		// dead_crashed. Tombstones are already durable — the marker is
+		// the last write before the process leaves.
+		h.writeRetiredMarker()
 		select {
 		case <-h.exitNow:
 		default:

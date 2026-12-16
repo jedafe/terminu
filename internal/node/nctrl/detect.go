@@ -435,10 +435,12 @@ func (c *Control) dropDetection(sid string) {
 // the host gate obtains current snapshot/process truth — and the next
 // evaluation is labeled trigger reconcile, emitting even when unchanged.
 func (c *Control) refreshDetectionAfterReconcile() {
-	host := c.liveHost()
-	if host == nil {
-		return
+	for _, host := range c.liveHostsSnapshot() {
+		c.refreshHostDetection(host)
 	}
+}
+
+func (c *Control) refreshHostDetection(host *hostConn) {
 	host.mu.Lock()
 	ids := make([]string, 0, len(host.sessions))
 	for id := range host.sessions {

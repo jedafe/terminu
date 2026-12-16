@@ -151,6 +151,10 @@ func (c *Control) serveMachine(ctx context.Context) error {
 		c.mcMu.Unlock()
 	}()
 
+	// dead-process validation resolves before assembly — inventory truth
+	// must distinguish crash evidence from still-adopting expectation
+	c.validateAdoptionEvidence()
+
 	// inventory must be the first post-handshake logical application
 	// message — assembled from the adopted host picture
 	if err := c.sendMachineInventory(ctx, mconn); err != nil {

@@ -35,11 +35,15 @@ import (
 // so surviving hosts re-adopt instead of orphaning live PTYs.
 const pairingFile = "control.json"
 
-// pairing is the durable control-plane identity evidence.
+// pairing is the durable control-plane identity evidence. The rendezvous
+// is recorded exactly rather than rederived — control never guesses what
+// a survivor dials, and the name format stays free to evolve without
+// stranding same-boot adoption across upgrades.
 type pairing struct {
 	Generation string `json:"generation"`
 	Instance   string `json:"instance"`
 	BootID     string `json:"boot_id"`
+	Rendezvous string `json:"rendezvous,omitempty"`
 }
 
 // Control is the node-control daemon state machine.
@@ -66,16 +70,28 @@ type Control struct {
 	// probe licensing — exact-executable pin evidence under central permit
 	probes *probeState
 
-	// rendezvous ownership
-	listener net.Listener
+	// rendAddr is the current generation instance's exact rendezvous —
+	// recorded into the pairing at launch so restart adoption reads
+	// evidence rather than rederiving a possibly-evolved name format
 	rendAddr string
 
-	// host process — nil when control restarted and adopts instead
-	hostCmd *exec.Cmd
+	// multi-generation host management (§15): control owns one
+	// rendezvous listener per generation instance — launched or adopted —
+	// and manages every same-boot surviving generation until it drains.
+	// The one-generation model stranded sessions across upgrades; the
+	// drain model keeps old generations managed-but-retiring while new
+	// spawns land on the current generation only.
+	listenMu  sync.Mutex
+	listeners map[string]net.Listener // instance → rendezvous listener
 
-	// adoptingRestart is set when the durable pairing was reused —
-	// no new host launches; the survivor dials in
-	adoptingRestart bool
+	// hostCmds tracks directly-launched host processes for crash-boundary
+	// evidence — systemd-launched and adopted hosts have no child handle
+	hostCmds map[string]*exec.Cmd
+
+	// generationOverride is the test seam for upgrade simulation — the
+	// production measurement is binary-content-derived; a test control
+	// can present as a different build generation. Must be set before Run.
+	generationOverride string
 
 	// journal is the bounded metadata-only diagnostic journal — nil when
 	// the open failed, because journal failure must never block control
@@ -87,9 +103,29 @@ type Control struct {
 	// same rendezvous, keeping the IPC path genuinely exercised
 	launchHostFn func(ctx context.Context, generation, instance, rendezvous string) error
 
-	// the current host IPC connection — one live generation initially
-	hostMu   sync.Mutex
-	hostConn *hostConn
+	// live host IPC connections keyed generation+"/"+instance — every
+	// adopted or launched generation with an active control link
+	hostMu sync.Mutex
+	hosts  map[string]*hostConn
+
+	// genEvidence is control's truth about generation instances without a
+	// live control link: adopting candidates, contradiction-unmanaged
+	// generations, boot/process death evidence. Entries persist for
+	// inventory reporting until central acknowledgment retires them.
+	genEvMu sync.Mutex
+	genEv   map[string]*genEvidence
+
+	// pendingSpawns routes frames for sessions whose spawn is dispatched
+	// but not yet accepted — the ordered-stream guarantee makes the
+	// target host correct before acceptance truth returns
+	pendingMu     sync.Mutex
+	pendingSpawns map[string]*hostConn
+
+	// retiredTombstones carries exit evidence scanned from dead/retired
+	// generations' durable files — reported until central-acked, then the
+	// files are deleted per the acknowledgment contract
+	retiredMu         sync.Mutex
+	retiredTombstones map[string]*scannedTombstone // session → evidence
 
 	// machine channel state — the live incarnation or nil
 	mcMu  sync.Mutex
@@ -112,6 +148,7 @@ type hostConn struct {
 	generation string
 	instance   string
 	inventory  *hcontrol.HostInventory // final-part assembled logical inventory
+	retiring   bool                    // drain-only — never a spawn target
 
 	mu       sync.Mutex
 	sessions map[string]*hcontrol.InventorySession
@@ -190,19 +227,25 @@ func New(cfg nodecfg.Config, store *binding.Store, central *binding.Central, key
 		return nil, fmt.Errorf("generation measurement: %w", err)
 	}
 	c := &Control{
-		cfg:             cfg,
-		store:           store,
-		central:         central,
-		keys:            keys,
-		log:             log,
-		generation:      gen,
-		instance:        newInstance(),
-		bootID:          nclient.BootID(),
-		done:            make(chan struct{}),
-		ackedTombstones: map[string]bool{},
-		det:             newDetectState(),
-		detStop:         make(chan struct{}),
-		probes:          newProbeState(),
+		cfg:               cfg,
+		store:             store,
+		central:           central,
+		keys:              keys,
+		log:               log,
+		generation:        gen,
+		instance:          newInstance(),
+		bootID:            nclient.BootID(),
+		done:              make(chan struct{}),
+		ackedTombstones:   map[string]bool{},
+		det:               newDetectState(),
+		detStop:           make(chan struct{}),
+		probes:            newProbeState(),
+		listeners:         map[string]net.Listener{},
+		hostCmds:          map[string]*exec.Cmd{},
+		hosts:             map[string]*hostConn{},
+		genEv:             map[string]*genEvidence{},
+		retiredTombstones: map[string]*scannedTombstone{},
+		pendingSpawns:     map[string]*hostConn{},
 	}
 	// the diagnostic journal opens at construction — bounded, rotating,
 	// metadata-only. Open failure degrades to journalless operation with
@@ -214,20 +257,6 @@ func New(cfg nodecfg.Config, store *binding.Store, central *binding.Central, key
 	}
 	c.jlog("control_start generation=%s instance=%s boot_id=%s", c.generation, c.instance, c.bootID)
 
-	// restart adoption: a persisted pairing for the SAME generation means
-	// a surviving host may be retrying its rendezvous — reuse the exact
-	// instance identity so the rendezvous name matches what it dials
-	if p, err := c.loadPairing(); err == nil && p != nil && p.Generation == gen && p.BootID == c.bootID {
-		c.instance = p.Instance
-		c.adoptingRestart = true
-		log.Info("control restart: adopting prior generation pairing", "instance", p.Instance)
-	} else if p != nil && p.Generation == gen {
-		// same binary, different boot: no survivor can exist — the
-		// reboot took every process and the abstract socket with it.
-		// Reusing the pairing would only wait out a pointless grace in
-		// degraded truth; a fresh pairing launches the replacement now.
-		log.Info("control restart after reboot: fresh pairing, no adoption wait")
-	}
 	return c, nil
 }
 
@@ -250,7 +279,7 @@ func (c *Control) loadPairing() (*pairing, error) {
 // savePairing persists the pairing atomically before launch — a control
 // crash after launch but before persistence must not orphan the host.
 func (c *Control) savePairing() error {
-	p := pairing{Generation: c.generation, Instance: c.instance, BootID: c.bootID}
+	p := pairing{Generation: c.generation, Instance: c.instance, BootID: c.bootID, Rendezvous: c.rendAddr}
 	buf, err := json.Marshal(p)
 	if err != nil {
 		return err
@@ -324,26 +353,131 @@ func generationKey() (string, error) {
 	return "g_" + hex.EncodeToString(sum[:8]), nil
 }
 
-// rendezvousName is the Linux abstract socket name for this instance.
-func rendezvousName(instance string) string {
+// rendezvousName is the spec-shaped Linux abstract socket name — node
+// identity, generation key, and the random instance component — so live
+// socket diagnostics carry exact ownership truth. Legacy instances used
+// the instance-only shape; adoption never rederives names, it reads the
+// recorded rendezvous evidence, so the formats coexist across upgrades.
+func rendezvousNameFor(nodeID, generation, instance string) string {
+	return "\x00terminu-node-" + nodeID + "-" + generation + "-" + instance
+}
+
+// legacyRendezvousName is the pre-multi-generation instance-only shape —
+// kept solely for same-boot adoption of hosts launched before the naming
+// gained generation/node identity.
+func legacyRendezvousName(instance string) string {
 	return "\x00terminu-node-control-" + instance
 }
 
-// Run executes the control lifecycle: rendezvous ownership, host
-// launch/adoption, then the machine client loop. It blocks until shutdown.
+// Run executes the control lifecycle: generation-evidence scan, rendezvous
+// ownership per adoptable instance, host launch/adoption, then the machine
+// client loop. It blocks until shutdown.
 func (c *Control) Run(ctx context.Context) error {
-	// rendezvous first — hosts cannot connect before the listener exists
-	addr := rendezvousName(c.instance)
-	l, err := net.ListenUnix("unix", &net.UnixAddr{Name: addr, Net: "unix"})
-	if err != nil {
-		return fmt.Errorf("rendezvous listen: %w", err)
+	// the test seam resolves before any generation-keyed decision —
+	// production never overrides; upgrade simulation requires it
+	if c.generationOverride != "" {
+		c.generation = c.generationOverride
 	}
-	c.listener = l
-	c.rendAddr = addr
-	defer l.Close()
-	c.log.Info("rendezvous owned", "instance", c.instance, "generation", c.generation)
 
-	go c.acceptLoop()
+	// multi-generation startup (§15): scan durable host evidence first —
+	// every same-boot generation instance with runtime proof is an
+	// adoption candidate and gets its exact rendezvous listener recreated
+	// BEFORE any launch decision, so survivors never redial into absence.
+	candidates, deadBoot, retired := c.scanHostEvidence()
+	for _, rr := range retired {
+		// drained and exited by design — terminal retiring evidence with
+		// zero sessions is exactly what central acknowledgment retires;
+		// its durable tombstones are the exit truth that must reconcile
+		c.noteEvidence(&genEvidence{
+			Generation: rr.Generation, Instance: rr.Instance,
+			State: hcontrol.LifecycleRetiring, BootID: rr.BootID, Build: rr.Build,
+			ProtoMin: rr.ProtoMin, ProtoMax: rr.ProtoMax, PID: rr.PID,
+		})
+		c.scanRetiredTombstones(filepath.Join(c.cfg.StateDir, "hosts", rr.Generation+"-"+rr.Instance), rr.Generation, rr.Instance)
+	}
+	for _, rr := range deadBoot {
+		c.noteEvidence(&genEvidence{
+			Generation: rr.Generation, Instance: rr.Instance,
+			State: "dead_on_older_boot", BootID: rr.BootID, Build: rr.Build,
+			ProtoMin: rr.ProtoMin, ProtoMax: rr.ProtoMax, PID: rr.PID,
+		})
+		// the reboot took the host with everything else — its durable
+		// tombstones are the only exit truth central can still reconcile
+		c.scanRetiredTombstones(filepath.Join(c.cfg.StateDir, "hosts", rr.Generation+"-"+rr.Instance), rr.Generation, rr.Instance)
+	}
+
+	// the pairing is control's own launch-intent record: same generation
+	// plus same boot means a survivor may be retrying its rendezvous
+	var pairingInstance string
+	if p, err := c.loadPairing(); err == nil && p != nil && p.Generation == c.generation && p.BootID == c.bootID {
+		pairingInstance = p.Instance
+		c.log.Info("control restart: adopting prior generation pairing", "instance", p.Instance)
+	}
+
+	// adoption candidates: runtime-evidenced same-boot generations, plus
+	// the pairing instance when it lacks runtime proof (the host may have
+	// died before its first write — evidence of nothing owned). The
+	// rendezvous is always the recorded evidence — a legacy-format name
+	// for pre-migration pairings, never a rederived guess.
+	var pairingRendezvous string
+	if p, err := c.loadPairing(); err == nil && p != nil && p.Generation == c.generation && p.BootID == c.bootID {
+		pairingRendezvous = p.Rendezvous
+	}
+	type candidate struct {
+		generation, instance, rendezvous string
+		rr                               *runtimeRecord
+	}
+	seen := map[string]bool{}
+	var adopting []candidate
+	for _, rr := range candidates {
+		key := genKey(rr.Generation, rr.Instance)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		adopting = append(adopting, candidate{rr.Generation, rr.Instance, rr.Rendezvous, rr})
+	}
+	if pairingInstance != "" && !seen[genKey(c.generation, pairingInstance)] {
+		rv := pairingRendezvous
+		if rv == "" {
+			rv = legacyRendezvousName(pairingInstance)
+		}
+		adopting = append(adopting, candidate{c.generation, pairingInstance, rv, nil})
+		seen[genKey(c.generation, pairingInstance)] = true
+	}
+
+	// listeners first — survivors redial against absence otherwise
+	currentAdopting := false
+	for _, cand := range adopting {
+		if cand.rendezvous == "" {
+			continue // no recorded rendezvous is no adoption path — honest absence
+		}
+		if _, err := c.listenInstance(cand.instance, cand.rendezvous); err != nil {
+			return err
+		}
+		ev := &genEvidence{
+			Generation: cand.generation, Instance: cand.instance,
+			State: "adopting", BootID: c.bootID,
+		}
+		if cand.rr != nil {
+			ev.Build = cand.rr.Build
+			ev.ProtoMin = cand.rr.ProtoMin
+			ev.ProtoMax = cand.rr.ProtoMax
+			ev.PID = cand.rr.PID
+			ev.Rendezvous = cand.rr.Rendezvous
+		}
+		c.noteEvidence(ev)
+		if cand.generation == c.generation {
+			currentAdopting = true
+		}
+	}
+	defer func() {
+		c.listenMu.Lock()
+		for _, l := range c.listeners {
+			l.Close()
+		}
+		c.listenMu.Unlock()
+	}()
 
 	// detection evaluation worker — single goroutine, latest-state
 	// coalescing is structural (one pending evaluation per session)
@@ -357,67 +491,97 @@ func (c *Control) Run(ctx context.Context) error {
 		c.detWg.Wait()
 	}()
 
-	// adoption discipline: look for a surviving host of the same
-	// generation before launching a new one. Control restart uses the
-	// same instance rendezvous only when the state directory proves the
-	// pairing; a cold control start launches fresh.
-	if err := c.launchHost(ctx); err != nil {
-		return fmt.Errorf("host launch: %w", err)
+	// cold start: no current-generation survivor exists — launch fresh.
+	// When a current-generation candidate is adopting, control waits:
+	// launching a competing instance would fork the generation.
+	if !currentAdopting {
+		if err := c.launchHost(ctx); err != nil {
+			return fmt.Errorf("host launch: %w", err)
+		}
 	}
 
 	// adoption grace: resolve the local picture before dialing central —
 	// runtime truth may not race ahead of what control actually owns.
 	// The bounded grace is the spec's formula: host handshake timeout
 	// plus two maximum reconnect-backoff intervals — the survivor's
-	// worst-case redial cadence, never an invented constant.
+	// worst-case redial cadence, never an invented constant. Resolution
+	// completes early once every candidate has adopted or degraded.
 	grace := time.Duration(c.cfg.HandshakeTimeoutS)*time.Second +
 		2*time.Duration(c.cfg.ReconnectMaxS)*time.Second
 	deadline := time.Now().Add(grace)
-	for !c.hostAdopted() && time.Now().Before(deadline) {
+	for !c.adoptionResolved() && time.Now().Before(deadline) {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-time.After(50 * time.Millisecond):
 		}
 	}
-	if !c.hostAdopted() {
-		c.log.Warn("host adoption grace expired — central connection proceeds with degraded truth")
-		c.jlog("host_adoption_grace_expired instance=%s", c.instance)
-	} else {
-		c.jlog("host_adopted instance=%s", c.instance)
+	// unresolved candidates degrade by validated process truth: a dead
+	// PID is crash evidence; a live process that never handshook is
+	// unmanaged — never spawned into, never signaled by implication
+	for _, ev := range c.evidenceSnapshot() {
+		if ev.State != "adopting" {
+			continue
+		}
+		if ev.PID != 0 && !processLive(ev.PID) {
+			ev.State = "dead_crashed"
+			c.noteEvidence(ev)
+			c.scanRetiredTombstones(filepath.Join(c.cfg.StateDir, "hosts", ev.Generation+"-"+ev.Instance), ev.Generation, ev.Instance)
+			c.jlog("generation_dead_crashed generation=%s instance=%s", ev.Generation, ev.Instance)
+		} else {
+			ev.State = "unmanaged"
+			c.noteEvidence(ev)
+			c.jlog("generation_unmanaged generation=%s instance=%s reason=adoption_timeout", ev.Generation, ev.Instance)
+			c.log.Warn("generation adoption timed out — unmanaged, never re-owned",
+				"generation", ev.Generation, "instance", ev.Instance)
+		}
+	}
+
+	// the current generation failed to adopt or was never launched into
+	// a surviving instance — launch the replacement now. Old unmanaged
+	// instances keep their sessions unowned; the fresh instance is a
+	// distinct generation instance, never a second owner.
+	if c.placementHost() == nil {
+		if err := c.launchHost(ctx); err != nil {
+			c.log.Warn("post-grace host launch failed — degraded but honest", "err", err)
+		}
 	}
 
 	return c.machineLoop(ctx)
 }
 
-// hostAdopted reports whether the live generation has completed inventory.
-func (c *Control) hostAdopted() bool {
-	c.hostMu.Lock()
-	defer c.hostMu.Unlock()
-	return c.hostConn != nil && c.hostConn.inventory != nil
-}
-
-// launchHost starts the PTY host through the configured launcher seam —
-// production's detached child is never in control's
-// lifetime cgroup path semantics: KillMode=process under systemd means
-// control restarts must not sweep the host; in-process launching keeps
-// them independent because the host is its own process with its own
-// lifecycle loop.
+// launchHost starts a fresh instance of the current generation through
+// the configured launcher seam — production's detached child is never in
+// control's lifetime cgroup path semantics: KillMode=process under
+// systemd means control restarts must not sweep the host; in-process
+// launching keeps them independent because the host is its own process
+// with its own lifecycle loop. Each launch allocates a fresh random
+// instance and its own rendezvous — a stale or crashed instance is never
+// mistaken for the live one.
 func (c *Control) launchHost(ctx context.Context) error {
-	if c.adoptingRestart {
-		// a surviving host of this exact generation-instance retries the
-		// rendezvous we now own — launching a second copy would fork the
-		// generation into competing instances
-		c.log.Info("awaiting surviving host adoption", "instance", c.instance)
-		c.jlog("host_adoption_await instance=%s", c.instance)
-		return nil
+	instance := newInstance()
+	nodeID := ""
+	if c.central != nil {
+		nodeID = c.central.NodeID
 	}
+	rendAddr := rendezvousNameFor(nodeID, c.generation, instance)
+	if _, err := c.listenInstance(instance, rendAddr); err != nil {
+		return err
+	}
+	c.rendAddr = rendAddr
+	// the pairing records the current-generation launch intent — restart
+	// adoption keys on it before any runtime proof can exist
+	c.instance = instance
 	if err := c.savePairing(); err != nil {
 		return fmt.Errorf("pairing persistence before launch: %w", err)
 	}
+	c.noteEvidence(&genEvidence{
+		Generation: c.generation, Instance: instance,
+		State: "adopting", BootID: c.bootID,
+	})
 	if c.launchHostFn != nil {
-		err := c.launchHostFn(ctx, c.generation, c.instance, c.rendAddr)
-		c.jlog("host_launch generation=%s instance=%s err=%v", c.generation, c.instance, err != nil)
+		err := c.launchHostFn(ctx, c.generation, instance, rendAddr)
+		c.jlog("host_launch generation=%s instance=%s err=%v", c.generation, instance, err != nil)
 		return err
 	}
 	exe, err := os.Executable()
@@ -429,13 +593,13 @@ func (c *Control) launchHost(ctx context.Context) error {
 	// hosts with correct environment propagation; elsewhere the detached
 	// direct exec is the fallback mode the spec calls manual/fallback
 	if systemdUserAvailable() {
-		if err := launchHostSystemd(ctx, exe, c.generation, c.instance, c.rendAddr, c.cfg.StateDir); err != nil {
+		if err := launchHostSystemd(ctx, exe, c.generation, instance, rendAddr, c.cfg.StateDir); err != nil {
 			return err
 		}
-		c.log.Info("pty-host launched as transient user service", "generation", c.generation)
+		c.log.Info("pty-host launched as transient user service", "generation", c.generation, "instance", instance)
 		return nil
 	}
-	cmd := exec.Command(exe, "pty-host", c.generation, c.instance, c.rendAddr)
+	cmd := exec.Command(exe, "pty-host", c.generation, instance, rendAddr)
 	cmd.Stdout = nil
 	cmd.Stderr = nil
 	// detach: the host must survive control death — no process-group kill
@@ -444,43 +608,56 @@ func (c *Control) launchHost(ctx context.Context) error {
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("pty-host start: %w", err)
 	}
-	c.hostCmd = cmd
-	c.log.Info("pty-host launched", "pid", cmd.Process.Pid, "generation", c.generation)
+	c.hostCmds[instance] = cmd
+	c.log.Info("pty-host launched", "pid", cmd.Process.Pid, "generation", c.generation, "instance", instance)
 	// reap in background — a dead host with live control is a crash
 	// boundary the inventory/host_status path reports honestly
 	go func() {
 		_ = cmd.Wait()
-		c.log.Warn("pty-host exited", "generation", c.generation)
-		c.jlog("host_exited generation=%s instance=%s", c.generation, c.instance)
-		c.hostDied()
+		c.log.Warn("pty-host exited", "generation", c.generation, "instance", instance)
+		c.jlog("host_exited generation=%s instance=%s", c.generation, instance)
+		c.hostDied(c.generation, instance)
 	}()
 	return nil
 }
 
 // hostDied records the group-failure boundary — the machine inventory and
 // host_status evidence carry it rather than inventing host survival.
-func (c *Control) hostDied() {
+func (c *Control) hostDied(generation, instance string) {
+	key := genKey(generation, instance)
 	c.hostMu.Lock()
-	if c.hostConn != nil {
-		c.hostConn.conn.Close()
-		c.hostConn = nil
+	if h, ok := c.hosts[key]; ok {
+		h.conn.Close()
+		delete(c.hosts, key)
 	}
 	c.hostMu.Unlock()
 }
 
 // Shutdown stops the control plane — hosts keep PTYs alive by design.
+// Closing the listeners is exactly what makes the abstract rendezvous
+// names evaporate so a restarting control rebinds cleanly while
+// surviving hosts keep retrying.
 func (c *Control) Shutdown() {
 	c.once.Do(func() {
 		close(c.done)
-		if c.listener != nil {
-			c.listener.Close()
+		c.listenMu.Lock()
+		for _, l := range c.listeners {
+			l.Close()
 		}
+		c.listenMu.Unlock()
 		c.hostMu.Lock()
-		if c.hostConn != nil {
-			c.hostConn.conn.Close()
+		for _, h := range c.hosts {
+			h.conn.Close()
 		}
 		c.hostMu.Unlock()
 	})
+}
+
+// SetGenerationForTest overrides the measured build generation — the
+// upgrade-drain simulation seam. Must be called before Run; production
+// never overrides because generation identity is binary truth.
+func (c *Control) SetGenerationForTest(generation string) {
+	c.generationOverride = generation
 }
 
 // version is the node build fact reported in handshakes/inventory.

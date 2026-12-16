@@ -6,6 +6,8 @@ package nctrl
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"runtime"
 	"time"
 
@@ -137,7 +139,7 @@ func (c *Control) machineBinaryFrame(ctx context.Context, hdr *ncontrol.BinaryHe
 		c.log.Warn("unexpected central binary type", "type", hdr.Type)
 		return
 	}
-	host := c.liveHost()
+	host := c.hostForSession(hdr.SessionID)
 	if host == nil {
 		return // no owner — bytes drop honestly; central sees no ack
 	}
@@ -150,22 +152,28 @@ func (c *Control) machineBinaryFrame(ctx context.Context, hdr *ncontrol.BinaryHe
 	}, payload)
 }
 
-// forwardToHost writes one control frame to the live host — a missing
-// host means the instruction cannot apply; central reconciles through
-// inventory/spawn truth rather than receiving invented success.
+// forwardToHost routes one session-scoped control frame to its owning
+// generation — multi-generation management means sessions live across
+// generations and only the owner may receive the instruction. A missing
+// owner means the instruction cannot apply; central reconciles through
+// inventory/spawn truth rather than receiving invented success. Spawn is
+// the exception: it creates ownership, so it routes by placement policy
+// to the current generation, never to a retiring or non-current one.
 func (c *Control) forwardToHost(frame any, sessionID string) {
-	host := c.liveHost()
+	var host *hostConn
+	if _, isSpawn := frame.(*hcontrol.Spawn); isSpawn {
+		host = c.placementHost()
+	} else {
+		host = c.hostForSession(sessionID)
+	}
 	if host == nil {
-		c.log.Warn("no live host for central intent", "session", sessionID)
+		c.log.Warn("no owning host for central intent", "session", sessionID)
 		return
 	}
+	if _, isSpawn := frame.(*hcontrol.Spawn); isSpawn {
+		c.noteSpawnDispatched(sessionID, host)
+	}
 	host.writeControl(frame)
-}
-
-func (c *Control) liveHost() *hostConn {
-	c.hostMu.Lock()
-	defer c.hostMu.Unlock()
-	return c.hostConn
 }
 
 func (h *hostConn) writeControl(frame any) {
@@ -189,9 +197,11 @@ func (h *hostConn) writeBinary(hdr *hcontrol.BinaryHeader, payload []byte) {
 }
 
 // applyInventoryAck filters durable-acked evidence out of future
-// inventories and forwards per-session input final acknowledgments.
+// inventories, forwards per-session input final acknowledgments to their
+// owning generation, retires acked dead-generation evidence, and deletes
+// acked scanned-tombstone files — the acknowledgment contract is the only
+// path that may retire host-owned evidence.
 func (c *Control) applyInventoryAck(ack *ncontrol.InventoryAck) {
-	host := c.liveHost()
 	tombAcked := map[string]bool{}
 	for _, sid := range ack.TombstonesAcked {
 		tombAcked[sid] = true
@@ -201,8 +211,29 @@ func (c *Control) applyInventoryAck(ack *ncontrol.InventoryAck) {
 		c.ackedTombstones[sid] = true
 	}
 	c.ackedMu.Unlock()
+
+	// scanned tombstone files retire on acknowledgment — deletion is
+	// control's only write into host-owned evidence, exactly as contracted
+	c.retiredMu.Lock()
+	for sid := range tombAcked {
+		st, ok := c.retiredTombstones[sid]
+		if !ok {
+			continue
+		}
+		delete(c.retiredTombstones, sid)
+		go os.Remove(filepath.Join(st.hostDir, "tombstones", sid+".json"))
+	}
+	c.retiredMu.Unlock()
+
+	// dead/empty generation evidence retires on acknowledgment — and the
+	// metadata directory itself once no unacked tombstone evidence remains
+	for _, ga := range ack.GenerationsAcked {
+		c.dropEvidence(ga.Generation, ga.Instance)
+		c.retireGenerationMetadata(ga.Generation, ga.Instance)
+	}
+
 	for _, entry := range ack.InputFinalAcked {
-		if host != nil {
+		if host := c.hostForSession(entry.SessionID); host != nil {
 			host.writeControl(&hcontrol.InputFinalAck{
 				Envelope:     hcontrol.Envelope{V: 1, Type: hcontrol.TInputFinalAck},
 				SessionID:    entry.SessionID,
@@ -217,6 +248,7 @@ func (c *Control) applyInventoryAck(ack *ncontrol.InventoryAck) {
 func (c *Control) hostControlFrame(host *hostConn, frame any) {
 	switch f := frame.(type) {
 	case *hcontrol.SpawnResult:
+		c.resolveSpawnPending(f.SessionID)
 		host.noteSpawned(f)
 		c.emitMachine(&ncontrol.SpawnResult{
 			Envelope:   ncontrol.Envelope{V: 1, Type: ncontrol.TSpawnResult},
@@ -397,12 +429,13 @@ func translateFinals(in []hcontrol.InputFinal) []ncontrol.InputFinal {
 
 // --- machine inventory assembly ---
 
-// sendMachineInventory builds the one logical inventory from the adopted
-// host picture — the first post-handshake application message. Evidence
-// central already acknowledged is filtered rather than re-reported
-// forever.
+// sendMachineInventory builds the one logical inventory aggregated across
+// every generation — live-connected hosts contribute their reconciled
+// pictures; disconnected generations contribute lifecycle evidence;
+// dead/retired generations contribute their scanned durable tombstones.
+// Evidence central already acknowledged is filtered rather than
+// re-reported forever.
 func (c *Control) sendMachineInventory(ctx context.Context, mconn *mc) error {
-	host := c.liveHost()
 	inv := &ncontrol.Inventory{
 		Envelope:    ncontrol.Envelope{V: 1, Type: ncontrol.TInventory},
 		Part:        0,
@@ -413,8 +446,15 @@ func (c *Control) sendMachineInventory(ctx context.Context, mconn *mc) error {
 			Version: version(), GOOS: runtime.GOOS, GOARCH: runtime.GOARCH,
 		},
 	}
-	if host != nil && host.inventory != nil {
+
+	c.ackedMu.Lock()
+	// pass 1: connected generations — sessions, tombstones, spawn
+	// evidence, lifecycle all flow from the reconciled host picture
+	for _, host := range c.liveHostsSnapshot() {
 		hi := host.inventory
+		if hi == nil {
+			continue
+		}
 		liveSessions, liveExits := host.livePicture()
 		for _, s := range liveSessions {
 			inv.Sessions = append(inv.Sessions, ncontrol.InventorySession{
@@ -432,7 +472,6 @@ func (c *Control) sendMachineInventory(ctx context.Context, mconn *mc) error {
 				InputFinalEvictedThrough: s.InputFinalEvictedThrough,
 			})
 		}
-		c.ackedMu.Lock()
 		for _, t := range hi.Tombstones {
 			if c.ackedTombstones[t.SessionID] {
 				continue
@@ -467,7 +506,6 @@ func (c *Control) sendMachineInventory(ctx context.Context, mconn *mc) error {
 				NextSeq:     e.NextSeq,
 			})
 		}
-		c.ackedMu.Unlock()
 		for _, fs := range hi.FailedSpawns {
 			inv.SpawnEvidence = append(inv.SpawnEvidence, ncontrol.SpawnEvidence{
 				SessionID: fs.SessionID,
@@ -476,7 +514,7 @@ func (c *Control) sendMachineInventory(ctx context.Context, mconn *mc) error {
 			})
 		}
 		lifecycle := hcontrol.LifecycleLive
-		if hi.Retiring {
+		if hi.Retiring || host.retiring {
 			lifecycle = hcontrol.LifecycleRetiring
 		}
 		inv.Generations = append(inv.Generations, ncontrol.GenerationState{
@@ -486,15 +524,67 @@ func (c *Control) sendMachineInventory(ctx context.Context, mconn *mc) error {
 			BootID:           hi.BootID,
 			Build:            ncontrol.Build{Version: hi.Build},
 			HostProtocol:     ncontrol.ProtoRange{Min: hi.ProtoMin, Max: hi.ProtoMax},
-			LiveSessions:     len(hi.Sessions),
+			LiveSessions:     len(liveSessions),
 			MetadataDegraded: hi.MetadataLoss,
 		})
-		inv.TombstoneOverflow = hi.TombstoneOverflow
-		inv.InputFinalOverflow = hi.InputFinalOverflow
-		inv.MetadataLoss = hi.MetadataLoss
-	} else {
-		// no adopted host — explicit degraded lifetime facts, never
-		// silence: central reconciles this as host-unavailable evidence
+		inv.TombstoneOverflow = inv.TombstoneOverflow || hi.TombstoneOverflow
+		inv.InputFinalOverflow = inv.InputFinalOverflow || hi.InputFinalOverflow
+		inv.MetadataLoss = inv.MetadataLoss || hi.MetadataLoss
+	}
+
+	// pass 2: disconnected generation evidence — adopting, unmanaged,
+	// dead classifications central needs for reconciliation truth
+	connected := map[string]bool{}
+	for _, host := range c.liveHostsSnapshot() {
+		connected[genKey(host.generation, host.instance)] = true
+	}
+	for _, ev := range c.evidenceSnapshot() {
+		if connected[genKey(ev.Generation, ev.Instance)] {
+			continue
+		}
+		inv.Generations = append(inv.Generations, ncontrol.GenerationState{
+			Generation:   ev.Generation,
+			Instance:     ev.Instance,
+			State:        ev.State,
+			BootID:       ev.BootID,
+			Build:        ncontrol.Build{Version: ev.Build},
+			HostProtocol: ncontrol.ProtoRange{Min: ev.ProtoMin, Max: ev.ProtoMax},
+		})
+		if ev.State != "live" {
+			inv.MetadataLoss = true
+		}
+	}
+
+	// pass 3: scanned tombstones of dead/retired generations — the
+	// durable exit truth that outlives the host that recorded it
+	c.retiredMu.Lock()
+	for _, st := range c.retiredTombstones {
+		if c.ackedTombstones[st.SessionID] {
+			continue
+		}
+		var codePtr *int
+		if st.CodePresent {
+			cd := st.Code
+			codePtr = &cd
+		}
+		inv.Tombstones = append(inv.Tombstones, ncontrol.Tombstone{
+			SessionID:   st.SessionID,
+			Generation:  st.Generation,
+			Instance:    st.Instance,
+			Outcome:     st.Outcome,
+			CodePresent: st.CodePresent,
+			Code:        codePtr,
+			ExitedAt:    msToRFC3339(st.ExitTimeMS),
+			BaseSeq:     st.BaseSeq,
+			NextSeq:     st.NextSeq,
+		})
+	}
+	c.retiredMu.Unlock()
+	c.ackedMu.Unlock()
+
+	// a completely hostless inventory is itself explicit degraded truth —
+	// central reconciles it as host-unavailable evidence, never silence
+	if len(inv.Generations) == 0 {
 		inv.Generations = append(inv.Generations, ncontrol.GenerationState{
 			Generation:   c.generation,
 			Instance:     c.instance,

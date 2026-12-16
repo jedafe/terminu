@@ -13,11 +13,11 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// acceptLoop owns the rendezvous listener — every connection is peer-
-// credential checked before any frame is read.
-func (c *Control) acceptLoop() {
+// acceptLoop owns one instance's rendezvous listener — every connection
+// is peer-credential checked before any frame is read.
+func (c *Control) acceptLoop(l net.Listener) {
 	for {
-		raw, err := c.listener.Accept()
+		raw, err := l.Accept()
 		if err != nil {
 			select {
 			case <-c.done:
@@ -60,11 +60,33 @@ func (c *Control) adoptOne(conn net.Conn) {
 	if !ok {
 		return
 	}
-	// generation/instance must match what control launched or adopts —
-	// a mismatch is contradiction evidence, never silent adoption
-	if hello.Generation != c.generation || hello.Instance != c.instance {
-		c.log.Warn("host generation/instance mismatch — refusing adoption",
-			"want", c.generation+"/"+c.instance, "got", hello.Generation+"/"+hello.Instance)
+	// generation/instance must match a registered adoption expectation —
+	// launched instances register at launch, survivors at startup scan.
+	// Anything else is contradiction evidence, never silent adoption.
+	key := genKey(hello.Generation, hello.Instance)
+	c.genEvMu.Lock()
+	ev, known := c.genEv[key]
+	c.genEvMu.Unlock()
+	c.hostMu.Lock()
+	_, connected := c.hosts[key]
+	c.hostMu.Unlock()
+	if !known && !connected {
+		c.log.Warn("host generation/instance unknown — refusing adoption",
+			"got", hello.Generation+"/"+hello.Instance)
+		return
+	}
+	// death evidence is terminal: central may already have errored the
+	// generation's sessions on it, and resurrection would contradict
+	// reported truth. Timeout-unmanaged differs — nothing was concluded
+	// about the sessions, so a clean validated handshake may re-adopt.
+	if known && (ev.State == "dead_crashed" || ev.State == "dead_on_older_boot") {
+		c.log.Warn("dead-evidenced generation attempted re-adoption — refused, never resurrected",
+			"generation", hello.Generation, "instance", hello.Instance)
+		return
+	}
+	if hello.BootID != c.bootID {
+		c.log.Warn("host boot mismatch — cross-boot adoption is impossible truth",
+			"instance", hello.Instance)
 		return
 	}
 	overlap := hcontrol.ProtoMax // maximum-overlap; v1 overlaps trivially
@@ -102,11 +124,31 @@ func (c *Control) adoptOne(conn net.Conn) {
 		host.sessions[s.SessionID] = &s
 	}
 	c.hostMu.Lock()
-	if c.hostConn != nil {
-		c.hostConn.conn.Close() // replaced — one live generation
+	if prior, ok := c.hosts[key]; ok {
+		prior.conn.Close() // a fresh validated connection replaces the stale one
 	}
-	c.hostConn = host
+	c.hosts[key] = host
 	c.hostMu.Unlock()
+	// spawn-in-flight entries pointing at the prior connection resolve
+	// here: sessions the fresh inventory proves live route through the
+	// live picture; anything else faced a broken dispatch boundary whose
+	// truth central reconciles through inventory evidence — never a
+	// stale pointer routing into a dead connection
+	c.pendingMu.Lock()
+	for sid, h := range c.pendingSpawns {
+		if h.generation == host.generation && h.instance == host.instance {
+			delete(c.pendingSpawns, sid)
+		}
+	}
+	c.pendingMu.Unlock()
+	// adoption replaces evidence with the stronger connected truth; a
+	// non-current generation immediately enters the drain lifecycle —
+	// managed for existing sessions, never a spawn target again
+	c.dropEvidence(hello.Generation, hello.Instance)
+	if hello.Generation != c.generation {
+		c.retireAdoptedHost(host)
+	}
+	c.jlog("host_adopted generation=%s instance=%s sessions=%d", hello.Generation, hello.Instance, len(inv.Sessions))
 	c.log.Info("host adopted", "generation", hello.Generation, "instance", hello.Instance,
 		"sessions", len(inv.Sessions), "tombstones", len(inv.Tombstones))
 
@@ -165,17 +207,49 @@ func (c *Control) readInventory(hc *hcontrol.Conn) (*hcontrol.HostInventory, err
 }
 
 // hostReadLoop steadies the adopted host connection — runtime truth
-// routes into the relay for the machine channel.
+// routes into the relay for the machine channel. Connection loss while
+// control lives is a transport boundary, not host death: the host keeps
+// its PTYs and redials this same rendezvous, so the instance re-enters
+// adopting evidence rather than degrading to unmanaged.
 func (c *Control) hostReadLoop(host *hostConn) {
 	for {
 		class, payload, err := host.conn.ReadFrame()
 		if err != nil {
-			c.log.Info("host connection ended", "err", err)
+			c.log.Info("host connection ended", "err", err, "instance", host.instance)
+			key := genKey(host.generation, host.instance)
 			c.hostMu.Lock()
-			if c.hostConn == host {
-				c.hostConn = nil
+			if c.hosts[key] == host {
+				delete(c.hosts, key)
 			}
 			c.hostMu.Unlock()
+			// a retiring host whose drain completed exits by design — its
+			// terminal report is retiring-with-zero-sessions, which central
+			// acknowledgment then retires. Any other disconnection is a
+			// transport boundary: the host redials this same rendezvous,
+			// so the instance re-enters adopting evidence meanwhile.
+			state := "adopting"
+			host.mu.Lock()
+			remaining := len(host.sessions)
+			host.mu.Unlock()
+			if host.retiring && remaining == 0 {
+				state = hcontrol.LifecycleRetiring
+				c.jlog("generation_retired generation=%s instance=%s", host.generation, host.instance)
+			}
+			ev := &genEvidence{
+				Generation: host.generation, Instance: host.instance,
+				State: state, BootID: c.bootID,
+			}
+			// carry forward the durable process identity where it still
+			// reads — dead-process validation at channel reconciliation
+			// depends on it, and the file is the host's own proof
+			if rr := c.readRuntimeRecord(host.generation, host.instance); rr != nil {
+				ev.PID = rr.PID
+				ev.Build = rr.Build
+				ev.ProtoMin = rr.ProtoMin
+				ev.ProtoMax = rr.ProtoMax
+				ev.Rendezvous = rr.Rendezvous
+			}
+			c.noteEvidence(ev)
 			return
 		}
 		if class == hcontrol.ClassControl {
