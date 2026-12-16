@@ -111,8 +111,7 @@ func (s *Server) wsNodeSession(w http.ResponseWriter, r *http.Request, rec *doma
 	}
 
 	client := &nodecentral.Client{
-		C: make(chan []byte, 256),
-		B: make(chan nodecentral.Barrier, 16),
+		C: make(chan nodecentral.OutItem, 256),
 		A: make(chan nodecentral.Advisory, 16),
 	}
 	// instance guard: a mismatched/unknown incarnation is a full
@@ -192,7 +191,7 @@ func (s *Server) wsNodeSession(w http.ResponseWriter, r *http.Request, rec *doma
 				if pending, err = sendStateFrames(c, toSessionUpdate(u), pending); err != nil {
 					return
 				}
-			case frame, ok := <-client.C:
+			case item, ok := <-client.C:
 				if !ok {
 					exited, code := mir.Exited()
 					if exited {
@@ -203,17 +202,19 @@ func (s *Server) wsNodeSession(w http.ResponseWriter, r *http.Request, rec *doma
 					}
 					return
 				}
+				// one channel, one order: the mirror's item sequence is
+				// delivered exactly as appended — pre-frontier bytes can
+				// never overtake the checkpoint barrier they precede (§15)
+				if item.Barrier != nil {
+					if err := sendCtl(c, barrierMsg(*item.Barrier)); err != nil {
+						return
+					}
+					continue
+				}
 				wctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-				err := c.Write(wctx, websocket.MessageBinary, frame)
+				err := c.Write(wctx, websocket.MessageBinary, item.Frame)
 				cancel()
 				if err != nil {
-					return
-				}
-			case b, ok := <-client.B:
-				if !ok {
-					return
-				}
-				if err := sendCtl(c, barrierMsg(b)); err != nil {
 					return
 				}
 			case a, ok := <-client.A:

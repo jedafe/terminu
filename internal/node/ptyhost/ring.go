@@ -82,9 +82,16 @@ func (r *byteRing) read(pos uint64, max int) (out []byte, avail bool) {
 			continue
 		}
 		off := pos - c.start
+		// the cap is the REMAINING budget, never the full max: chunk
+		// boundaries are append-shaped, so most reads span several, and
+		// capping each chunk at max returns up to nearly 2× what the
+		// caller budgeted — for the relay that budget is the distance to
+		// the credit frontier, so the overrun is output central never
+		// granted. Backpressure cannot hold when the floor lies.
+		remaining := uint64(max) - uint64(len(out))
 		take := uint64(len(c.data)) - off
-		if take > uint64(max) {
-			take = uint64(max)
+		if take > remaining {
+			take = remaining
 		}
 		out = append(out, c.data[off:off+take]...)
 		pos += take

@@ -82,14 +82,26 @@ func barrierOf(it item) Barrier {
 	}
 }
 
-// Client is one browser attachment's output feed — data frames are the
-// existing browser wire shape (8-byte BE client-facing seq prefix +
-// payload); barrier notices are delivered through the control plane by
-// the ws layer reading mirror items.
+// Client is one browser attachment's output feed. Output truth — byte
+// frames and loss/checkpoint barriers alike — shares ONE ordered
+// channel: the mirror's item sequence is a single ordered truth, and
+// splitting it across channels would let a consumer's select deliver
+// pre-frontier bytes after the barrier they precede — the exact
+// arrangement §15 forbids ("never applies pre-frontier bytes after the
+// checkpoint"). Advisories are input-side truth with no positional
+// relationship to output, so they keep their own channel.
 type Client struct {
-	C chan []byte   // byte frames with the 8-byte client-seq prefix
-	B chan Barrier  // barrier items as they are appended — loss/checkpoint truth
+	C chan OutItem  // output items in exact mirror order — bytes and barriers interleaved
 	A chan Advisory // input-side uncertainty truth — never output ordering
+}
+
+// OutItem is one ordered output item for fanout — exactly one field is
+// set. Frame is the existing browser wire shape (8-byte BE client-seq
+// prefix + payload); Barrier is loss/checkpoint truth the ws layer
+// renders as the output_loss control frame.
+type OutItem struct {
+	Frame   []byte
+	Barrier *Barrier
 }
 
 // Advisory is input-side truth for attached browsers — the registered
@@ -284,9 +296,10 @@ func (m *Mirror) appendBarrier(kind byte, lostFrom, lostTo *uint64, repairSeq ui
 	m.nextClient++
 	m.items = append(m.items, it)
 	m.evictLocked()
+	bar := barrierOf(it)
 	for c := range m.clients {
 		select {
-		case c.B <- barrierOf(it):
+		case c.C <- OutItem{Barrier: &bar}:
 		default:
 			// a client too slow for barrier truth cannot be served
 			// honestly — drop it rather than skip a frontier
@@ -354,7 +367,7 @@ func (m *Mirror) evictLocked() {
 func (m *Mirror) fanoutLocked(frame []byte) {
 	for c := range m.clients {
 		select {
-		case c.C <- frame:
+		case c.C <- OutItem{Frame: frame}:
 		default:
 			close(c.C)
 			delete(m.clients, c)
