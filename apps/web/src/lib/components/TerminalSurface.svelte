@@ -502,12 +502,17 @@
 				},
 				inputGap: (m) => {
 					toast(
-						`input uncertain: up to ${m.uncertain} keystroke${m.uncertain === 1 ? '' : 's'} may not have reached the shell after reconnect — check the line and retype`
+						`input uncertain: up to ${m.max_uncertain} keystroke${m.max_uncertain === 1 ? '' : 's'} may not have reached the shell after reconnect — check the line and retype`
 					);
 				},
 				inputBackpressured: (m) => {
+					// the frame carries no count — only the class. Neither
+					// class means the bytes applied; the honest text is the
+					// class-specific truth, never an invented number.
 					toast(
-						`input dropped: ${m.dropped} keystroke${m.dropped === 1 ? '' : 's'} arrived while the node was unreachable — retype`
+						m.reason_class === 'window_full'
+							? 'input not accepted: too much unacknowledged input in flight — check the line and retype anything missing'
+							: 'input not accepted: the node is unreachable and keystrokes are never queued — check the line and retype'
 					);
 				}
 			});

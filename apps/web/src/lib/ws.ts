@@ -30,17 +30,19 @@ export interface OutputLossFrame {
 	repair_seq?: number | null;
 	reason: string;
 }
+// wire shapes are the catalog exactly — never renamed or invented
+// fields: a mismatch here renders "undefined" into the honesty notice
+// at precisely the moment input truth is uncertain.
 export interface InputGapFrame {
 	epoch?: number | null;
 	seen?: number | null;
 	applied?: number | null;
-	highwater?: number | null;
-	uncertain: number;
-	reason: string;
+	high_water?: number | null;
+	max_uncertain: number;
+	reason_class: 'transport_finalization' | 'central_state_loss' | 'host_evidence_loss';
 }
 export interface InputBackpressuredFrame {
-	dropped: number;
-	reason: string;
+	reason_class: 'window_full' | 'node_offline';
 }
 
 // Ref: .teos/conventions/websocket-message-catalog.md — detection frames.
