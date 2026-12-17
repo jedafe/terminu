@@ -20,7 +20,7 @@ func fuzzPayload(seed int64, ops int) []byte {
 	var b strings.Builder
 	words := []string{"ls", "total", "drwx", "prompt?", "select", "1.", "2)", "yes", "abcdefgh", "  indented", "中文x"}
 	for i := 0; i < ops; i++ {
-		switch r.Intn(24) {
+		switch r.Intn(28) {
 		case 0, 1, 2, 3, 4: // text runs dominate — real output is mostly text
 			b.WriteString(words[r.Intn(len(words))])
 			b.WriteString(" ")
@@ -58,6 +58,14 @@ func fuzzPayload(seed int64, ops int) []byte {
 			fmt.Fprintf(&b, "\x1b[%dS", 1+r.Intn(2)) // SU — explicit scroll up
 		case 23:
 			fmt.Fprintf(&b, "\x1b[%dT", 1+r.Intn(2)) // SD — explicit scroll down
+		case 24:
+			b.WriteString("\x1b[?1049h") // enter alt screen
+		case 25:
+			b.WriteString("\x1b[?1049l") // exit alt screen
+		case 26:
+			b.WriteString("\x1b7") // DECSC — save cursor
+		case 27:
+			b.WriteString("\x1b8") // DECRC — restore cursor
 		}
 	}
 	return []byte(b.String())
@@ -71,8 +79,8 @@ func TestTmuxFuzzDifferential(t *testing.T) {
 		seed := seed
 		t.Run(fmt.Sprintf("seed-%d", seed), func(t *testing.T) {
 			payload := fuzzPayload(seed, 60)
-			want := tmuxRender(t, payload, 80, 24)
-			got := goRender(payload, 80, 24)
+			want, wx, wy := tmuxRenderCursor(t, payload, 80, 24)
+			got, gx, gy := goRenderCursor(payload, 80, 24)
 			var mismatches []string
 			for y := 0; y < 24; y++ {
 				w, g := strings.TrimRight(want[y], " "), strings.TrimRight(got[y], " ")
@@ -80,8 +88,14 @@ func TestTmuxFuzzDifferential(t *testing.T) {
 					mismatches = append(mismatches, fmt.Sprintf("row %d: tmux %q vs go %q", y, w, g))
 				}
 			}
+			// Cursor position is detection truth: scan geometry and
+			// proximity windows key off it. Text parity with a divergent
+			// cursor is a silent detection break.
+			if wx != gx || wy != gy {
+				mismatches = append(mismatches, fmt.Sprintf("cursor: tmux %d,%d vs go %d,%d", wx, wy, gx, gy))
+			}
 			if len(mismatches) != 0 {
-				t.Errorf("seed %d: %d divergent rows\n%s\npayload: %q", seed, len(mismatches), strings.Join(mismatches, "\n"), payload)
+				t.Errorf("seed %d: %d divergent facts\n%s\npayload: %q", seed, len(mismatches), strings.Join(mismatches, "\n"), payload)
 			}
 		})
 	}

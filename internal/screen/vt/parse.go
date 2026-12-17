@@ -193,7 +193,7 @@ func (t *State) handleControlCodes(c rune) bool {
 		t.putTab(true)
 	// BS
 	case '\b':
-		t.moveTo(t.cur.X-1, t.cur.Y)
+		t.moveTo(t.logicalX()-1, t.cur.Y)
 	// CR
 	case '\r':
 		t.moveTo(0, t.cur.Y)

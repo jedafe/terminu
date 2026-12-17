@@ -105,6 +105,14 @@ type State struct {
 	dirty         []bool // line dirtiness
 	anydirty      bool
 	cur, curSaved Cursor
+	// altCursor is the 1049/1048 save slot — tmux-oracled semantics:
+	// independent of the DECSC/DECRC slot, written only on a genuine
+	// enter transition, and restored by EVERY 1049l — even a redundant
+	// exit in the main screen, which jumps the cursor back to the last
+	// enter position. altCursorSet tracks validity since (0,0) is a
+	// legitimate saved position.
+	altCursor     Cursor
+	altCursorSet  bool
 	top, bottom   int // scroll limits
 	mode          ModeFlag
 	state         parseState
@@ -268,12 +276,20 @@ func (t *State) put(c rune) {
 }
 
 func (t *State) putTab(forward bool) {
-	x := t.cur.X
+	// Tabs move from the logical position — a wrap-pending cursor sits
+	// one past the last cell. Past the edge with no further stop the
+	// target is the last column, but tab never moves backward: from
+	// wrap-pending that makes it a no-op, preserving the pending wrap
+	// so the next glyph wraps instead of overwriting the last cell.
+	x := t.logicalX()
 	if forward {
-		if x == t.cols {
-			return
-		}
 		for x++; x < t.cols && !t.tabs[x]; x++ {
+		}
+		if x >= t.cols {
+			x = t.cols - 1
+		}
+		if x < t.logicalX() {
+			return
 		}
 	} else {
 		if x == 0 {
@@ -471,6 +487,18 @@ func (t *State) moveAbsTo(x, y int) {
 	t.moveTo(x, y)
 }
 
+// logicalX accounts for the deferred-wrap state: when the cursor is
+// wrap-pending it logically sits one column past the last cell — tmux
+// even reports cursor_x as cols there — so relative horizontal motion
+// starts from that virtual position. xterm/tmux semantics: a backspace
+// from wrap-pending lands ON the last column rather than before it.
+func (t *State) logicalX() int {
+	if t.cur.State&cursorWrapNext != 0 {
+		return t.cur.X + 1
+	}
+	return t.cur.X
+}
+
 // curMoveY applies relative vertical movement with xterm/tmux margin
 // clamping: when the movement path intersects the scroll region — the
 // cursor starts inside it, ends inside it, or crosses it — the final row
@@ -665,22 +693,42 @@ func (t *State) setMode(priv bool, set bool, args []int) {
 				t.modMode(set, Mode8bit)
 			case 1049, // = 1047 and 1048
 				47, 1047:
+				// tmux-oracled transition semantics. Entering is a strict
+				// state transition — a redundant enter is a full no-op
+				// (no re-save, no wipe). Exiting wipes the vacated alt
+				// grid and swaps back, and — distinctively — restores the
+				// saved cursor on EVERY 1049l once the slot is valid, even
+				// redundant exits in the main screen: tmux visibly jumps
+				// the cursor back to the last enter position, and programs
+				// that emit idempotent exits depend on consistent behavior
+				// here.
 				alt := t.mode&ModeAltScreen != 0
-				if alt {
+				entering := set && !alt
+				if entering {
+					t.swapScreen()
+				} else if !set && alt {
 					t.clear(0, 0, t.cols-1, t.rows-1)
-				}
-				if !set || !alt {
 					t.swapScreen()
 				}
 				if a != 1049 {
 					break
 				}
-				fallthrough
+				if set {
+					if entering {
+						t.altCursor = t.cur
+						t.altCursorSet = true
+					}
+				} else if t.altCursorSet {
+					t.cur = t.altCursor
+					t.moveTo(t.cur.X, t.cur.Y)
+				}
 			case 1048:
 				if set {
-					t.saveCursor()
-				} else {
-					t.restoreCursor()
+					t.altCursor = t.cur
+					t.altCursorSet = true
+				} else if t.altCursorSet {
+					t.cur = t.altCursor
+					t.moveTo(t.cur.X, t.cur.Y)
 				}
 			case 1001:
 				// mouse highlight mode; can hang the terminal by design when
@@ -842,7 +890,25 @@ func (t *State) deleteLines(n int) {
 	t.scrollUp(t.cur.Y, n, t.scrollBound(), false)
 }
 
+// deleteChars carries tmux-oracled wide-pair semantics: a delete with the
+// cursor on a continuation cell is a no-op, and a range whose tail cuts
+// into a wide pair extends to cover the pair whole — half-pairs never
+// enter the grid through DCH. Insert-position splits (ICH through a
+// pair) remain implementation-defined territory where even reference
+// emulators disagree.
 func (t *State) deleteChars(n int) {
+	if t.lines[t.cur.Y][t.cur.X].Mode&attrWideCont != 0 {
+		return
+	}
+	end := min(t.cur.X+n, t.cols)
+	if end < t.cols {
+		if last := t.lines[t.cur.Y][end-1]; last.Mode&attrWideCont == 0 &&
+			runewidth.RuneWidth(last.Char) == 2 &&
+			t.lines[t.cur.Y][end].Mode&attrWideCont != 0 {
+			end++
+		}
+	}
+	n = end - t.cur.X
 	src := t.cur.X + n
 	dst := t.cur.X
 	size := t.cols - src

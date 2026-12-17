@@ -84,7 +84,7 @@ func (t *State) handleCSI() {
 	case 'C', 'a': // CUF, HPR - cursor <n> forward
 		t.moveTo(t.cur.X+c.maxarg(0, 1), t.cur.Y)
 	case 'D': // CUB - cursor <n> backward
-		t.moveTo(t.cur.X-c.maxarg(0, 1), t.cur.Y)
+		t.moveTo(t.logicalX()-c.maxarg(0, 1), t.cur.Y)
 	case 'E': // CNL - cursor <n> down and first col
 		t.curMoveCR(c.arg(0, 1))
 	case 'F': // CPL - cursor <n> up and first col
