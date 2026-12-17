@@ -1201,17 +1201,25 @@
 	// a tool action, so the first tap only arms the exact option and the
 	// second tap inside the window commits (ADR-014 deliberate friction).
 	// Anything else — a different option, the expiry — disarms honestly.
-	let armedLabel = $state('');
+	// The arm is scoped to the prompt instance, not just the label:
+	// permission options repeat labels across different questions
+	// ("Allow" everywhere), and an arm must never survive into a prompt
+	// the operator hadn't seen yet when they first tapped.
+	let armedKey = $state('');
+	function armKey(o: PromptOption): string {
+		return (prompt?.title ?? '') + '\u001f' + o.label;
+	}
 	let armedTimer: ReturnType<typeof setTimeout> | null = null;
 	function arm(o: PromptOption): boolean {
-		if (armedLabel === o.label) {
-			armedLabel = '';
+		const k = armKey(o);
+		if (armedKey === k) {
+			armedKey = '';
 			if (armedTimer) clearTimeout(armedTimer);
 			return true; // second tap — commit
 		}
-		armedLabel = o.label;
+		armedKey = k;
 		if (armedTimer) clearTimeout(armedTimer);
-		armedTimer = setTimeout(() => (armedLabel = ''), 3000);
+		armedTimer = setTimeout(() => (armedKey = ''), 3000);
 		toast('tap again to confirm');
 		return false;
 	}
@@ -1325,7 +1333,7 @@
 						<button
 							class="popt"
 							class:def={o.default}
-							class:armed={armedLabel === o.label}
+							class:armed={armedKey !== '' && armedKey === armKey(o)}
 							disabled={!o.input}
 							title={o.input
 								? o.hint
@@ -1336,7 +1344,7 @@
 									: 'no verified input sequence for this prompt'}
 							onclick={() => answerPrompt(o)}
 						>
-							{o.label}{#if o.hint}<kbd class="phint">{o.hint}</kbd>{/if}{#if armedLabel === o.label}<span class="armtag">sure?</span>{/if}
+							{o.label}{#if o.hint}<kbd class="phint">{o.hint}</kbd>{/if}{#if armedKey !== '' && armedKey === armKey(o)}<span class="armtag">sure?</span>{/if}
 						</button>
 					{/each}
 				</div>

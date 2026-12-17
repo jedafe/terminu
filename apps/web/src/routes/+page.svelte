@@ -695,13 +695,18 @@
 		sessionId: string,
 		input: string,
 		declaration?: { kind: string; label: string; mode: 'send' | 'insert' }
-	) {
+	): boolean {
 		const pane = $panes.find((p) => p.sessionId === sessionId);
-		if (!pane) return;
+		// Input bytes only exist on an attached pane's terminal connection
+		// — with no pane open there is no input path at all, and pretending
+		// otherwise is how operators come to believe they answered a prompt
+		// they never touched. Report the miss honestly.
+		if (!pane) return false;
 		// Audit declaration strictly before the input bytes on the same
 		// connection — the catalog ordering contract for prompt actions.
 		if (declaration) surfaces[pane.id]?.promptAnswer(declaration.kind, declaration.label, declaration.mode);
 		surfaces[pane.id]?.send(input);
+		return true;
 	}
 
 	async function paste(paneId?: string) {

@@ -138,14 +138,19 @@ func detectDevinBareMenu(s ScreenView, r screen.ScanRange) *StateMatch {
 		}
 		rows = append(rows, devinOptRow{y: y, n: n, label: m[3], selected: m[1] != ""})
 	}
+	// The scope can hold more than the live menu: scrollback keeps prior
+	// renderings, and the operator's own typed echoes carry numbered text.
+	// Demanding one clean sequence across the whole scope lets any stray
+	// row poison detection entirely, so rows segment into ascending runs
+	// instead — a reset starts a new candidate — and the bottom-most
+	// complete run (1..k, ≥2 rows) is the menu. Terminals append at the
+	// bottom: the lowest intact menu is the live one.
+	rows = bottomMenuRun(rows)
 	if len(rows) < 2 {
 		return nil
 	}
 	chrome := false
-	for i, row := range rows {
-		if row.n != i+1 {
-			return nil
-		}
+	for _, row := range rows {
 		if row.selected {
 			chrome = true
 		}
@@ -176,6 +181,30 @@ func detectDevinBareMenu(s ScreenView, r screen.ScanRange) *StateMatch {
 		Region:   Region{Y0: tyOr(rows[0].y, ty), Y1: rows[len(rows)-1].y + 1},
 		Evidence: "devin bare-number select menu under '" + title + "'",
 	}
+}
+
+// bottomMenuRun segments numbered rows into ascending-sequence runs and
+// returns the bottom-most run that forms a complete menu (starts at 1,
+// strictly ascending by 1, at least two rows). A sequence reset — a
+// repeated, skipped, or out-of-order number — closes the current run:
+// real menus reprint whole, so a reset marks the boundary between a
+// scrollback remnant and the next rendering.
+func bottomMenuRun(rows []devinOptRow) []devinOptRow {
+	var best, cur []devinOptRow
+	close := func() {
+		if len(cur) >= 2 && cur[0].n == 1 {
+			best = append([]devinOptRow(nil), cur...)
+		}
+		cur = nil
+	}
+	for _, row := range rows {
+		if len(cur) > 0 && row.n != cur[len(cur)-1].n+1 {
+			close()
+		}
+		cur = append(cur, row)
+	}
+	close()
+	return best
 }
 
 func devinSelectFooter(s ScreenView, r screen.ScanRange) bool {

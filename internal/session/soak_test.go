@@ -96,8 +96,11 @@ func TestLiveSoakNegativeTraffic(t *testing.T) {
 			if e.Type != "agent.state" || e.State != string(domain.StateWaitingForInput) {
 				continue
 			}
-			// G4's low unknown at an idle shell is truth, not noise.
-			if e.Kind == string(domain.WaitUnknown) || e.Kind == "" {
+			// G4's low unknown at an idle shell is truth, not noise. An
+			// EMPTY kind on a waiting state is never legitimate — no
+			// adapter emits it — so it counts as a violation rather than
+			// hiding behind tolerance.
+			if e.Kind == string(domain.WaitUnknown) {
 				continue
 			}
 			name := e.SessionID

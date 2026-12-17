@@ -19,23 +19,36 @@
 	}: {
 		sessionId: string;
 		onclose: () => void;
-		onsendinput?: (sessionId: string, input: string, declaration?: { kind: string; label: string; mode: 'send' | 'insert' }) => void;
+		onsendinput?: (sessionId: string, input: string, declaration?: { kind: string; label: string; mode: 'send' | 'insert' }) => boolean;
 	} = $props();
 
 	// Permission answers are the destructive class — first tap arms the
 	// exact option, the second inside the window commits (ADR-014).
 	let armedLabel = $state('');
+	let toastMsg = $state('');
+	let toastTimer: ReturnType<typeof setTimeout> | undefined;
+	function toast(m: string) {
+		toastMsg = m;
+		if (toastTimer) clearTimeout(toastTimer);
+		toastTimer = setTimeout(() => (toastMsg = ''), 2400);
+	}
 	let armedTimer: ReturnType<typeof setTimeout> | null = null;
 	function arm(o: PromptOption): boolean {
-		if (armedLabel === o.label) {
+		// Scoped to the prompt instance — repeated labels across different
+		// questions must never inherit an arm (see TerminalSurface).
+		const k = armKey(o);
+		if (armedLabel === k) {
 			armedLabel = '';
 			if (armedTimer) clearTimeout(armedTimer);
 			return true;
 		}
-		armedLabel = o.label;
+		armedLabel = k;
 		if (armedTimer) clearTimeout(armedTimer);
 		armedTimer = setTimeout(() => (armedLabel = ''), 3000);
 		return false;
+	}
+	function armKey(o: PromptOption): string {
+		return (prm?.title ?? '') + '\u001f' + o.label;
 	}
 
 	function answerPrompt(o: PromptOption) {
@@ -45,7 +58,14 @@
 		if (prm?.kind === 'permission' && !arm(o)) return;
 		// The declaration rides with the bytes so the parent can order
 		// them on the pane's single connection — audit first, input second.
-		onsendinput?.(sessionId, bytes, { kind: prm?.kind ?? '', label: o.label, mode });
+		const delivered = onsendinput?.(sessionId, bytes, { kind: prm?.kind ?? '', label: o.label, mode }) ?? false;
+		if (!delivered) {
+			// No pane means no input path — the answer went nowhere. The
+			// card stays up and the operator hears why; anything less is
+			// a silent lie about a permission they never granted.
+			toast('open the session’s terminal to answer — input needs the live connection');
+			return;
+		}
 		// Answered is answered — the card's job is done. Clearing the
 		// shared store also drops the terminal overlay's copy through its
 		// clear subscription; a genuinely new detection re-raises both.
@@ -177,7 +197,7 @@
 								<button
 									class="popt"
 									class:def={o.default}
-									class:armed={armedLabel === o.label}
+									class:armed={armedLabel !== '' && armedLabel === armKey(o)}
 									disabled={!o.input}
 									title={o.input
 										? o.hint
@@ -211,6 +231,10 @@
 	{/if}
 {:else}
 	<CommandPalette sessionId={sessionId} onclose={onclose} />
+{/if}
+
+{#if toastMsg}
+	<div class="rptoast">{toastMsg}</div>
 {/if}
 
 <style>
@@ -432,6 +456,19 @@
 		border-radius: 4px;
 		padding: 2px 5px;
 		background: #0d1420;
+	}
+	.rptoast {
+		position: fixed;
+		bottom: 18px;
+		right: 18px;
+		z-index: 60;
+		background: #1f5c8b;
+		color: #e6f2ff;
+		border: 1px solid #2f7cb3;
+		border-radius: 6px;
+		padding: 7px 12px;
+		font: 11px ui-monospace, monospace;
+		max-width: 320px;
 	}
 	.empty {
 		padding: 24px;

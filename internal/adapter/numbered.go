@@ -87,8 +87,13 @@ func statusRow(line string) bool {
 //     permission family entirely ("Do you want to proceed?", "Approve
 //     plan?", "Allow execution of: 'cmd'?")
 //   - imperative selection verb in clause-initial position — at the
-//     line start or immediately after a separator ("Select a deployment
-//     target:", "devin CLI — select organization", "choose: "). The
+//     line start or immediately after a dash/bullet separator ("Select
+//     a deployment target:", "devin CLI — select organization"). The
+//     colon is deliberately absent from the separator class: genuine
+//     imperatives lead their line ("Choose an option:"), while
+//     colon-then-verb mid-line is procedural narrative ("step 2:
+//     select the target", "notes: enter your thoughts") — exactly the
+//     informational shape this regex exists to refuse. The
 //     imperative is what verb-initial position *means* in English;
 //     narrative verbs hide behind modals and pronouns ("the user can
 //     select", "you may choose") and never sit clause-initial.
@@ -98,7 +103,7 @@ func statusRow(line string) bool {
 // carries its punctuation. A trailing colon alone is prose punctuation.
 // A "Todos"/"Plan"-style heading fails it, which is the honest outcome
 // for a non-interactive list (Rule 7: nil when uncertain).
-var promptTitleRe = regexp.MustCompile(`(?i)(\?\s*:?\s*$|(?:^|[-—:·|>•]\s*)(?:please\s+)?\b(select|choose|pick|enter)\b)`)
+var promptTitleRe = regexp.MustCompile(`(?i)(\?\s*:?\s*$|(?:^|[-—·|>•]\s*)(?:please\s+)?\b(select|choose|pick|enter)\b)`)
 
 func promptishTitle(title string) bool { return promptTitleRe.MatchString(title) }
 

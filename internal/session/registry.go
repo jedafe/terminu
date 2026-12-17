@@ -162,6 +162,17 @@ func (r *registry) actuationAllowed(ad adapter.Adapter, m *adapter.StateMatch) b
 	return pin.InputVerifiedAt != "" && r.m.pins.Status(pin.Tool) == adapter.PinVerified
 }
 
+// emissionShape applies the ADR-014 strip freshly for one emission —
+// the only shape clients ever see. Stored matches keep their inputs as
+// internal truth so pin upgrades can enrich them; nothing unstripped
+// crosses the registry boundary.
+func (r *registry) emissionShape(ad adapter.Adapter, m *adapter.StateMatch) *adapter.StateMatch {
+	if !r.actuationAllowed(ad, m) {
+		return stripPromptInputs(m)
+	}
+	return m
+}
+
 func stripPromptInputs(m *adapter.StateMatch) *adapter.StateMatch {
 	if m == nil || m.Prompt == nil {
 		return m
@@ -241,6 +252,15 @@ func (r *registry) handle(s *ptySession, e gate.Event, ctx *adapter.SessionCtx) 
 			// missing kind/confidence would clobber a real waiting match
 			// (and could promote a low-confidence wait into needs-you).
 			u := r.current(s.rec.ID)
+			// The pin edge changes the emission shape of the stored
+			// match — inputs appear exactly when proof completes and
+			// vanish if a refresh degrades. Re-emit the state feed so a
+			// card already on screen upgrades in place instead of
+			// waiting for the prompt content to change. A dead session
+			// has no stored state and no subscribers — nothing to enrich.
+			if u.State != "" {
+				s.notifyState(u)
+			}
 			ev := Event{
 				Type: "agent.state", SessionID: s.rec.ID,
 				Process: fg.Name(), Tool: tool,
@@ -265,9 +285,13 @@ func (r *registry) handle(s *ptySession, e gate.Event, ctx *adapter.SessionCtx) 
 	} else {
 		m = adapter.DetectGeneric(s.scr, ctx)
 	}
-	if !r.actuationAllowed(ad, m) {
-		m = stripPromptInputs(m)
-	}
+	// The match is stored UNSTRIPPED — the registry's internal truth.
+	// Stripping happens freshly at every emission boundary instead:
+	// the eligibility evaluation depends on live pin status, and a
+	// strip applied here would destroy exactly the information a
+	// completed probe needs to upgrade an already-displayed card.
+	// (ADR-014: eligibility is per-frame at emission time — degradation
+	// AND upgrade both propagate.)
 
 	// nil match on an alive process = working (busy, no prompt seen).
 	st := domain.StateWorking
@@ -280,7 +304,14 @@ func (r *registry) handle(s *ptySession, e gate.Event, ctx *adapter.SessionCtx) 
 		confidence = m.Confidence
 		evidence = m.Evidence
 	}
-	key := string(st) + "|" + string(kind) + "|" + string(confidence) + "|" + evidence
+	// The pin dimension belongs in the dedup key: a probe completing
+	// between two identical scans changes what the emission carries
+	// (inputs stripped or not), so it must not dedup away.
+	pinDim := ""
+	if ad != nil {
+		pinDim = r.m.pins.Status(ad.Pin().Tool)
+	}
+	key := string(st) + "|" + string(kind) + "|" + string(confidence) + "|" + evidence + "|" + pinDim
 	b.mu.Lock()
 	prev := b.lastUp.State
 	stateChanged := key != b.lastKey
@@ -304,7 +335,7 @@ func (r *registry) handle(s *ptySession, e gate.Event, ctx *adapter.SessionCtx) 
 			return
 		}
 		s.setRecState(st)
-		s.notifyState(b.lastUp)
+		s.notifyState(StateUpdate{State: st, Match: r.emissionShape(ad, m), At: time.Now()})
 	}
 
 	// agent.state carries the fg name + detected state — emit whenever
@@ -532,6 +563,8 @@ func (r *registry) current(id string) StateUpdate {
 		return StateUpdate{}
 	}
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.lastUp
+	ad, u := b.ad, b.lastUp
+	b.mu.Unlock()
+	u.Match = r.emissionShape(ad, u.Match)
+	return u
 }
