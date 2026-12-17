@@ -211,15 +211,22 @@ func (h *Host) waitLoop(s *hostSession, cmd *exec.Cmd) {
 		outcome = hcontrol.OutcomeTerminated
 	}
 	s.mu.Unlock()
-	s.recordExit(outcome, codePresent, code)
-
+	// Persist-then-publish, strictly in that order: recordExit flips
+	// s.exited, which the relay scheduler may observe through ANY wake —
+	// unrelated output, another session's events — not just the one
+	// below. Publishing the exit before its tombstone is durable inverts
+	// the evidence contract: central would believe exit truth is
+	// recoverable while a crash in the gap leaves nothing to recover.
+	// The timestamp is one event time shared by tombstone and exit frame;
+	// ring positions are final here because readDone already closed.
+	exitMS := time.Now().UnixMilli()
 	tomb := &hcontrol.Tombstone{
 		SessionID:   s.id,
 		Generation:  h.generation,
 		Instance:    h.instance,
 		Outcome:     outcome,
 		CodePresent: codePresent,
-		ExitTimeMS:  s.exitTimeMS,
+		ExitTimeMS:  exitMS,
 	}
 	if codePresent {
 		c := code
@@ -233,6 +240,7 @@ func (h *Host) waitLoop(s *hostSession, cmd *exec.Cmd) {
 		h.mu.Unlock()
 	}
 	h.enforceTombstoneCap()
+	s.recordExit(outcome, codePresent, code, exitMS)
 	h.wake()
 }
 

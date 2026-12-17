@@ -217,7 +217,17 @@ func TestTmuxDifferential(t *testing.T) {
 		// IL/DL apply even with the cursor outside the region, bounded
 		// by the full screen rather than ignored
 		"il-above-region": "l1" + nl + "l2" + nl + "l3" + nl + "l4" + nl + "l5" + nl + "l6" + nl + "\x1b[3;4r\x1b[1;1H\x1b[1L",
-		"dl-above-region": "l1" + nl + "l2" + nl + "l3" + nl + "l4" + nl + "l5" + nl + "l6" + nl + "\x1b[3;4r\x1b[1;1H\x1b[1M",
+		// DECOM origin mode: absolute positioning becomes region-relative
+		// and the cursor is confined to the scroll region. Setting or
+		// clearing the mode homes the cursor.
+		"origin-cup-relative":   "\x1b[5;15r\x1b[?6h\x1b[1;1HX",
+		"origin-cup-offset":     "\x1b[5;15r\x1b[?6h\x1b[3;1HX",
+		"origin-cup-clamps":     "\x1b[5;15r\x1b[?6h\x1b[24;1HX",
+		"origin-off-absolute":   "\x1b[5;15r\x1b[?6h\x1b[?6l\x1b[1;1HX",
+		"origin-set-homes":      "\x1b[20;10H\x1b[5;15r\x1b[?6hX",
+		"origin-cud-confined":   "\x1b[5;15r\x1b[?6h\x1b[1;1H\x1b[20BX",
+		"origin-relative-write": "\x1b[5;15r\x1b[?6h\x1b[2;3Hab\r\ncd\x1b[?6l\x1b[1;1HZ",
+		"dl-above-region":       "l1" + nl + "l2" + nl + "l3" + nl + "l4" + nl + "l5" + nl + "l6" + nl + "\x1b[3;4r\x1b[1;1H\x1b[1M",
 		// wrap-pending interaction matrix: backward motion from the
 		// deferred wrap lands ON the last column; tab past the edge is a
 		// no-op preserving the pending wrap; CR collapses it

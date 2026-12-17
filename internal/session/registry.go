@@ -313,10 +313,18 @@ func (r *registry) handle(s *ptySession, e gate.Event, ctx *adapter.SessionCtx) 
 	r.maybeSlashDetect(s, ad, fg)
 
 	var m *adapter.StateMatch
+	// Detection reads one frozen frame, never the live screen: adapters
+	// evaluate geometry across rows (option sequences, proximity
+	// windows), and per-row locked reads tear when output lands mid-scan
+	// — a torn pair can fabricate or destroy a prompt boundary that never
+	// existed in any real frame. The node path is consistent by
+	// construction (it decodes one gridv1 snapshot); this is the local
+	// equivalent.
+	frozen := s.scr.Freeze()
 	if ad != nil {
-		m = ad.Detect(s.scr, ctx)
+		m = ad.Detect(frozen, ctx)
 	} else {
-		m = adapter.DetectGeneric(s.scr, ctx)
+		m = adapter.DetectGeneric(frozen, ctx)
 	}
 	// The match is stored UNSTRIPPED — the registry's internal truth.
 	// Stripping happens freshly at every emission boundary instead:

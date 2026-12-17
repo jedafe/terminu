@@ -938,22 +938,12 @@ func (m *Manager) SetSlashDetect(fn func(sessionID, app, cwd string, lines []str
 
 // screenLines flattens a screen — scrollback tail (capped) then
 // visible rows — the shared read for ScreenText + gate-time slash
-// detection. Read-only; nothing writes to the PTY.
+// detection. Read-only; nothing writes to the PTY. One atomic frame:
+// the per-row locked loop this replaced could tear when a scroll landed
+// mid-iteration, feeding detection lines that never coexisted.
 func screenLines(scr *screen.Screen) []string {
-	_, rows := scr.Size()
-	var lines []string
 	const tailRows = 160
-	n := scr.ScrollbackLen()
-	if n > tailRows {
-		n = tailRows
-	}
-	for i := scr.ScrollbackLen() - n; i < scr.ScrollbackLen(); i++ {
-		lines = append(lines, scr.ScrollbackRowText(i))
-	}
-	for y := 0; y < rows; y++ {
-		lines = append(lines, scr.RowText(y))
-	}
-	return lines
+	return scr.LinesTail(tailRows)
 }
 
 // ScreenText returns the session's visible screen plus the scrollback

@@ -301,7 +301,7 @@ func matchesSelector(m *adapter.StateMatch, sel PromptSelector) bool {
 func waitPrompt(ctx context.Context, scr *screen.Screen, ad adapter.Adapter, dctx *adapter.SessionCtx, sel PromptSelector, wait time.Duration) (*adapter.StateMatch, error) {
 	var out *adapter.StateMatch
 	err := waitFor(ctx, wait, func() bool {
-		m := ad.Detect(scr, dctx)
+		m := ad.Detect(scr.Freeze(), dctx)
 		if matchesSelector(m, sel) {
 			out = m
 			return true
@@ -348,7 +348,7 @@ func expectationMet(scr *screen.Screen, ad adapter.Adapter, dctx *adapter.Sessio
 	if exp.TextAbsent != "" && strings.Contains(text, exp.TextAbsent) {
 		return false
 	}
-	if exp.PromptGone && matchesSelector(ad.Detect(scr, dctx), sc.Prompt) {
+	if exp.PromptGone && matchesSelector(ad.Detect(scr.Freeze(), dctx), sc.Prompt) {
 		return false
 	}
 	return true
@@ -372,10 +372,13 @@ func waitFor(ctx context.Context, wait time.Duration, fn func() bool) error {
 }
 
 func snapshotText(scr *screen.Screen) string {
-	_, rows := scr.Size()
+	// One frozen frame — the row-by-row read this replaced could splice
+	// lines from different frames into the recorded artifact text.
+	f := scr.Freeze()
+	_, rows := f.Size()
 	lines := make([]string, 0, rows)
 	for y := 0; y < rows; y++ {
-		lines = append(lines, scr.RowText(y))
+		lines = append(lines, f.RowText(y))
 	}
 	for len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) == "" {
 		lines = lines[:len(lines)-1]

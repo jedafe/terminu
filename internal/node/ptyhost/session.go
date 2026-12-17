@@ -302,7 +302,7 @@ func (s *hostSession) ackInputFinal(through uint64) {
 }
 
 // exitTruth records process death exactly once.
-func (s *hostSession) recordExit(outcome string, codePresent bool, code int) {
+func (s *hostSession) recordExit(outcome string, codePresent bool, code int, exitMS int64) {
 	s.mu.Lock()
 	if s.exited {
 		s.mu.Unlock()
@@ -312,7 +312,7 @@ func (s *hostSession) recordExit(outcome string, codePresent bool, code int) {
 	s.outcome = outcome
 	s.codePresent = codePresent
 	s.code = code
-	s.exitTimeMS = time.Now().UnixMilli()
+	s.exitTimeMS = exitMS
 	s.mu.Unlock()
 }
 

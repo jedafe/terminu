@@ -172,6 +172,10 @@ func (s *Screen) ScrollbackLen() int {
 func (s *Screen) ScrollbackRowText(i int) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.scrollbackRowTextLocked(i)
+}
+
+func (s *Screen) scrollbackRowTextLocked(i int) string {
 	var line strings.Builder
 	// Same wide-glyph continuation contract as rowTextLocked — scrollback
 	// rows feed detection of scrolled content through the same regexes.
@@ -388,4 +392,94 @@ func (s *Screen) Capture() Snapshot {
 		snap.Lines[y] = row
 	}
 	return snap
+}
+
+// Frozen is a point-in-time consistent copy of the visible screen — the
+// detection read surface. Live per-row reads tear when output arrives
+// mid-scan: each RowText locks individually, so row 5 can come from an
+// earlier frame than row 12, and a torn pair can fabricate or destroy a
+// prompt boundary that never existed in any real frame. Adapters evaluate
+// geometry across rows (option sequences, proximity windows), so the scan
+// must see exactly one frame. Frozen copies row text + cursor + dimensions
+// under one lock hold; reads afterwards are lock-free value lookups.
+type Frozen struct {
+	lines      []string
+	cols, rows int
+	curX, curY int
+	curVis     bool
+}
+
+// Freeze snapshots the visible screen atomically — one lock hold, one
+// frame. Cost is rows×cols of text extraction per scan, which the gate's
+// quiescence cadence already bounds.
+func (s *Screen) Freeze() *Frozen {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	f := &Frozen{
+		lines: make([]string, s.rows),
+		cols:  s.cols,
+		rows:  s.rows,
+	}
+	cur := s.t.Cursor()
+	f.curX, f.curY, f.curVis = cur.X, cur.Y, s.t.CursorVisible()
+	for y := 0; y < s.rows; y++ {
+		f.lines[y] = s.rowTextLocked(y)
+	}
+	return f
+}
+
+// RowText returns the frozen row's text — out-of-range rows read as
+// blank, mirroring the live contract.
+func (f *Frozen) RowText(y int) string {
+	if y < 0 || y >= f.rows {
+		return ""
+	}
+	return f.lines[y]
+}
+
+// DefaultScope applies the same scan-region rule as the live screen —
+// rows up to the cursor plus the bottom band, merged when overlapping —
+// over the frozen cursor position.
+func (f *Frozen) DefaultScope(bottomRows int) []ScanRange {
+	y := f.curY + 1 // include the cursor row
+	top := f.rows - bottomRows
+	if top < 0 {
+		top = 0
+	}
+	if y >= top {
+		return []ScanRange{{0, f.rows}}
+	}
+	return []ScanRange{{0, y}, {top, f.rows}}
+}
+
+// Cursor reports the frozen cursor position and visibility.
+func (f *Frozen) Cursor() (x, y int, visible bool) {
+	return f.curX, f.curY, f.curVis
+}
+
+// Size returns the frozen grid dimensions.
+func (f *Frozen) Size() (cols, rows int) {
+	return f.cols, f.rows
+}
+
+// LinesTail flattens scrollback tail (capped at tailRows) plus visible
+// rows into one consistent frame — the atomic read for ScreenText and
+// gate-time slash detection, replacing the per-row locked loop that
+// could tear when a scroll landed mid-iteration.
+func (s *Screen) LinesTail(tailRows int) []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sbLen := s.t.ScrollbackLen()
+	n := sbLen
+	if n > tailRows {
+		n = tailRows
+	}
+	lines := make([]string, 0, n+s.rows)
+	for i := sbLen - n; i < sbLen; i++ {
+		lines = append(lines, s.scrollbackRowTextLocked(i))
+	}
+	for y := 0; y < s.rows; y++ {
+		lines = append(lines, s.rowTextLocked(y))
+	}
+	return lines
 }
