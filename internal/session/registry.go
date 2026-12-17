@@ -173,6 +173,63 @@ func (r *registry) emissionShape(ad adapter.Adapter, m *adapter.StateMatch) *ada
 	return m
 }
 
+// pinEdge propagates one tool's pin-status edge to every session bound
+// to that tool. Emission shape is re-evaluated per session: inputs appear
+// exactly when proof completes and vanish if a refresh degrades, so a
+// card already on screen upgrades in place instead of waiting for prompt
+// content to change — which for an idle waiting menu is effectively never.
+func (r *registry) pinEdge(tool, st string) {
+	r.mu.Lock()
+	candidates := make([]*binding, 0, 2)
+	ids := make(map[*binding]string)
+	for id, b := range r.bound {
+		b.mu.Lock()
+		match := b.ad != nil && b.ad.Pin().Tool == tool
+		b.mu.Unlock()
+		if match {
+			candidates = append(candidates, b)
+			ids[b] = id
+		}
+	}
+	r.mu.Unlock()
+
+	for _, b := range candidates {
+		id := ids[b]
+		b.mu.Lock()
+		changed := st != b.lastPin
+		if changed {
+			b.lastPin = st
+		}
+		fgName := b.lastFG
+		b.mu.Unlock()
+		if !changed {
+			continue
+		}
+		sess, err := r.m.Attach(id)
+		if err != nil {
+			continue // dead sessions have no subscribers — nothing to enrich
+		}
+		// Emit the session's whole last state, not just pin_status —
+		// clients merge agent.state fields wholesale, so a frame
+		// missing kind/confidence would clobber a real waiting match
+		// (and could promote a low-confidence wait into needs-you).
+		u := r.current(id)
+		if u.State != "" {
+			sess.notifyState(u)
+		}
+		ev := Event{
+			Type: "agent.state", SessionID: id,
+			Process: fgName, Tool: tool,
+			State: string(u.State), PinStatus: st,
+		}
+		if u.Match != nil {
+			ev.Kind = string(u.Match.Kind)
+			ev.Confidence = u.Match.Confidence
+		}
+		r.m.events.Pub(ev)
+	}
+}
+
 func stripPromptInputs(m *adapter.StateMatch) *adapter.StateMatch {
 	if m == nil || m.Prompt == nil {
 		return m
@@ -239,39 +296,15 @@ func (r *registry) handle(s *ptySession, e gate.Event, ctx *adapter.SessionCtx) 
 	// callback fires on every gate event for a bound tool.
 	if ad != nil && fg.PID != 0 {
 		tool := ad.Pin().Tool
-		r.m.pins.Probe(tool, func(st string) {
-			b.mu.Lock()
-			changed := st != b.lastPin
-			b.lastPin = st
-			b.mu.Unlock()
-			if !changed {
-				return
-			}
-			// Emit the session's whole last state, not just pin_status —
-			// clients merge agent.state fields wholesale, so a frame
-			// missing kind/confidence would clobber a real waiting match
-			// (and could promote a low-confidence wait into needs-you).
-			u := r.current(s.rec.ID)
-			// The pin edge changes the emission shape of the stored
-			// match — inputs appear exactly when proof completes and
-			// vanish if a refresh degrades. Re-emit the state feed so a
-			// card already on screen upgrades in place instead of
-			// waiting for the prompt content to change. A dead session
-			// has no stored state and no subscribers — nothing to enrich.
-			if u.State != "" {
-				s.notifyState(u)
-			}
-			ev := Event{
-				Type: "agent.state", SessionID: s.rec.ID,
-				Process: fg.Name(), Tool: tool,
-				State: string(u.State), PinStatus: st,
-			}
-			if u.Match != nil {
-				ev.Kind = string(u.Match.Kind)
-				ev.Confidence = u.Match.Confidence
-			}
-			r.m.events.Pub(ev)
-		})
+		// The probe machinery is per-TOOL but this callback is per-scan:
+		// the completion goroutine fires only the closure that initiated
+		// it, so a single-session fanout would leave idle sibling sessions
+		// stuck at their pre-proof strip — two devin sessions at the same
+		// login menu would render different truth. The edge therefore fans
+		// out to every session bound to the tool; each binding applies its
+		// own changed-check, so scans cost an iteration but emissions stay
+		// edge-only.
+		r.m.pins.Probe(tool, func(st string) { r.pinEdge(tool, st) })
 	}
 
 	// Slash detection rides the gate (§04): a rendered /-menu dirties

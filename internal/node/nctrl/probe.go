@@ -160,15 +160,27 @@ func (c *Control) onProbePermit(f *ncontrol.ProbePermit) {
 		ErrorClass: errClass,
 	})
 
-	// pin edges must propagate promptly: re-evaluate the initiating
-	// session through the authorized trigger surface so the detection
-	// frame carries the verified status without waiting for output
-	if target.sessionID != "" {
+	// pin edges must propagate promptly: re-evaluate every session bound
+	// to the probed tool through the authorized trigger surface, so the
+	// detection frame carries the verified status without waiting for
+	// output. The probe is per-tool while sessions are per-binding — a
+	// sibling that bound during the probe window never initiated anything,
+	// and waiting menus produce no output to re-trigger it, so scanning
+	// only the initiator would strand the sibling at its pre-proof strip.
+	c.det.mu.Lock()
+	var sibs []string
+	for sid, sd := range c.det.sessions {
+		if sd.bound != nil && sd.bound.Pin().Tool == target.tool {
+			sibs = append(sibs, sid)
+		}
+	}
+	c.det.mu.Unlock()
+	for _, sid := range sibs {
 		c.forwardToHost(&hcontrol.ScanRequest{
 			Envelope:  hcontrol.Envelope{V: 1, Type: hcontrol.TScanRequest},
-			SessionID: target.sessionID,
+			SessionID: sid,
 			Reason:    "pin_verify",
-		}, target.sessionID)
+		}, sid)
 	}
 }
 

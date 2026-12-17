@@ -156,3 +156,117 @@ func drainFeed(ch <-chan StateUpdate) {
 		}
 	}
 }
+
+// The probe machinery is per-tool, but completion must enrich EVERY
+// session bound to that tool — two sessions waiting at identical menus
+// during the probe window must render identical truth. The pre-fanout
+// shape fired only the initiating scan's closure: the sibling, idle as
+// waiting menus are, never re-evaluated — same prompt, same tool,
+// different cards, in exactly the multi-session geometry operators live
+// in.
+func TestPinUpgradeFansOutToSiblingSessions(t *testing.T) {
+	ctx := context.Background()
+	d, err := db.Open(ctx, filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatalf("db: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	bin := t.TempDir()
+	devinSh := filepath.Join(bin, "devin")
+	if err := os.Symlink("/bin/bash", devinSh); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	m := NewManager(&config.Config{
+		DataDir: t.TempDir(), LocalTargetMode: "container", PromptActions: "on",
+		SessionBufferKB: 64, QuiescenceMS: 80, ScanBottomRows: 12, MaxSessions: 5,
+	}, gen.New(d), NewEventBus())
+	defer m.CloseAll()
+
+	release := make(chan struct{})
+	m.pins.mu.Lock()
+	m.pins.execute = func(tool string) string {
+		<-release
+		return "3000.16.16"
+	}
+	m.pins.mu.Unlock()
+
+	menu := "printf 'How would you like to log in?\\n\\n ❭ 1 Log in with browser\\n   2 Paste a token manually\\n   3 Enterprise login\\n\\n ↑↓ select · ↵ confirm · esc cancel\\n'; read x\n"
+	type sessFeed struct {
+		id   string
+		feed <-chan StateUpdate
+		kill func()
+	}
+	var feeds []sessFeed
+	for i := 0; i < 2; i++ {
+		rec, err := m.Spawn(ctx, domain.SpawnRequest{
+			Target: "local", Shell: devinSh, Name: "t", Cols: 80, Rows: 24,
+		})
+		if err != nil {
+			t.Fatalf("spawn %d: %v", i, err)
+		}
+		sess, err := m.Attach(rec.ID)
+		if err != nil {
+			t.Fatalf("attach %d: %v", i, err)
+		}
+		feed, unsub := sess.SubscribeState()
+		defer unsub()
+		feeds = append(feeds, sessFeed{id: rec.ID, feed: feed})
+		if err := sess.Write([]byte(menu)); err != nil {
+			t.Fatalf("write %d: %v", i, err)
+		}
+	}
+
+	hasInput := func(u StateUpdate) bool {
+		if u.Match == nil || u.Match.Prompt == nil {
+			return false
+		}
+		for _, o := range u.Match.Prompt.Options {
+			if o.Input != "" {
+				return true
+			}
+		}
+		return false
+	}
+
+	// Both sessions reach the stripped card.
+	for i, f := range feeds {
+		deadline := time.After(8 * time.Second)
+		for seen := false; !seen; {
+			select {
+			case u := <-f.feed:
+				if u.Match != nil && u.Match.Prompt != nil && len(u.Match.Prompt.Options) >= 3 {
+					if hasInput(u) {
+						t.Fatalf("session %d: inputs before proof — strip broken", i)
+					}
+					seen = true
+				}
+			case <-deadline:
+				t.Fatalf("session %d: no stripped prompt emission", i)
+			}
+		}
+	}
+
+	// True idleness, then proof — no output, no scans, no writes.
+	time.Sleep(1500 * time.Millisecond)
+	for _, f := range feeds {
+		drainFeed(f.feed)
+	}
+	close(release)
+
+	// BOTH sessions must enrich — the sibling is the regression.
+	for i, f := range feeds {
+		deadline := time.After(8 * time.Second)
+		for enriched := false; !enriched; {
+			select {
+			case u := <-f.feed:
+				if hasInput(u) {
+					enriched = true
+				}
+			case <-deadline:
+				t.Fatalf("session %d: pin edge never enriched the idle sibling", i)
+			}
+		}
+	}
+}

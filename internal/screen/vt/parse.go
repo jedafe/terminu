@@ -79,7 +79,7 @@ func (t *State) parseEsc(c rune) {
 		'+': // set quaternary charset G3 (ignored)
 	case 'D': // IND - linefeed
 		if t.cur.Y == t.bottom {
-			t.scrollUp(t.top, 1)
+			t.scrollUp(t.top, 1, t.bottom, true)
 		} else {
 			t.moveTo(t.cur.X, t.cur.Y+1)
 		}
@@ -89,7 +89,7 @@ func (t *State) parseEsc(c rune) {
 		t.tabs[t.cur.X] = true
 	case 'M': // RI - reverse index
 		if t.cur.Y == t.top {
-			t.scrollDown(t.top, 1)
+			t.scrollDown(t.top, 1, t.bottom)
 		} else {
 			t.moveTo(t.cur.X, t.cur.Y-1)
 		}

@@ -129,13 +129,32 @@ func (s *Screen) RowText(y int) string {
 
 func (s *Screen) rowTextLocked(y int) string {
 	var line strings.Builder
+	// Wide glyphs occupy two cells with the trailing half marked
+	// wideCont — that half carries no text of its own, and rendering it
+	// as a blank splices phantom spaces into every CJK line ("中 文"
+	// for "中文"), breaking exact-text detection on wide-glyph content.
+	// tmux extraction is the contract: continuation cells contribute
+	// nothing. An orphan continuation (leading half overwritten after
+	// the pair was written) has no glyph either — it renders blank,
+	// mirroring the Capture encoding.
+	prevWideStart := false
 	for x := 0; x < s.cols; x++ {
 		c := s.t.Cell(x, y)
-		if c.Char == 0 {
+		if c.Mode&vtWideCont != 0 {
+			if prevWideStart {
+				prevWideStart = false
+				continue
+			}
 			line.WriteByte(' ')
+			prevWideStart = false
 			continue
 		}
-		line.WriteRune(c.Char)
+		if c.Char == 0 {
+			line.WriteByte(' ')
+		} else {
+			line.WriteRune(c.Char)
+		}
+		prevWideStart = c.Char != 0 && x+1 < s.cols && s.t.Cell(x+1, y).Mode&vtWideCont != 0
 	}
 	return strings.TrimRight(line.String(), " ")
 }
@@ -154,12 +173,26 @@ func (s *Screen) ScrollbackRowText(i int) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var line strings.Builder
-	for _, g := range s.t.ScrollbackRow(i) {
-		if g.Char == 0 {
+	// Same wide-glyph continuation contract as rowTextLocked — scrollback
+	// rows feed detection of scrolled content through the same regexes.
+	sb := s.t.ScrollbackRow(i)
+	prevWideStart := false
+	for x, g := range sb {
+		if g.Mode&vtWideCont != 0 {
+			if prevWideStart {
+				prevWideStart = false
+				continue
+			}
 			line.WriteByte(' ')
+			prevWideStart = false
 			continue
 		}
-		line.WriteRune(g.Char)
+		if g.Char == 0 {
+			line.WriteByte(' ')
+		} else {
+			line.WriteRune(g.Char)
+		}
+		prevWideStart = g.Char != 0 && x+1 < len(sb) && sb[x+1].Mode&vtWideCont != 0
 	}
 	return strings.TrimRight(line.String(), " ")
 }

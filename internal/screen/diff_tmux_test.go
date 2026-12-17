@@ -1,0 +1,152 @@
+//go:build linux
+
+package screen
+
+import (
+	"fmt"
+	"os"
+	"os/exec"
+	"strings"
+	"testing"
+	"time"
+)
+
+// Differential oracle: tmux is a mature reference implementation of the
+// same vt semantics the screen model depends on for every detection and
+// replay decision. Identical byte streams must produce identical visible
+// grids — divergence means one of them is wrong, and on these mechanics
+// (scroll regions, insert/delete, erase variants, wrap edges) it is
+// rarely tmux. Trailing-whitespace-trimmed row text is compared: the
+// grid is fixed-width in both implementations, so trim differences are
+// cosmetic, while every content difference is semantic.
+func tmuxRender(t *testing.T, payload []byte, cols, rows int) []string {
+	t.Helper()
+	if _, err := exec.LookPath("tmux"); err != nil {
+		t.Skip("tmux not available")
+	}
+	name := fmt.Sprintf("vtdiff-%d", time.Now().UnixNano())
+	f, err := os.CreateTemp("", "vtdiff-payload-*")
+	if err != nil {
+		t.Fatalf("payload: %v", err)
+	}
+	defer os.Remove(f.Name())
+	if _, err := f.Write(payload); err != nil {
+		t.Fatalf("write payload: %v", err)
+	}
+	_ = f.Close()
+	_ = exec.Command("tmux", "kill-session", "-t", name).Run()
+	if out, err := exec.Command("tmux", "new-session", "-d", "-s", name,
+		"-x", fmt.Sprint(cols), "-y", fmt.Sprint(rows),
+		fmt.Sprintf("cat %s; sleep 8", f.Name())).CombinedOutput(); err != nil {
+		t.Fatalf("tmux new: %v — %s", err, out)
+	}
+	defer func() { _ = exec.Command("tmux", "kill-session", "-t", name).Run() }()
+	time.Sleep(500 * time.Millisecond)
+	out, err := exec.Command("tmux", "capture-pane", "-p", "-t", name).Output()
+	if err != nil {
+		t.Fatalf("capture: %v", err)
+	}
+	lines := strings.Split(strings.TrimRight(string(out), "\n"), "\n")
+	for len(lines) < rows {
+		lines = append(lines, "")
+	}
+	return lines[:rows]
+}
+
+func goRender(payload []byte, cols, rows int) []string {
+	scr := New(cols, rows, 0)
+	scr.Write(payload)
+	out := make([]string, rows)
+	for y := 0; y < rows; y++ {
+		out[y] = scr.RowText(y)
+	}
+	return out
+}
+
+func diffTmux(t *testing.T, name string, payload []byte) {
+	t.Helper()
+	want := tmuxRender(t, payload, 80, 24)
+	got := goRender(payload, 80, 24)
+	var mismatches []string
+	for y := 0; y < 24; y++ {
+		w, g := strings.TrimRight(want[y], " "), strings.TrimRight(got[y], " ")
+		if w != g {
+			mismatches = append(mismatches, fmt.Sprintf("row %d: tmux %q vs go %q", y, w, g))
+		}
+	}
+	if len(mismatches) != 0 {
+		t.Errorf("%s: %d divergent rows\n%s", name, len(mismatches), strings.Join(mismatches, "\n"))
+	}
+}
+
+func repeatRows(n int) string {
+	var b strings.Builder
+	for i := 0; i < n; i++ {
+		fmt.Fprintf(&b, "row%02d\r\n", i)
+	}
+	return b.String()
+}
+
+func TestTmuxDifferential(t *testing.T) {
+	// Byte-exact corpus: newlines are explicit \r\n in every case. The
+	// tmux pane's PTY applies ONLCR output processing to bare \n while the
+	// Go harness feeds the emulator directly — production bytes arrive
+	// already post-processed by the kernel, so the honest comparison
+	// avoids the translation entirely.
+	nl := "\r\n"
+	cases := map[string]string{
+		"plain-wrapping": "alpha beta gamma" + nl + strings.Repeat("x", 79) + "END" + nl,
+		"wrap-exact-80":  strings.Repeat("y", 80) + "Z" + nl,
+		"cursor-motion":  "aaaaaaaaaaaaaaaa" + nl + "\x1b[1;3HXX\x1b[B\x1b[2A\x1b[10CB",
+		"cup-overwrite":  "line one" + nl + "line two" + nl + "\x1b[2;5HCENT",
+		"erase-line":     "garbage text here" + nl + "\x1b[2Kclean" + nl,
+		"erase-display":  "one" + nl + "two" + nl + "three" + nl + "\x1b[2;1H\x1b[J",
+		"insert-lines":   "aaa" + nl + "bbb" + nl + "ccc" + nl + "\x1b[2;1H\x1b[2L",
+		"delete-lines":   "aaa" + nl + "bbb" + nl + "ccc" + nl + "ddd" + nl + "\x1b[2;1H\x1b[2M",
+		"scroll-region":  strings.Repeat("row"+nl, 10) + "\x1b[3;6r\x1b[6;1H" + nl + nl + nl + "\x1b[r",
+		"insert-chars":   "abcdefgh" + nl + "\x1b[1;3H\x1b[3@X",
+		"delete-chars":   "abcdefgh" + nl + "\x1b[1;3H\x1b[2P",
+		"tabs":           "a\tb\tc" + nl,
+		"backspace":      "abc\b\bXY" + nl,
+		"cr-overwrite":   "original\rNEW" + nl,
+		"scroll-full":    strings.Repeat("scrolling-line"+nl, 30) + "tail" + nl,
+		"sgr-noop-text":  "\x1b[1;31;4mstyled but same text\x1b[0m" + nl,
+		// higher-divergence mechanics — wide glyphs, wrap-edge corner
+		// cases, region-relative scrolling with the cursor outside
+		"wide-cjk":    "ab\u4e2d\u6587cd" + nl + "\u4e16\u754cx",
+		"wide-at-eol": strings.Repeat("a", 78) + "\u4e2d" + nl,
+		// one column short of the edge — the wide glyph cannot fit and
+		// must wrap whole rather than split across rows
+		"wide-wrap-edge": strings.Repeat("a", 79) + "\u4e2dx" + nl,
+		// Pair destruction at a glyph boundary is defined semantics and
+		// asserted here. Overwriting INSIDE a continuation cell (col 2 of
+		// a pair) is implementation-defined even among reference emulators
+		// — tmux and xterm visibly differ — so the oracle does not assert
+		// parity there; terminu's pair-destruction keeps the grid coherent
+		// either way.
+		"wide-overwrite":    "\u4e2d\u6587\u4e2d\u6587" + nl + "\x1b[1;3HZZ",
+		"wrap-pending":      strings.Repeat("a", 80) + "\x1b[2;1HB",
+		"scroll-cursor-out": strings.Repeat("r"+nl, 8) + "\x1b[2;5r\x1b[1;1H" + nl + nl,
+		"region-reset":      strings.Repeat("x"+nl, 6) + "\x1b[2;4r\x1b[r\x1b[24;1Hend",
+		"el-middle":         "abcdefgh\x1b[1;5H\x1b[K" + nl,
+		"multiline-sgr":     "\x1b[31mred\x1b[0m plain \x1b[1mbold\x1b[0m" + nl,
+		"nel-index":         "first\x1bEsecond" + nl,
+		"reverse-index":     "\x1b[1;1H\x1bM\x1bMbottom-stays?",
+		// margin-clamped vertical motion: inside the region the cursor
+		// stops at the margins; crossing paths clamp at the far margin;
+		// paths confined outside the region are unaffected
+		"cuu-clamps-at-margin":   "\x1b[3;6r\x1b[4;1H\x1b[10AX",
+		"cud-clamps-at-margin":   "\x1b[3;6r\x1b[4;1H\x1b[10BX",
+		"cud-crossing-clamps":    "\x1b[3;6r\x1b[1;1H\x1b[10BX",
+		"cuu-below-crossing":     "\x1b[3;6r\x1b[9;1H\x1b[10AX",
+		"cuu-above-unclamped":    "\x1b[3;6r\x1b[2;1H\x1b[5AX",
+		"cup-absolute-unclamped": "\x1b[3;6r\x1b[15;1HX",
+		// IL/DL apply even with the cursor outside the region, bounded
+		// by the full screen rather than ignored
+		"il-above-region": "l1" + nl + "l2" + nl + "l3" + nl + "l4" + nl + "l5" + nl + "l6" + nl + "\x1b[3;4r\x1b[1;1H\x1b[1L",
+		"dl-above-region": "l1" + nl + "l2" + nl + "l3" + nl + "l4" + nl + "l5" + nl + "l6" + nl + "\x1b[3;4r\x1b[1;1H\x1b[1M",
+	}
+	for name, payload := range cases {
+		t.Run(name, func(t *testing.T) { diffTmux(t, name, []byte(payload)) })
+	}
+}

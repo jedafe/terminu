@@ -4,6 +4,8 @@ import (
 	"io"
 	"log"
 	"sync"
+
+	"github.com/mattn/go-runewidth"
 )
 
 const (
@@ -288,7 +290,7 @@ func (t *State) newline(firstCol bool) {
 	if y == t.bottom {
 		cur := t.cur
 		t.cur = t.defaultCursor()
-		t.scrollUp(t.top, 1)
+		t.scrollUp(t.top, 1, t.bottom, true)
 		t.cur = cur
 	} else {
 		y++
@@ -312,6 +314,28 @@ var gfxCharTable = [62]rune{
 	'│', '≤', '≥', 'π', '≠', '£', '·', // x - ~
 }
 
+// destroyWidePair implements xterm pair-destruction semantics: overwriting
+// either half of a wide-glyph pair destroys the pair. The surviving half
+// reverts to a blank narrow cell — a half-pair left standing renders a
+// phantom glyph and corrupts column accounting. Direct mutation, never
+// recursive setChar, and the wide-write path is safe by ordering: the
+// lead write clears any previous continuation before the continuation
+// write lands.
+func (t *State) destroyWidePair(x, y int) {
+	cell := t.lines[y][x]
+	if cell.Mode&attrWideCont != 0 {
+		// overwriting the trailing half — blank the lead at x-1 when the
+		// pair is coherent
+		if x > 0 && runewidth.RuneWidth(t.lines[y][x-1].Char) == 2 {
+			t.lines[y][x-1].Char = 0
+		}
+	} else if runewidth.RuneWidth(cell.Char) == 2 && x+1 < t.cols && t.lines[y][x+1].Mode&attrWideCont != 0 {
+		// overwriting the lead — blank the continuation at x+1
+		t.lines[y][x+1].Char = 0
+		t.lines[y][x+1].Mode &^= attrWideCont
+	}
+}
+
 func (t *State) setChar(c rune, attr *Glyph, x, y int) {
 	if attr.Mode&attrGfx != 0 {
 		if c >= 0x41 && c <= 0x7e && gfxCharTable[c-0x41] != 0 {
@@ -320,6 +344,7 @@ func (t *State) setChar(c rune, attr *Glyph, x, y int) {
 	}
 	t.changed |= ChangedScreen
 	t.dirty[y] = true
+	t.destroyWidePair(x, y)
 	t.lines[y][x] = *attr
 	t.lines[y][x].Char = c
 	//if t.options.BrightBold && attr.Mode&attrBold != 0 && attr.FG < 8 {
@@ -446,6 +471,28 @@ func (t *State) moveAbsTo(x, y int) {
 	t.moveTo(x, y)
 }
 
+// curMoveY applies relative vertical movement with xterm/tmux margin
+// clamping: when the movement path intersects the scroll region — the
+// cursor starts inside it, ends inside it, or crosses it — the final row
+// clamps to the region's vertical extent. Movement confined entirely
+// above or below the region is unaffected. Absolute positioning (CUP,
+// HVP, VPA) is never margin-clamped and does not use this path.
+func (t *State) curMoveY(delta int) {
+	from := t.cur.Y
+	to := from + delta
+	if !(from < t.top && to < t.top) && !(from > t.bottom && to > t.bottom) {
+		to = clamp(to, t.top, t.bottom)
+	}
+	t.moveTo(t.cur.X, to)
+}
+
+// curMoveCR is curMoveY with carriage return, for CNL/CPL — which share
+// the margin-clamp semantics of CUD/CUU.
+func (t *State) curMoveCR(delta int) {
+	t.curMoveY(delta)
+	t.moveTo(0, t.cur.Y)
+}
+
 func (t *State) moveTo(x, y int) {
 	var miny, maxy int
 	if t.cur.State&cursorOrigin != 0 {
@@ -516,11 +563,11 @@ func between(val, min, max int) bool {
 	return true
 }
 
-func (t *State) scrollDown(orig, n int) {
-	n = clamp(n, 0, t.bottom-orig+1)
-	t.clear(0, t.bottom-n+1, t.cols-1, t.bottom)
+func (t *State) scrollDown(orig, n, bottom int) {
+	n = clamp(n, 0, bottom-orig+1)
+	t.clear(0, bottom-n+1, t.cols-1, bottom)
 	t.changed |= ChangedScreen
-	for i := t.bottom; i >= orig+n; i-- {
+	for i := bottom; i >= orig+n; i-- {
 		t.lines[i], t.lines[i-n] = t.lines[i-n], t.lines[i]
 		t.dirty[i] = true
 		t.dirty[i-n] = true
@@ -529,9 +576,16 @@ func (t *State) scrollDown(orig, n int) {
 	// TODO: selection scroll
 }
 
-func (t *State) scrollUp(orig, n int) {
-	n = clamp(n, 0, t.bottom-orig+1)
-	if t.scr != nil && orig == 0 && t.mode&ModeAltScreen == 0 {
+// record marks genuine screen-top departures — newline/index/CSI-SU
+// scrolling — vs compaction (deleteLines), where lines collapse upward
+// inside the display and nothing leaves the terminal. Compaction must
+// not push scrollback, or every DL fabricates phantom history rows.
+// History likewise requires a full-screen scroll: intra-region scrolls
+// compact within the display even when the region top coincides with
+// the screen edge.
+func (t *State) scrollUp(orig, n, bottom int, record bool) {
+	n = clamp(n, 0, bottom-orig+1)
+	if record && t.scr != nil && orig == 0 && bottom == t.rows-1 && t.mode&ModeAltScreen == 0 {
 		for i := 0; i < n; i++ {
 			cp := make(line, len(t.lines[i]))
 			copy(cp, t.lines[i])
@@ -540,7 +594,7 @@ func (t *State) scrollUp(orig, n int) {
 	}
 	t.clear(0, orig, t.cols-1, orig+n-1)
 	t.changed |= ChangedScreen
-	for i := orig; i <= t.bottom-n; i++ {
+	for i := orig; i <= bottom-n; i++ {
 		t.lines[i], t.lines[i+n] = t.lines[i+n], t.lines[i]
 		t.dirty[i] = true
 		t.dirty[i+n] = true
@@ -769,18 +823,23 @@ func (t *State) insertBlanks(n int) {
 	}
 }
 
-func (t *State) insertBlankLines(n int) {
+// scrollBound resolves the bottom edge IL/DL shift against: the region
+// bottom when the cursor is inside the scroll region, the screen bottom
+// when it is not — xterm/tmux apply IL/DL unconditionally rather than
+// ignoring them outside the region.
+func (t *State) scrollBound() int {
 	if t.cur.Y < t.top || t.cur.Y > t.bottom {
-		return
+		return t.rows - 1
 	}
-	t.scrollDown(t.cur.Y, n)
+	return t.bottom
+}
+
+func (t *State) insertBlankLines(n int) {
+	t.scrollDown(t.cur.Y, n, t.scrollBound())
 }
 
 func (t *State) deleteLines(n int) {
-	if t.cur.Y < t.top || t.cur.Y > t.bottom {
-		return
-	}
-	t.scrollUp(t.cur.Y, n)
+	t.scrollUp(t.cur.Y, n, t.scrollBound(), false)
 }
 
 func (t *State) deleteChars(n int) {
