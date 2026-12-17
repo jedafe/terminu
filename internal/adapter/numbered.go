@@ -77,13 +77,28 @@ func statusRow(line string) bool {
 	return m != nil && statusGlyphRe.MatchString(m[2])
 }
 
-// promptTitleRe marks a title that reads as a prompt — a question or
-// explicit selection/action language. A trailing colon alone is prose
-// punctuation, not interactivity evidence: markdown/output enumerations
-// constantly follow colon-ended lead-ins. A "Todos"/"Plan"-style heading
-// fails it, which is the honest outcome for a non-interactive list
-// (Rule 7: nil when uncertain).
-var promptTitleRe = regexp.MustCompile(`(?i)\b(select|choose|pick|which|what|enter|confirm|proceed|continue|approve|allow)\b|\?\s*$`)
+// promptTitleRe marks operator-directed ask language — the single
+// shared interactivity-evidence regex for every adapter family. The
+// informational-list incident was narrative text masquerading as ask
+// language ("what changed in this release:" is a report, not a
+// question), so the regex admits only operator-directed forms:
+//
+//   - interrogative punctuation: the title itself ends in `?` — the
+//     permission family entirely ("Do you want to proceed?", "Approve
+//     plan?", "Allow execution of: 'cmd'?")
+//   - imperative selection verb in clause-initial position — at the
+//     line start or immediately after a separator ("Select a deployment
+//     target:", "devin CLI — select organization", "choose: "). The
+//     imperative is what verb-initial position *means* in English;
+//     narrative verbs hide behind modals and pronouns ("the user can
+//     select", "you may choose") and never sit clause-initial.
+//
+// Bare `what`/`which`/`proceed`/`allow` are deliberately absent:
+// narrative uses them constantly, and every genuine interrogative
+// carries its punctuation. A trailing colon alone is prose punctuation.
+// A "Todos"/"Plan"-style heading fails it, which is the honest outcome
+// for a non-interactive list (Rule 7: nil when uncertain).
+var promptTitleRe = regexp.MustCompile(`(?i)(\?\s*:?\s*$|(?:^|[-—:·|>•]\s*)(?:please\s+)?\b(select|choose|pick|enter)\b)`)
 
 func promptishTitle(title string) bool { return promptTitleRe.MatchString(title) }
 

@@ -691,9 +691,17 @@
 		if (ap) surfaces[ap]?.send(seq);
 	}
 
-	function sendSessionInput(sessionId: string, input: string) {
+	function sendSessionInput(
+		sessionId: string,
+		input: string,
+		declaration?: { kind: string; label: string; mode: 'send' | 'insert' }
+	) {
 		const pane = $panes.find((p) => p.sessionId === sessionId);
-		if (pane) surfaces[pane.id]?.send(input);
+		if (!pane) return;
+		// Audit declaration strictly before the input bytes on the same
+		// connection — the catalog ordering contract for prompt actions.
+		if (declaration) surfaces[pane.id]?.promptAnswer(declaration.kind, declaration.label, declaration.mode);
+		surfaces[pane.id]?.send(input);
 	}
 
 	async function paste(paneId?: string) {

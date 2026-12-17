@@ -508,6 +508,10 @@ func (s *Server) me(w http.ResponseWriter, r *http.Request) {
 		"user_id": p.UserID, "username": p.Username, "role": p.Role,
 		"agents_enabled":         s.galleryEnabled(),
 		"prompt_builder_enabled": s.promptBuilderEnabled(),
+		// ADR-014 — the operator opt-in is fixed at boot; the client uses
+		// this to render the honest reason actuation is unavailable rather
+		// than conflating it with adapter ignorance.
+		"prompt_actions": s.cfg.PromptActionsOn(),
 	})
 }
 
@@ -722,6 +726,40 @@ func (s *Server) patchSession(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, 200, map[string]string{"status": "ok"})
+}
+
+// auditPromptAnswer writes the ADR-014 invocation-evidence row for a
+// prompt-action declaration. The frame is evidence only — never a control
+// boundary: input bytes are ordinary terminal input and are never gated on
+// this write, so an audit failure is logged loudly rather than killing the
+// session (the operator's terminal must keep working). Fields are bounded:
+// audit argv is forever, and client-declared text is evidence metadata, not
+// a payload channel. Rows are written only while the operator opt-in is on —
+// the frame cannot legitimately exist otherwise (the client never saw machine
+// input bytes), so an off deployment treats it as the protocol anomaly it is.
+func (s *Server) auditPromptAnswer(ctx context.Context, actor *auth.Principal, sessionID string, m ctl) {
+	if !s.cfg.PromptActionsOn() {
+		return
+	}
+	kind, label, mode := strings.TrimSpace(m.Kind), strings.TrimSpace(m.Label), strings.TrimSpace(m.Mode)
+	if kind == "" || label == "" || (mode != "send" && mode != "insert") {
+		return // malformed evidence is not evidence — the row would lie
+	}
+	if len(label) > 200 {
+		label = label[:200]
+	}
+	op := broker.Op{
+		Actor:  actor,
+		Action: "session.prompt_answer",
+		Target: sessionID,
+		Argv:   []string{kind, label, mode},
+		Risk:   broker.RiskControlled,
+	}
+	// Survive client disconnect — the declaration was received, and its
+	// evidence must not depend on the socket living another millisecond.
+	if err := s.br.Audit(context.WithoutCancel(ctx), op, "invoked"); err != nil {
+		slog.Error("prompt_answer audit write failed", "session", sessionID, "err", err)
+	}
 }
 
 // killSession is the catalog's DELETE /api/sessions/{id}: a live session

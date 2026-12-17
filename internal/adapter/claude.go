@@ -69,6 +69,14 @@ func (claudeAdapter) Detect(s ScreenView, ctx *SessionCtx) *StateMatch {
 				continue // stray numbered line, not a block head
 			}
 			ty, title := findTitle(s, head-1, 3)
+			// Interactivity evidence is mandatory: claude prints numbered
+			// plans, todos, and summaries constantly — the informational-list
+			// incident is this adapter's native output shape. Without an
+			// operator-directed title the block is output, never a prompt
+			// (Rule 7: nil is the graceful answer).
+			if title == "" || !promptishTitle(title) {
+				continue
+			}
 			permission := false
 			for _, t := range claudeTitles {
 				if strings.HasPrefix(title, t) {

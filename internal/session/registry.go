@@ -126,12 +126,36 @@ func (r *registry) prebind(id, tool string) {
 	}
 }
 
-// promptInputsAllowed gates machine actuation on proof, not merely on a
-// screen-pattern match: the adapter must carry a fixture/input verification
-// date AND the live probed version must satisfy its pin. Positional or
-// version-drifted TUIs otherwise degrade to informational cards (ADR-009).
-func (r *registry) promptInputsAllowed(ad adapter.Adapter) bool {
-	if ad == nil {
+// actuationAllowed is the complete ADR-014 eligibility policy, evaluated
+// per match at emission time — never cached per session, because version
+// probes and rebinds must degrade the next scan honestly. Every condition:
+//
+//  1. the operator opt-in is on (TU_PROMPT_ACTIONS=on; default-off);
+//  2. the match comes from a pinned tool adapter — generic heuristic tiers
+//     are permanently display-only whatever the opt-in says;
+//  3. the pin carries InputVerifiedAt — output-fixture replay is not proof
+//     of keystroke semantics (ADR-009);
+//  4. the live probed tool version satisfies the pin constraint;
+//  5. the match confidence is high — medium/low matches display with their
+//     honesty badge but never actuate;
+//  6. the prompt kind is permission, confirm, or option — freetext has no
+//     adapter-curated answer by construction.
+//
+// Stripping is the default shape and enrichment the exception: an
+// unevaluated or ineligible match carries no machine bytes at all.
+func (r *registry) actuationAllowed(ad adapter.Adapter, m *adapter.StateMatch) bool {
+	if !r.m.cfg.PromptActionsOn() {
+		return false
+	}
+	if ad == nil || m == nil || m.Prompt == nil {
+		return false
+	}
+	if m.Confidence != domain.ConfidenceHigh {
+		return false
+	}
+	switch m.Prompt.Kind {
+	case domain.WaitPermission, domain.WaitConfirm, domain.WaitOption:
+	default:
 		return false
 	}
 	pin := ad.Pin()
@@ -241,7 +265,7 @@ func (r *registry) handle(s *ptySession, e gate.Event, ctx *adapter.SessionCtx) 
 	} else {
 		m = adapter.DetectGeneric(s.scr, ctx)
 	}
-	if ad == nil || !r.promptInputsAllowed(ad) {
+	if !r.actuationAllowed(ad, m) {
 		m = stripPromptInputs(m)
 	}
 

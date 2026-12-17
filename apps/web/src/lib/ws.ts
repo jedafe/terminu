@@ -197,6 +197,16 @@ export class SessionClient {
 		}
 	}
 
+	// promptAnswer declares the invocation BEFORE the input bytes flow —
+	// the catalog ordering contract: the server writes the brokered audit
+	// evidence, and ordering is guaranteed because declaration and bytes
+	// share this one connection. The audit is evidence, never a gate.
+	promptAnswer(kind: string, label: string, mode: 'send' | 'insert') {
+		if (this.ws?.readyState === WebSocket.OPEN) {
+			this.ws.send(JSON.stringify({ type: 'prompt_answer', kind, label, mode }));
+		}
+	}
+
 	detach() {
 		this.closed = true;
 		if (this.reconnectTimer) clearTimeout(this.reconnectTimer);

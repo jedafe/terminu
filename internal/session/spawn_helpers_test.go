@@ -278,36 +278,88 @@ type inputPinOverrideAdapter struct {
 
 func (a inputPinOverrideAdapter) Pin() adapter.AdapterPin { return a.pin }
 
-func TestPromptInputsRequireVerifiedPinAndLiveVersion(t *testing.T) {
+// TestActuationEligibilityPolicy pins the complete ADR-014 gate: every
+// condition necessary, no subset sufficient. The strip path is the default
+// shape — machine bytes exist only when the whole conjunction holds.
+func TestActuationEligibilityPolicy(t *testing.T) {
 	d, err := db.Open(context.Background(), filepath.Join(t.TempDir(), "t.db"))
 	if err != nil {
 		t.Fatalf("db: %v", err)
 	}
 	defer func() { _ = d.Close() }()
-	m := NewManager(&config.Config{DataDir: t.TempDir(), LocalTargetMode: "container"}, gen.New(d), NewEventBus())
-	if m.reg.promptInputsAllowed(adapter.Devin()) {
-		t.Fatal("unknown live pin status must not be actionable")
+	mgrCfg := &config.Config{DataDir: t.TempDir(), LocalTargetMode: "container", PromptActions: "on"}
+	m := NewManager(mgrCfg, gen.New(d), NewEventBus())
+
+	eligibleMatch := &adapter.StateMatch{
+		State:      domain.StateWaitingForInput,
+		Confidence: domain.ConfidenceHigh,
+		Prompt: &adapter.Prompt{
+			Kind:    domain.WaitOption,
+			Title:   "pick",
+			Options: []adapter.PromptOption{{Label: "1. yes", Input: "1\r"}},
+		},
 	}
 	m.pins.mu.Lock()
 	m.pins.status["devin"] = adapter.PinVerified
-	m.pins.status["claude"] = adapter.PinVerified
 	m.pins.mu.Unlock()
-	verifiedInput := inputPinOverrideAdapter{Adapter: adapter.Devin(), pin: adapter.AdapterPin{
-		Tool: "devin", Constraint: ">=3000.15 <3000.16", InputVerifiedAt: "2026-12-04",
-	}}
-	if !m.reg.promptInputsAllowed(verifiedInput) {
-		t.Fatal("input-verified pinned devin should be actionable")
+
+	if !m.reg.actuationAllowed(adapter.Devin(), eligibleMatch) {
+		t.Fatal("devin: high-confidence input-verified pinned option match must be eligible when opted in")
 	}
+
+	// Operator opt-in is the master gate — everything else perfect is not enough.
+	off := NewManager(&config.Config{DataDir: t.TempDir(), LocalTargetMode: "container", PromptActions: "off"}, gen.New(d), NewEventBus())
+	off.pins.mu.Lock()
+	off.pins.status["devin"] = adapter.PinVerified
+	off.pins.mu.Unlock()
+	if off.reg.actuationAllowed(adapter.Devin(), eligibleMatch) {
+		t.Fatal("opt-in off must strip machine bytes regardless of pin proof")
+	}
+	unrecognized := NewManager(&config.Config{DataDir: t.TempDir(), LocalTargetMode: "container", PromptActions: "yes"}, gen.New(d), NewEventBus())
+	unrecognized.pins.mu.Lock()
+	unrecognized.pins.status["devin"] = adapter.PinVerified
+	unrecognized.pins.mu.Unlock()
+	if unrecognized.reg.actuationAllowed(adapter.Devin(), eligibleMatch) {
+		t.Fatal("unrecognized opt-in values are off — only exactly \"on\" enables")
+	}
+
+	// Generic tiers are permanently display-only — nil adapter is the generic path.
+	if m.reg.actuationAllowed(nil, eligibleMatch) {
+		t.Fatal("generic heuristic tiers must never actuate")
+	}
+
+	// Confidence below high never actuates.
+	medium := *eligibleMatch
+	medium.Confidence = domain.ConfidenceMedium
+	if m.reg.actuationAllowed(adapter.Devin(), &medium) {
+		t.Fatal("medium confidence must not actuate")
+	}
+
+	// Freetext has no adapter-curated answer by construction.
+	freetext := *eligibleMatch
+	fp := *eligibleMatch.Prompt
+	fp.Kind = domain.WaitFreetext
+	freetext.Prompt = &fp
+	if m.reg.actuationAllowed(adapter.Devin(), &freetext) {
+		t.Fatal("freetext prompts must not actuate")
+	}
+
+	// Pin proof requirements — output-fixture verification is not input proof.
 	outputOnly := inputPinOverrideAdapter{Adapter: adapter.Devin(), pin: adapter.AdapterPin{
 		Tool: "devin", Constraint: ">=3000.15 <3000.16", VerifiedAt: "2026-11-30",
 	}}
-	if m.reg.promptInputsAllowed(outputOnly) {
+	if m.reg.actuationAllowed(outputOnly, eligibleMatch) {
 		t.Fatal("output-fixture verification alone must not enable machine input")
 	}
-	if !m.reg.promptInputsAllowed(adapter.Devin()) {
-		t.Fatal("live-proven devin pin should be actionable")
+	if m.reg.actuationAllowed(adapter.Claude(), eligibleMatch) {
+		t.Fatal("claude has no input verification date and must stay informational")
 	}
-	if m.reg.promptInputsAllowed(adapter.Claude()) {
-		t.Fatal("claude has no fixture/input verification date and must stay informational")
+
+	// Unknown live pin status degrades honestly.
+	m.pins.mu.Lock()
+	m.pins.status["devin"] = adapter.PinUnknown
+	m.pins.mu.Unlock()
+	if m.reg.actuationAllowed(adapter.Devin(), eligibleMatch) {
+		t.Fatal("unknown live pin status must not be actionable")
 	}
 }

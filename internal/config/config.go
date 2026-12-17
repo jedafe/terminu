@@ -29,6 +29,7 @@ type Config struct {
 	ReconnectWindowSec          int
 	QuiescenceMS                int
 	ScanBottomRows              int
+	PromptActions               string // off | on — ADR-014 operator opt-in; anything unrecognized is off
 	AlertRearmSec               int
 	ScreenScrollback            int
 	LLMEnabled                  bool
@@ -120,6 +121,11 @@ func (c *Config) HostPlacement() hostctx.Placement {
 	}
 }
 
+// PromptActionsOn is the single interpretation of the operator opt-in:
+// exactly "on" enables actuation; every other value — including the empty
+// string — is off (ADR-014: default-off, unrecognized is off).
+func (c *Config) PromptActionsOn() bool { return c.PromptActions == "on" }
+
 func getenv(key, def string) string {
 	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
 		return v
@@ -170,6 +176,7 @@ func Load() (*Config, error) {
 		ReconnectWindowSec:          300,
 		QuiescenceMS:                400,
 		ScanBottomRows:              12,
+		PromptActions:               "off",
 		AlertRearmSec:               5,
 		ScreenScrollback:            1000,
 		DockerSocket:                "/var/run/docker.sock",
@@ -230,6 +237,7 @@ func Load() (*Config, error) {
 	c.ReconnectWindowSec = getint("TU_RECONNECT_WINDOW_S", c.ReconnectWindowSec)
 	c.QuiescenceMS = getint("TU_QUIESCENCE_MS", c.QuiescenceMS)
 	c.ScanBottomRows = getint("TU_SCAN_BOTTOM_ROWS", c.ScanBottomRows)
+	c.PromptActions = getenv("TU_PROMPT_ACTIONS", c.PromptActions)
 	c.AlertRearmSec = getint("TU_ALERT_REARM_S", c.AlertRearmSec)
 	c.ScreenScrollback = getint("TU_SCREEN_SCROLLBACK_ROWS", c.ScreenScrollback)
 	c.LLMEnabled = getbool("TU_LLM_ENABLED", c.LLMEnabled)
@@ -417,6 +425,8 @@ func (c *Config) setToml(key, val string) {
 		c.QuiescenceMS, _ = strconv.Atoi(val)
 	case "scan.bottom_rows":
 		c.ScanBottomRows, _ = strconv.Atoi(val)
+	case "prompt.actions":
+		c.PromptActions = val
 	case "alert.rearm_s":
 		c.AlertRearmSec, _ = strconv.Atoi(val)
 	case "screen.scrollback_rows":

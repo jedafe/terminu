@@ -62,6 +62,15 @@ func (s *Server) handleNodeDetection(nodeID string, det *ncontrol.Detection) {
 			}
 			match.Prompt = p
 		}
+		// ADR-014 central operator policy — the node's strip enforces
+		// target-scoped pin proof (inputs present already mean the node
+		// verified the binary against the pin), but the operator opt-in,
+		// the confidence floor, and the eligible-kind set are central
+		// operator policy the node knows nothing about. Stripping is the
+		// default shape here exactly as it is in local detection.
+		if !nodeActuationAllowed(s.cfg.PromptActionsOn(), match) {
+			match = stripNodePromptInputs(match)
+		}
 	}
 
 	key := string(st) + "|" + det.Kind + "|" + det.Confidence + "|" + det.Evidence + "|" + pinStatusOf(det)
@@ -124,4 +133,41 @@ func pinStatusOf(det *ncontrol.Detection) string {
 		return ""
 	}
 	return det.Pin.Status
+}
+
+// nodeActuationAllowed is the central half of the ADR-014 gate for
+// node-evaluated detection: opt-in, high confidence, eligible kind. The
+// remaining conditions — pinned adapter, input-proof date, live version
+// satisfaction — are node-proven before inputs enter the wire at all:
+// their presence in the frame is the proof-of-proof, and central cannot
+// re-probe a remote binary in any case (§15 target-scoped pin truth).
+func nodeActuationAllowed(optIn bool, m *adapter.StateMatch) bool {
+	if !optIn || m == nil || m.Prompt == nil {
+		return false
+	}
+	if m.Confidence != domain.ConfidenceHigh {
+		return false
+	}
+	switch m.Prompt.Kind {
+	case domain.WaitPermission, domain.WaitConfirm, domain.WaitOption:
+		return true
+	default:
+		return false
+	}
+}
+
+// stripNodePromptInputs mirrors the local strip: copy-on-write, hints and
+// labels intact, machine bytes gone.
+func stripNodePromptInputs(m *adapter.StateMatch) *adapter.StateMatch {
+	if m == nil || m.Prompt == nil {
+		return m
+	}
+	out := *m
+	prompt := *m.Prompt
+	prompt.Options = append([]adapter.PromptOption(nil), m.Prompt.Options...)
+	for i := range prompt.Options {
+		prompt.Options[i].Input = ""
+	}
+	out.Prompt = &prompt
+	return &out
 }

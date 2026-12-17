@@ -67,6 +67,12 @@ func (geminiAdapter) Detect(s ScreenView, ctx *SessionCtx) *StateMatch {
 				}
 			}
 			clean := title
+			// Same mandatory interactivity evidence as every adapter
+			// family: a numbered block without an operator-directed title
+			// is output — gemini prints enumerated results too.
+			if clean == "" || !promptishTitle(clean) {
+				continue
+			}
 			permission := false
 			for _, t := range geminiTitles {
 				if strings.HasPrefix(clean, t) {

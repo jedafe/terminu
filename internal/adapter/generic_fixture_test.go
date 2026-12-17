@@ -1,6 +1,7 @@
 package adapter
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/jedafe/terminu/internal/domain"
@@ -58,6 +59,12 @@ func TestFixtureG2Menu(t *testing.T) {
 	m := DetectGeneric(s, ctx())
 	if m == nil {
 		t.Fatal("no match")
+	}
+	// The interaction-evidence contract: every G2 match names the classes
+	// that fired, so precision audits attribute false positives to the
+	// exact corroboration that lied (§06).
+	if !strings.Contains(m.Evidence, "evidence: ") {
+		t.Fatalf("G2 evidence must attribute its corroboration classes: %q", m.Evidence)
 	}
 	if m.Kind != domain.WaitOption || m.Confidence != domain.ConfidenceMedium {
 		t.Fatalf("match = %+v", m)
@@ -118,6 +125,41 @@ func TestFixtureG2NegativePlan(t *testing.T) {
 		s := replay(t, f)
 		if m := DetectGeneric(s, ctx()); m != nil {
 			t.Errorf("%s: bare numbered list matched G2: %+v", f, m)
+		}
+	}
+}
+
+// TestFixtureG2NegativeCorpus is the Phase-08 informational-list corpus —
+// the exact shapes of the incident that removed actuation under ADR-007:
+// agent todo lists, progress enumerations, help output, ask-word narrative,
+// and quiescent non-input output. The contract per fixture is precise:
+// never an option/confirm/freetext match, never a prompt card. A low
+// unknown wait is tolerated where a shell genuinely sits at its prompt —
+// "may be waiting" is then the truth — but numbered or bulleted output
+// alone never produces the match (the roadmap Phase-08 gate).
+func TestFixtureG2NegativeCorpus(t *testing.T) {
+	files := []string{
+		"fixtures/generic/g2neg/claude-todo.cast",
+		"fixtures/generic/g2neg/progress-lettered.cast",
+		"fixtures/generic/g2neg/help-enum.cast",
+		"fixtures/generic/g2neg/ask-narrative.cast",
+		"fixtures/generic/g2neg/quiescent-errors.cast",
+	}
+	for _, f := range files {
+		s := replay(t, f)
+		m := DetectGeneric(s, ctx())
+		if m == nil {
+			continue
+		}
+		if m.Prompt != nil {
+			t.Errorf("%s: informational output produced a prompt card: %+v", f, m.Prompt)
+		}
+		switch m.Kind {
+		case domain.WaitOption, domain.WaitConfirm, domain.WaitFreetext:
+			t.Errorf("%s: informational output matched %s: %s", f, m.Kind, m.Evidence)
+		}
+		if m.State == domain.StateWaitingForInput && m.Kind != domain.WaitUnknown {
+			t.Errorf("%s: informational output produced a waiting match: %+v", f, m)
 		}
 	}
 }

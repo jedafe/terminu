@@ -93,6 +93,7 @@ func (s *Server) wsNodeSession(w http.ResponseWriter, r *http.Request, rec *doma
 	if ck, err := r.Cookie(auth.CookieName); err == nil {
 		cookieToken = ck.Value
 	}
+	actor := principal(r)
 	lastAuthz := time.Now()
 
 	// attach{last_seq, stream_instance?} first — the resync contract
@@ -263,6 +264,8 @@ func (s *Server) wsNodeSession(w http.ResponseWriter, r *http.Request, rec *doma
 			continue
 		}
 		switch m.Type {
+		case "prompt_answer":
+			s.auditPromptAnswer(ctx, actor, mir.SessionID, m)
 		case "resize":
 			if m.Cols > 0 && m.Cols <= maxSpawnCols && m.Rows > 0 && m.Rows <= maxSpawnRows {
 				_ = s.nodes.DispatchResize(mir.SessionID, m.Cols, m.Rows)

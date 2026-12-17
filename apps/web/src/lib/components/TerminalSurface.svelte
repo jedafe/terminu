@@ -5,7 +5,7 @@
 	import { get } from 'svelte/store';
 	import type { Terminal, FitAddon } from 'ghostty-web';
 	import { SessionClient, type PromptFrame, type PromptOption } from '$lib/ws';
-	import { touchMode, kbdMods, promptTapMode, prompts } from '$lib/stores';
+	import { touchMode, kbdMods, promptTapMode, prompts, me, agentStates } from '$lib/stores';
 	import { loadGhostty } from '$lib/ghostty';
 	import { GHOSTTY_DISPOSE_CLEANUP } from '$lib/ghostty-cleanup';
 	import { OscOutputProcessor } from '$lib/osc-output';
@@ -1072,6 +1072,12 @@
 		client?.send(seq);
 	}
 
+	// The right panel answers through the pane's connection — the
+	// declaration and the bytes must travel in order on one wire.
+	export function promptAnswer(kind: string, label: string, mode: 'send' | 'insert') {
+		client?.promptAnswer(kind, label, mode);
+	}
+
 	// Called by KeyBar — same path as physical input. On touch devices the
 	// InputLine owns the OS keyboard: focusing xterm's hidden textarea
 	// would blur it and drop the keyboard after every keybar press.
@@ -1191,13 +1197,36 @@
 		onpromptclear?.();
 	}
 
+	// Permission answers are the destructive class — a wrong tap authorizes
+	// a tool action, so the first tap only arms the exact option and the
+	// second tap inside the window commits (ADR-014 deliberate friction).
+	// Anything else — a different option, the expiry — disarms honestly.
+	let armedLabel = $state('');
+	let armedTimer: ReturnType<typeof setTimeout> | null = null;
+	function arm(o: PromptOption): boolean {
+		if (armedLabel === o.label) {
+			armedLabel = '';
+			if (armedTimer) clearTimeout(armedTimer);
+			return true; // second tap — commit
+		}
+		armedLabel = o.label;
+		if (armedTimer) clearTimeout(armedTimer);
+		armedTimer = setTimeout(() => (armedLabel = ''), 3000);
+		toast('tap again to confirm');
+		return false;
+	}
+
 	function answerPrompt(o: PromptOption) {
 		const mode = get(promptTapMode);
 		const bytes = promptOptionBytes(o, mode);
 		if (!bytes) {
-			toast(o.input && mode === 'insert' ? 'press Enter to confirm' : 'no safe input sequence for this option');
+			toast(o.input && mode === 'insert' ? 'press Enter to confirm' : actuationOff ? 'prompt actions are off (operator setting)' : 'no verified input sequence for this prompt');
 			return;
 		}
+		if (prompt?.kind === 'permission' && !arm(o)) return;
+		// Declare before bytes — the catalog ordering contract; both share
+		// this connection, so the audit evidence lands first by construction.
+		client?.promptAnswer(prompt?.kind ?? '', o.label, mode);
 		send(bytes);
 		dismissPrompt();
 		if (mode === 'insert' && !promptOptionDefersCommit(o)) {
@@ -1218,6 +1247,11 @@
 	function setPromptTapMode(mode: 'send' | 'insert') {
 		promptTapMode.set(mode);
 	}
+
+	// Why a card can't act is honest and specific: the operator never
+	// opted in (server strips every byte at emission) is a different
+	// truth from this adapter simply not knowing a safe sequence.
+	let actuationOff = $derived($me !== null && $me.prompt_actions === false);
 
 	function toast(m: string) {
 		toastMsg = m;
@@ -1276,17 +1310,33 @@
 				{prompt.title}
 				<button class="px" aria-label="dismiss" onclick={dismissPrompt}>✕</button>
 			</div>
+			<!-- detection honesty, always visible: confidence and pin truth
+			     are the operator's evidence for how much to trust the card -->
+			{#if $agentStates[sessionId]?.confidence}
+				<div class="pmeta">
+					{$agentStates[sessionId].confidence} confidence{$agentStates[sessionId].pin_status === 'unverified'
+						? ' · unverified pin'
+						: ''}
+				</div>
+			{/if}
 			{#if (prompt.options?.length ?? 0) > 0}
 				<div class="prow">
 					{#each prompt.options as o}
 						<button
 							class="popt"
 							class:def={o.default}
+							class:armed={armedLabel === o.label}
 							disabled={!o.input}
-							title={o.input ? (o.hint ? `input: ${o.hint}` : 'answer') : 'no safe input sequence'}
+							title={o.input
+								? o.hint
+									? `input: ${o.hint}`
+									: 'answer'
+								: actuationOff
+									? 'prompt actions are off (operator setting)'
+									: 'no verified input sequence for this prompt'}
 							onclick={() => answerPrompt(o)}
 						>
-							{o.label}{#if o.hint}<kbd class="phint">{o.hint}</kbd>{/if}
+							{o.label}{#if o.hint}<kbd class="phint">{o.hint}</kbd>{/if}{#if armedLabel === o.label}<span class="armtag">sure?</span>{/if}
 						</button>
 					{/each}
 				</div>
@@ -1526,6 +1576,20 @@
 	button.popt:disabled {
 		cursor: default;
 		opacity: 0.55;
+	}
+	.pmeta {
+		font-size: 0.62rem;
+		opacity: 0.55;
+		padding: 0 0.1rem 0.2rem;
+	}
+	button.popt.armed {
+		border-color: #d97706;
+		color: #fbbf24;
+	}
+	.armtag {
+		font-size: 0.62rem;
+		margin-left: 0.3rem;
+		opacity: 0.9;
 	}
 	button.popt:not(:disabled):hover {
 		border-color: #4cc9f0;

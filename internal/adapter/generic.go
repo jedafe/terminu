@@ -24,10 +24,15 @@ var g2Re = regexp.MustCompile(`^\s*([0-9]+|[a-zA-Z])[.)]\s+\S`)
 // glyphs TUI menus render on the active option.
 var g2SelRe = regexp.MustCompile(`^\s*[❯▶●◉*>]`)
 
-// g2AskRe is ask language in the line above the list — interrogatives
-// or selection verbs are what separate a question-with-options from a
-// printed numbered plan.
-var g2AskRe = regexp.MustCompile(`(?i)(\?\s*:?\s*$|\b(select|choose|pick|which|what|enter)\b)`)
+// g2AskRe is the shared operator-directed ask-language contract
+// (numbered.go) applied to the line above the list.
+var g2AskRe = promptTitleRe
+
+// g2ChromeRe is tool input chrome — keybinding furniture real menus
+// advertise and output never prints: arrow-select hints, key-press
+// instructions. The strongest single corroboration because nothing in
+// a report or todo list needs to tell the operator which keys answer it.
+var g2ChromeRe = regexp.MustCompile(`(?i)(↑↓|↵|\barrow keys?\b|\benter to (confirm|select)\b|\bpress \S+ to\b)`)
 
 // DetectGeneric runs the tiers in spec order, first match wins; nil when
 // nothing matches — the caller decides the working/unknown fallback.
@@ -135,19 +140,34 @@ func detectG2(s ScreenView, ctx *SessionCtx) *StateMatch {
 			}
 		}
 	}
-	// §06 interactivity evidence: a bare list shape is output, not a
-	// menu — agents print numbered plans/todos constantly. A wait needs
-	// a selection marker on an item row or ask language in the title;
-	// absent both, this is a false positive and nil is the graceful
-	// answer (Rule 7).
-	marker := false
+	// §06 interaction-evidence contract: a bare list shape is output, not
+	// a menu — agents print numbered plans/todos constantly. Corroboration
+	// must come from the defined evidence classes, and the match records
+	// exactly which classes fired so precision audits can attribute every
+	// false positive to the corroboration that lied. Absent all classes,
+	// nil is the graceful answer (Rule 7).
+	var classes []string
 	for _, y := range items {
 		if g2SelRe.MatchString(s.RowText(y)) {
-			marker = true
+			classes = append(classes, "selection-state")
 			break
 		}
 	}
-	if !marker && !g2AskRe.MatchString(title) {
+	if g2AskRe.MatchString(title) {
+		classes = append(classes, "ask-language")
+	}
+	// input chrome: the rows around the list — the hint line typically
+	// sits just below the items or above the title
+	for y := items[0] - 2; y <= last+2 && y < rows; y++ {
+		if y < 0 {
+			continue
+		}
+		if g2ChromeRe.MatchString(s.RowText(y)) {
+			classes = append(classes, "input-chrome")
+			break
+		}
+	}
+	if len(classes) == 0 {
 		return nil
 	}
 	opts := make([]PromptOption, len(items))
@@ -163,7 +183,7 @@ func detectG2(s ScreenView, ctx *SessionCtx) *StateMatch {
 		Confidence: domain.ConfidenceMedium,
 		Prompt:     &Prompt{Kind: domain.WaitOption, Title: title, Options: opts},
 		Region:     Region{Y0: items[0], Y1: last + 1},
-		Evidence:   fmt.Sprintf("G2 %d-option list rows %d–%d, cursor row %d", len(items), items[0], last, cy),
+		Evidence:   fmt.Sprintf("G2 %d-option list rows %d–%d, cursor row %d, evidence: %s", len(items), items[0], last, cy, strings.Join(classes, "+")),
 	}
 }
 

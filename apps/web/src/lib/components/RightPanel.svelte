@@ -5,7 +5,7 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { get } from 'svelte/store';
-	import { agentStates, prompts, refreshSessions, rightView, commandsVersion, promptTapMode } from '$lib/stores';
+	import { agentStates, prompts, refreshSessions, rightView, commandsVersion, promptTapMode, me } from '$lib/stores';
 	import { isLive, needsYou, toolBadge, pinUnv, label, fmtAgo, sessionOf } from '$lib/sessionfmt';
 	import { api, ApiError } from '$lib/api';
 	import CommandPalette from './CommandPalette.svelte';
@@ -19,13 +19,33 @@
 	}: {
 		sessionId: string;
 		onclose: () => void;
-		onsendinput?: (sessionId: string, input: string) => void;
+		onsendinput?: (sessionId: string, input: string, declaration?: { kind: string; label: string; mode: 'send' | 'insert' }) => void;
 	} = $props();
 
+	// Permission answers are the destructive class — first tap arms the
+	// exact option, the second inside the window commits (ADR-014).
+	let armedLabel = $state('');
+	let armedTimer: ReturnType<typeof setTimeout> | null = null;
+	function arm(o: PromptOption): boolean {
+		if (armedLabel === o.label) {
+			armedLabel = '';
+			if (armedTimer) clearTimeout(armedTimer);
+			return true;
+		}
+		armedLabel = o.label;
+		if (armedTimer) clearTimeout(armedTimer);
+		armedTimer = setTimeout(() => (armedLabel = ''), 3000);
+		return false;
+	}
+
 	function answerPrompt(o: PromptOption) {
-		const bytes = promptOptionBytes(o, get(promptTapMode));
+		const mode = get(promptTapMode);
+		const bytes = promptOptionBytes(o, mode);
 		if (!bytes) return;
-		onsendinput?.(sessionId, bytes);
+		if (prm?.kind === 'permission' && !arm(o)) return;
+		// The declaration rides with the bytes so the parent can order
+		// them on the pane's single connection — audit first, input second.
+		onsendinput?.(sessionId, bytes, { kind: prm?.kind ?? '', label: o.label, mode });
 		// Answered is answered — the card's job is done. Clearing the
 		// shared store also drops the terminal overlay's copy through its
 		// clear subscription; a genuinely new detection re-raises both.
@@ -146,11 +166,28 @@
 				<div class="ghead"><span>prompt</span></div>
 				<div class="pcard">
 					<div class="ptitle">{prm.title}</div>
+					{#if agent?.confidence}
+						<div class="pmeta">
+							{agent.confidence} confidence{agent.pin_status === 'unverified' ? ' · unverified pin' : ''}
+						</div>
+					{/if}
 					{#if (prm.options?.length ?? 0) > 0}
 						<div class="prow">
 							{#each prm.options ?? [] as o}
-								<button class="popt" class:def={o.default} disabled={!o.input} onclick={() => answerPrompt(o)}
-									>{o.label}{#if o.hint}<kbd class="phint">{o.hint}</kbd>{/if}</button
+								<button
+									class="popt"
+									class:def={o.default}
+									class:armed={armedLabel === o.label}
+									disabled={!o.input}
+									title={o.input
+										? o.hint
+											? `input: ${o.hint}`
+											: 'answer'
+										: $me !== null && $me.prompt_actions === false
+											? 'prompt actions are off (operator setting)'
+											: 'no verified input sequence for this prompt'}
+									onclick={() => answerPrompt(o)}
+									>{o.label}{#if o.hint}<kbd class="phint">{o.hint}</kbd>{/if}{#if armedLabel === o.label}<span class="armtag">sure?</span>{/if}</button
 								>
 							{/each}
 						</div>
@@ -343,6 +380,20 @@
 	.popt.def {
 		background: #1f5c8b;
 		border-color: #2f7cb3;
+	}
+	.pmeta {
+		font-size: 0.62rem;
+		opacity: 0.55;
+		padding: 0 0.1rem 0.2rem;
+	}
+	button.popt.armed {
+		border-color: #d97706;
+		color: #fbbf24;
+	}
+	.armtag {
+		font-size: 0.62rem;
+		margin-left: 0.3rem;
+		opacity: 0.9;
 	}
 	button.popt {
 		cursor: pointer;

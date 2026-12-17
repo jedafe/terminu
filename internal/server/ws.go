@@ -27,6 +27,9 @@ type ctl struct {
 	LastSeq uint64 `json:"last_seq,omitempty"`
 	Cols    int    `json:"cols,omitempty"`
 	Rows    int    `json:"rows,omitempty"`
+	Kind    string `json:"kind,omitempty"`  // prompt_answer evidence
+	Label   string `json:"label,omitempty"` // prompt_answer evidence
+	Mode    string `json:"mode,omitempty"`  // prompt_answer evidence
 }
 
 // s→c control frames. Binary s→c frames = seq-prefixed PTY output.
@@ -174,6 +177,7 @@ func (s *Server) wsSession(w http.ResponseWriter, r *http.Request) {
 		cookieToken = ck.Value
 	}
 	lastAuthz := time.Now()
+	actor := principal(r)
 
 	// First frame must be attach{last_seq} — the resync contract.
 	_, first, err := c.Read(ctx)
@@ -291,6 +295,8 @@ func (s *Server) wsSession(w http.ResponseWriter, r *http.Request) {
 		switch m.Type {
 		case "input":
 			// JSON input variant: {type:"input", data:"..."} — reserved.
+		case "prompt_answer":
+			s.auditPromptAnswer(ctx, actor, id, m)
 		case "resize":
 			// Same bounds as spawn — the screen model allocates
 			// cols×rows cells on resize too.
