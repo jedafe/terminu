@@ -48,7 +48,11 @@
 
 	function keydown(e: KeyboardEvent) {
 		// Enter triggers the invocation — it is never part of the
-		// payload: the whole feature is that nothing commits early
+		// payload: the whole feature is that nothing commits early.
+		// Mid-IME-composition Enter confirms the candidate instead —
+		// firing then would insert the uncomposed text and swallow the
+		// composition's own Enter semantics
+		if (e.isComposing) return;
 		if (e.key === 'Enter') {
 			e.preventDefault();
 			void insert();

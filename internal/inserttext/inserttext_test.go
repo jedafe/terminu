@@ -54,11 +54,17 @@ func TestClassifyImmediateKeyBuiltinsDeny(t *testing.T) {
 
 func TestClassifyScriptShellsAreNotLineEditing(t *testing.T) {
 	// bash script.sh / bash -c: the shell is a program runner; raw-mode
-	// states inside it are builtin reads, never line editing
+	// states inside it are builtin reads, never line editing. Clustered
+	// short flags carrying c are command mode exactly as bare -c is —
+	// zsh/bash cluster letters and c consumes the next argv element
+	// whatever its position in the cluster.
 	for _, argv := range [][]string{
 		{"bash", "script.sh"},
 		{"bash", "-c", "x"},
 		{"zsh", "./deploy"},
+		{"zsh", "-fc", "-x"},
+		{"bash", "-lc", "echo hi"},
+		{"zsh", "-ic", "cmd"},
 	} {
 		ev := Evidence{ICANON: false, ECHO: false, FgName: argv[0], FgArgv: argv}
 		if cls, deny := Classify(ev); deny != DenyForegroundNotShell {

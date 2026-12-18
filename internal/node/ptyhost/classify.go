@@ -34,7 +34,10 @@ func (h *Host) handleClassify(f *hcontrol.ClassifyRequest) {
 
 	s := h.findSession(f.SessionID)
 	if s == nil {
-		answer("", string(inserttext.DenyUnsupportedTarget), proc.Info{})
+		// a routing fact, not a context verdict — control believed this
+		// host owned the session and the ownership evidence has diverged
+		// (exit/adoption in flight); the client may retry in a moment
+		answer("", string(inserttext.DenyUnknownSession), proc.Info{})
 		return
 	}
 	var ev inserttext.Evidence

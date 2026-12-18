@@ -82,6 +82,16 @@ func (m *Manager) ClassifySessionInput(ctx context.Context, sessionID string) (c
 
 // classifyResult resolves one pending invocation — correlation is the
 // minted op_id, and an unknown id is a late/duplicate frame, dropped.
+// The answer is wire input and validated as such: the class vocabulary
+// is the registered closed set, and anything outside it is evidence
+// absence — a positive class is never taken on trust, because the audit
+// row and the grant both carry exactly what central validated.
+var validClassifyClasses = map[string]bool{
+	"canonical_input":    true,
+	"shell_line_editing": true,
+	"agent_composer":     true,
+}
+
 func (ch *channel) classifyResult(f *ncontrol.ClassifyResult) {
 	ch.m.clsMu.Lock()
 	answer, ok := ch.m.clsPendings[f.OpID]
@@ -90,6 +100,10 @@ func (ch *channel) classifyResult(f *ncontrol.ClassifyResult) {
 		return
 	}
 	outcome := classifyOutcome{class: f.Class, denial: f.Denial}
+	if outcome.class != "" && !validClassifyClasses[outcome.class] {
+		outcome.class = ""
+		outcome.denial = "evidence_unavailable" // unregistered class — never a positive
+	}
 	if outcome.denial == "" && outcome.class == "" {
 		outcome.denial = "evidence_unavailable" // malformed answer — never a positive
 	}

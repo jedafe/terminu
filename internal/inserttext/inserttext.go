@@ -6,6 +6,7 @@
 package inserttext
 
 import (
+	"strings"
 	"unicode"
 	"unicode/utf8"
 )
@@ -122,6 +123,13 @@ func interactiveShell(name string, argv []string) bool {
 		a := argv[i]
 		switch {
 		case a == "-c":
+			return false
+		case len(a) > 1 && a[0] == '-' && a[1] != '-' && strings.ContainsRune(a[1:], 'c'):
+			// a single-dash cluster carrying c IS command mode: zsh/bash
+			// cluster short options, and c in the cluster consumes the
+			// next argv element as the command string exactly as bare
+			// -c does — `-fc`-style invocations are program runners,
+			// never line-editing shells
 			return false
 		case a == "--rcfile" || a == "-C":
 			i++ // the option's value is not a script argument

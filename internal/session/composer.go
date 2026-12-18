@@ -30,18 +30,34 @@ import (
 //     admits it: actuation commits answers, insertion never carries a
 //     commit byte — the blast radii differ in kind (amendment A2).
 //
+// composerBinding is the local composer evidence chain's adapter
+// anchor: the detection pipeline's OWN binding for this session. For
+// local targets this is costless — the pin-verified requirement already
+// gates availability on the pipeline having bound and probed the tool —
+// and reliable, because local foreground resolution is instantaneous
+// procfs truth at the first post-spawn evaluation. The SSH path
+// deliberately does NOT use this anchor: the cached binding is
+// output-driven gate state, exactly the staleness the amendment's
+// zero-staleness chain exists to eliminate — SSH applies the same
+// recognition logic (curated first-match) to invocation-time foreground
+// evidence instead. ADR-015's corrective addendum records the
+// resolution.
+func (s *ptySession) composerBinding() adapter.Adapter {
+	b := s.mgr.reg.bindingFor(s)
+	if b == nil {
+		return nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.ad
+}
+
 // The evaluation is pure adapter work over a frozen frame — the gate
 // is detection's cost control, not a correctness requirement, and an
 // insert invocation is exactly the operator-driven on-demand scan the
 // trigger vocabulary already names.
 func (r *registry) composerEvidence(s *ptySession) bool {
-	b := r.bindingFor(s)
-	if b == nil {
-		return false
-	}
-	b.mu.Lock()
-	ad := b.ad
-	b.mu.Unlock()
+	ad := s.composerBinding()
 	if ad == nil {
 		return false
 	}

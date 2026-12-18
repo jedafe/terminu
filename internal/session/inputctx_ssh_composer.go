@@ -14,7 +14,6 @@ import (
 	"context"
 	"regexp"
 	"strconv"
-	"strings"
 
 	"github.com/jedafe/terminu/internal/adapter"
 	"github.com/jedafe/terminu/internal/domain"
@@ -29,12 +28,27 @@ var sshVersionTokenRe = regexp.MustCompile(`\d+\.\d+(?:\.\d+)?`)
 // target, every link invocation-time:
 //
 //  1. the fresh foreground evidence matches a curated adapter — the
-//     composer belongs to the tool that owns the input;
-//  2. the running process's exe resolves — readlink of the remote
-//     /proc/<pid>/exe, never argv[0] (which the process controls);
-//  3. the licensed shape — absolute exe, argv exactly [exe, --version]
-//     — executes against exactly that binary on the endpoint, and the
-//     extracted version satisfies the pin constraint;
+//     selection is the detection pipeline's own recognition logic
+//     (Curated first-match) applied to invocation-time process truth.
+//     Deliberately NOT the pipeline's cached binding: the binding is
+//     gate-evaluation state, and gate evaluations are output-driven —
+//     a composer that went idle before the scrape correlated would
+//     make the invocation depend on cache freshness, the exact
+//     staleness amendment A8 exists to eliminate. The node escalation
+//     teaches the same shape: its resolution binding is produced by
+//     the invocation's own fresh scan, never read back from before;
+//  2. the licensed shape — argv exactly [/proc/<pid>/exe, --version] —
+//     executes the running binary's own kernel inode on the endpoint.
+//     The proc-exe form is deliberately stronger than resolving a path
+//     first: the kernel answers the original inode even when the path
+//     was replaced or deleted underneath a running process, so the
+//     version measured is always the running binary's own — never a
+//     successor's, never argv[0]-derived (which the process controls);
+//  3. the extracted version satisfies the pin constraint. Honest
+//     limitation, priced in the amendment: for interpreter-hosted tools
+//     the exe is the runtime (node/bun/python), the measured version is
+//     the runtime's, and the tool constraint fails toward denial —
+//     absence of evidence, never a pretend positive;
 //  4. a fresh Detect over the central screen mirror's frozen frame
 //     yields waiting-for-input, freetext kind, medium or high
 //     confidence — the same bar as every other target.
@@ -51,28 +65,14 @@ func (s *ptySession) sshComposerEvidence(ctx context.Context, fg proc.Info, prob
 	}
 	m := s.mgr
 
-	// Link 2: the exe truth. readlink's output is the kernel's own
-	// answer — argv[0] is process-controlled and never evidence.
+	// Links 2+3: target-correct version proof against the kernel's own
+	// inode. One round trip, zero path substitution windows: a replaced
+	// or deleted binary path cannot substitute a successor version for
+	// the running process's truth, because no path resolution ever
+	// happens — execution is by proc-exe inode reference.
+	procExe := "/proc/" + strconv.Itoa(fg.PID) + "/exe"
 	out, err := m.probeSSH(ctx, probes.conn, probes.profileID,
-		[]string{"readlink", "/proc/" + strconv.Itoa(fg.PID) + "/exe"}, probes.timeout)
-	if err != nil {
-		return false
-	}
-	exe := strings.TrimSpace(string(out))
-	if exe == "" || !strings.HasPrefix(exe, "/") || strings.ContainsAny(exe, "\x00\n") {
-		return false
-	}
-	// a deleted binary answers " (deleted)" — no honest probe target
-	if strings.HasSuffix(exe, " (deleted)") {
-		return false
-	}
-
-	// Link 3: target-correct version proof. The shape is exactly the
-	// licensing discipline central enforces on node probes — absolute
-	// executable, argv precisely [exe, --version] — executed here on
-	// the endpoint the process actually runs on.
-	out, err = m.probeSSH(ctx, probes.conn, probes.profileID,
-		[]string{exe, "--version"}, probes.timeout)
+		[]string{procExe, "--version"}, probes.timeout)
 	if err != nil {
 		return false
 	}

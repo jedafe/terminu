@@ -65,11 +65,13 @@ func buildSSHFakeComposer(t *testing.T) string {
 	return exe
 }
 
-// The flagship SSH composer proof: every link of the chain is real —
-// correlation binds the session root, the foreground resolves to the
-// composer, readlink answers the exe through the wire, the version
-// probe executes the endpoint's own binary, and the frozen central
-// mirror yields the freetext waiting state.
+// The flagship SSH composer proof: every link of the chain is real and
+// invocation-time — correlation binds the session root, the foreground
+// resolves to the composer, the version probe executes the endpoint
+// binary's own kernel inode through the wire, and the frozen central
+// mirror yields the freetext waiting state. No pipeline binding is
+// required: the chain is zero-staleness by construction (amendment A8)
+// — a cached gate evaluation is never evidence.
 func TestInputContextSSHAgentComposer(t *testing.T) {
 	exe := buildSSHFakeComposer(t)
 	rig := newSSHIctxRig(t)
@@ -131,9 +133,11 @@ func main() {
 		t.Fatalf("write: %v", err)
 	}
 	// raw non-shell foreground — the base denial — and crucially NOT
-	// the composer class, because the pin constraint fails. Polling for
-	// the denial proves the correlation+foreground chain resolved; the
-	// composer assertion then has teeth.
+	// the composer class, because the pin constraint fails. The
+	// positive-control pairing with the flagship test is what gives the
+	// gate teeth: same shape, same chain, only the endpoint-reported
+	// version differs — so the denial here is provably the version
+	// link failing, not some upstream absence.
 	awaitClass(t, s, "", inserttext.DenyForegroundNotShell)
 	class, _ := s.InputContext(context.Background())
 	if class == inserttext.ClassAgentComposer {
