@@ -70,6 +70,11 @@ type Control struct {
 	// probe licensing — exact-executable pin evidence under central permit
 	probes *probeState
 
+	// insert classification — pending invocation registry (ADR-015
+	// amendment): base evidence is the host's plane, composer escalation
+	// is detection's, and this is the correlation state between them
+	cls *classifyState
+
 	// rendAddr is the current generation instance's exact rendezvous —
 	// recorded into the pairing at launch so restart adoption reads
 	// evidence rather than rederiving a possibly-evolved name format
@@ -240,6 +245,7 @@ func New(cfg nodecfg.Config, store *binding.Store, central *binding.Central, key
 		det:               newDetectState(),
 		detStop:           make(chan struct{}),
 		probes:            newProbeState(),
+		cls:               newClassifyState(),
 		listeners:         map[string]net.Listener{},
 		hostCmds:          map[string]*exec.Cmd{},
 		hosts:             map[string]*hostConn{},

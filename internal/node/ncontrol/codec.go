@@ -46,6 +46,8 @@ var controlTypes = map[string]func() any{
 	TOutputGrant:       func() any { return &OutputGrant{} },
 	TInputFinalAck:     func() any { return &InputFinalAck{} },
 	TScanRequest:       func() any { return &ScanRequest{} },
+	TClassifyRequest:   func() any { return &ClassifyRequest{} },
+	TClassifyResult:    func() any { return &ClassifyResult{} },
 	TProbePermit:       func() any { return &ProbePermit{} },
 	TProbeDeny:         func() any { return &ProbeDeny{} },
 	TRotateKey:         func() any { return &RotateKey{} },
@@ -59,7 +61,7 @@ var nodeToCentral = map[string]bool{
 	THello: true, TAuthResponse: true, TInventory: true, TStreamState: true,
 	TStreamLoss: true, TInputAck: true, TDetection: true, TProbeRequest: true,
 	TProbeResult: true, TSpawnResult: true, TExit: true, TOpAck: true,
-	THostStatus: true, TRotateKeyResponse: true, TError: true,
+	THostStatus: true, TRotateKeyResponse: true, TClassifyResult: true, TError: true,
 }
 
 // IsDirectionValid reports whether the frame type may travel in the

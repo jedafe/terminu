@@ -123,6 +123,8 @@ func (c *Control) machineControlFrame(ctx context.Context, mconn *mc, frame any)
 			SessionID: f.SessionID,
 			Reason:    f.Reason,
 		}, f.SessionID)
+	case *ncontrol.ClassifyRequest:
+		c.onClassifyRequest(f)
 	case *ncontrol.ProbePermit:
 		c.onProbePermit(f)
 	case *ncontrol.ProbeDeny:
@@ -264,6 +266,7 @@ func (c *Control) hostControlFrame(host *hostConn, frame any) {
 		// detection truth is session-lifetime — evaluated state never
 		// survives the session it describes
 		c.dropDetection(f.SessionID)
+		c.dropSessionClassify(f.SessionID)
 		c.emitMachine(&ncontrol.Exit{
 			Envelope:    ncontrol.Envelope{V: 1, Type: ncontrol.TExit},
 			SessionID:   f.SessionID,
@@ -331,6 +334,8 @@ func (c *Control) hostControlFrame(host *hostConn, frame any) {
 			Message:   f.Message,
 			SessionID: f.SessionID,
 		})
+	case *hcontrol.ClassifyEvidence:
+		c.onClassifyEvidence(f)
 	case *hcontrol.GateEvent:
 		// node-local detection input — the correlated snapshot follows
 		// as the next same-session binary frame

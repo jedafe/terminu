@@ -79,6 +79,7 @@ func TestProbeCompletionFansOutToSiblingSessions(t *testing.T) {
 		log:           slog.New(slog.NewTextHandler(io.Discard, nil)),
 		det:           newDetectState(),
 		probes:        newProbeState(),
+		cls:           newClassifyState(),
 		hosts:         map[string]*hostConn{},
 		pendingSpawns: map[string]*hostConn{},
 	}

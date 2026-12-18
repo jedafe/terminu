@@ -797,7 +797,23 @@ func (s *Server) handleInsertText(ctx context.Context, c *websocket.Conn, actor 
 		deny(string(d))
 		return
 	}
-	class, d := sess.InputContext(ctx)
+	// Evidence gathering is invocation-priced — microseconds for a local
+	// master read, two remote round trips for SSH — and must never stall
+	// the socket's read loop: the operator's keystrokes share it. The
+	// invocation completes asynchronously; the catalog ordering contract
+	// is unaffected because declaration, audit, and grant sequence inside
+	// this one invocation and the client serializes its own invocations.
+	go s.completeInsertText(ctx, c, actor, sessionID, len(m.Payload), deny, func() (inserttext.Class, inserttext.Denial) {
+		return sess.InputContext(ctx)
+	})
+}
+
+// completeInsertText is the async second half of one insert invocation:
+// classify, write the invocation audit evidence, answer. The ordering
+// inside the invocation is exact — classification before audit before
+// grant — and a denial delivers nothing.
+func (s *Server) completeInsertText(ctx context.Context, c *websocket.Conn, actor *auth.Principal, sessionID string, payloadBytes int, deny func(string), classify func() (inserttext.Class, inserttext.Denial)) {
+	class, d := classify()
 	if d != "" {
 		deny(string(d))
 		return
@@ -806,7 +822,7 @@ func (s *Server) handleInsertText(ctx context.Context, c *websocket.Conn, actor 
 		Actor:  actor,
 		Action: "session.insert_text",
 		Target: sessionID,
-		Argv:   []string{string(class), strconv.Itoa(len(m.Payload))},
+		Argv:   []string{string(class), strconv.Itoa(payloadBytes)},
 		Risk:   broker.RiskControlled,
 	}
 	// Survive client disconnect for the same reason as prompt answers:

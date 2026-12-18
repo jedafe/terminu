@@ -261,6 +261,8 @@ func envelopeType(frame any) string {
 		return f.Type
 	case *ncontrol.ScanRequest:
 		return f.Type
+	case *ncontrol.ClassifyRequest:
+		return f.Type
 	case *ncontrol.ProbePermit:
 		return f.Type
 	case *ncontrol.ProbeDeny:

@@ -131,6 +131,9 @@ func (ch *channel) controlFrame(ctx context.Context, data []byte) error {
 	case *ncontrol.ProbeResult:
 		ch.probeResult(f)
 		return nil
+	case *ncontrol.ClassifyResult:
+		ch.classifyResult(f)
+		return nil
 	case *ncontrol.RotateKeyResponse:
 		return ch.m.handleRotateKeyResponse(ctx, ch, f)
 	case *ncontrol.Error:

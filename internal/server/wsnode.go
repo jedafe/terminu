@@ -19,6 +19,7 @@ import (
 	"github.com/jedafe/terminu/internal/adapter"
 	"github.com/jedafe/terminu/internal/auth"
 	"github.com/jedafe/terminu/internal/domain"
+	"github.com/jedafe/terminu/internal/inserttext"
 	"github.com/jedafe/terminu/internal/nodecentral"
 	"github.com/jedafe/terminu/internal/session"
 )
@@ -267,13 +268,12 @@ func (s *Server) wsNodeSession(w http.ResponseWriter, r *http.Request, rec *doma
 		case "prompt_answer":
 			s.auditPromptAnswer(ctx, actor, mir.SessionID, m)
 		case "insert_text":
-			// ADR-015 target matrix: node sessions deny in v1 — central
-			// holds no detection screen mirror for node targets by
-			// deliberate privacy architecture, so no positive evidence
-			// exists here at all. The denial is immediate and explicit:
-			// silence would hang the client into its own timeout and
-			// misreport a policy fact as a transport problem.
-			_ = sendCtl(c, insertResultMsg{Type: "insert_result", Outcome: "denied", Reason: "unsupported_target"})
+			// ADR-015 amendment A8: node sessions classify node-local
+			// through the registered machine-channel round trip — the
+			// privacy architecture is preserved exactly because only the
+			// class label crosses. The cheap gates answer synchronously;
+			// the round trip completes asynchronously off the read loop.
+			s.handleNodeInsertText(ctx, c, actor, mir.SessionID, m)
 		case "resize":
 			if m.Cols > 0 && m.Cols <= maxSpawnCols && m.Rows > 0 && m.Rows <= maxSpawnRows {
 				_ = s.nodes.DispatchResize(mir.SessionID, m.Cols, m.Rows)
@@ -282,6 +282,28 @@ func (s *Server) wsNodeSession(w http.ResponseWriter, r *http.Request, rec *doma
 			return
 		}
 	}
+}
+
+// handleNodeInsertText validates the cheap gates synchronously — opt-in,
+// payload sanitation — and completes the node-local classification round
+// trip asynchronously: two ordered hops inside the catalogued timeout,
+// class labels only ever crossing the wire (ADR-015 amendment A8).
+func (s *Server) handleNodeInsertText(ctx context.Context, c *websocket.Conn, actor *auth.Principal, sessionID string, m ctl) {
+	deny := func(reason string) {
+		_ = sendCtl(c, insertResultMsg{Type: "insert_result", Outcome: "denied", Reason: reason})
+	}
+	if !s.cfg.InsertTextOn() {
+		deny("opt_in_off")
+		return
+	}
+	if d := inserttext.Sanitize(m.Payload); d != "" {
+		deny(string(d))
+		return
+	}
+	go s.completeInsertText(ctx, c, actor, sessionID, len(m.Payload), deny, func() (inserttext.Class, inserttext.Denial) {
+		class, denial := s.nodes.ClassifySessionInput(ctx, sessionID)
+		return inserttext.Class(class), inserttext.Denial(denial)
+	})
 }
 
 // nodeScrollback serves the post-frontier contiguous byte projection —

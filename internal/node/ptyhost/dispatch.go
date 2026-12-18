@@ -98,6 +98,8 @@ func (h *Host) dispatchControl(frame any) error {
 		}
 	case *hcontrol.SnapshotRequest:
 		h.handleSnapshotRequest(f)
+	case *hcontrol.ClassifyRequest:
+		h.handleClassify(f)
 	case *hcontrol.RetireWhenEmpty:
 		h.handleRetire()
 	case *hcontrol.Error:

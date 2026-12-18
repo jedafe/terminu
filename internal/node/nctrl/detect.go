@@ -315,6 +315,12 @@ func (c *Control) evaluateSession(sid string, pg *pendingGate, wireTrigger strin
 		evidence = match.Evidence
 	}
 
+	// insert classification escalation: a pending invocation settles
+	// from this fresh evaluation regardless of edge dedup — the match
+	// is invocation-time evidence even when it equals the last emitted
+	// state, and the escalation's scan exists exactly to produce it
+	c.resolveClassifyEscalation(sid, match, bound != nil)
+
 	// edge dedup: only transitions emit — reconciliation refresh and
 	// process re-triggers are the deliberate exceptions per contract
 	// the key carries process+tool identity — a foreground rebind is a

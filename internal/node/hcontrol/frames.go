@@ -23,21 +23,23 @@ const (
 	TInputFinalAck   = "input_final_ack"
 	TScanRequest     = "scan_request"
 	TSnapshotRequest = "snapshot_request"
+	TClassifyRequest = "classify_request"
 	TRetireWhenEmpty = "retire_when_empty"
 )
 
 // Control frame types — host→control.
 const (
-	THostHello     = "host_hello"
-	THostInventory = "host_inventory"
-	TSpawnResult   = "spawn_result"
-	TExit          = "exit"
-	TStreamState   = "stream_state"
-	TStreamLoss    = "stream_loss"
-	TInputAck      = "input_ack"
-	TGateEvent     = "gate_event"
-	THostStatus    = "host_status"
-	TError         = "error"
+	THostHello        = "host_hello"
+	THostInventory    = "host_inventory"
+	TSpawnResult      = "spawn_result"
+	TExit             = "exit"
+	TStreamState      = "stream_state"
+	TStreamLoss       = "stream_loss"
+	TInputAck         = "input_ack"
+	TGateEvent        = "gate_event"
+	TClassifyEvidence = "classify_evidence"
+	THostStatus       = "host_status"
+	TError            = "error"
 )
 
 // Binary stream types.
@@ -221,6 +223,32 @@ type SnapshotRequest struct {
 	Envelope
 	SessionID string `json:"session_id"`
 	Purpose   string `json:"purpose"`
+}
+
+// ClassifyRequest asks the host to classify the session's live input
+// context for an insert-no-enter invocation (ADR-015 amendment) — master
+// line discipline, foreground binding, and screen state gathered at
+// invocation time, never cached.
+type ClassifyRequest struct {
+	Envelope
+	OpID      string `json:"op_id"`
+	SessionID string `json:"session_id"`
+}
+
+// ClassifyEvidence is the host's base classification answer — the class
+// or denial from the shared insert vocabulary plus the foreground
+// identity control's composer evaluation needs. Name/pid/pgid only —
+// argv never crosses the host boundary, exactly the machine socket's
+// privacy shape.
+type ClassifyEvidence struct {
+	Envelope
+	OpID      string `json:"op_id"`
+	SessionID string `json:"session_id"`
+	Class     string `json:"class,omitempty"`
+	Denial    string `json:"denial,omitempty"`
+	FgPID     int    `json:"fg_pid,omitempty"`
+	FgPGID    int    `json:"fg_pgid,omitempty"`
+	FgName    string `json:"fg_name,omitempty"`
 }
 
 // RetireWhenEmpty asks the generation to drain: no new sessions, exit

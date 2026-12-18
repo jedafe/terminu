@@ -42,6 +42,11 @@ type Manager struct {
 	replaceLog     map[string][]time.Time
 	replaceDenyLog map[string][]time.Time
 
+	// insert classification invocations — correlation registry for the
+	// catalogued classify round trip (ADR-015 amendment)
+	clsMu       sync.Mutex
+	clsPendings map[string]*classifyAnswer
+
 	// halfOpen tracks pre-auth upgrades globally — the distributed-probe
 	// bound per-IP limiting cannot provide.
 	halfOpenMu sync.Mutex

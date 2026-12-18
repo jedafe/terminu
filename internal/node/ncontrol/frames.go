@@ -31,6 +31,7 @@ const (
 	TOpAck             = "op_ack"
 	THostStatus        = "host_status"
 	TRotateKeyResponse = "rotate_key_response"
+	TClassifyResult    = "classify_result"
 	// central→node
 	TChallenge       = "challenge"
 	TReady           = "ready"
@@ -43,6 +44,7 @@ const (
 	TOutputGrant     = "output_grant"
 	TInputFinalAck   = "input_final_ack"
 	TScanRequest     = "scan_request"
+	TClassifyRequest = "classify_request"
 	TProbePermit     = "probe_permit"
 	TProbeDeny       = "probe_deny"
 	TRotateKey       = "rotate_key"
@@ -393,6 +395,27 @@ type ScanRequest struct {
 	Envelope
 	SessionID string `json:"session_id"`
 	Reason    string `json:"reason"`
+}
+
+// ClassifyRequest is central's insert-no-enter input-context
+// classification request (ADR-015 amendment) — node-local evaluation,
+// class labels only ever cross the wire, never screen content or argv.
+type ClassifyRequest struct {
+	Envelope
+	OpID      string `json:"op_id"`
+	SessionID string `json:"session_id"`
+}
+
+// ClassifyResult is the classification answer — exactly one of Class
+// (canonical_input, shell_line_editing, agent_composer) or Denial (the
+// shared insert denial vocabulary, plus unknown_session when the node
+// owns no such session).
+type ClassifyResult struct {
+	Envelope
+	OpID      string `json:"op_id"`
+	SessionID string `json:"session_id"`
+	Class     string `json:"class,omitempty"`
+	Denial    string `json:"denial,omitempty"`
 }
 
 // Detection is edge-triggered evaluated detection — the small evaluated
