@@ -17,7 +17,8 @@ const WIRE_REASONS = [
 	'payload_empty',
 	'payload_too_large',
 	'payload_control_bytes',
-	'payload_invalid_utf8'
+	'payload_invalid_utf8',
+	'unknown_session'
 ];
 
 describe('insertDenialText', () => {

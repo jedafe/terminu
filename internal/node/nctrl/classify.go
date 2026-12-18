@@ -54,7 +54,7 @@ func newClassifyState() *classifyState {
 func (c *Control) onClassifyRequest(f *ncontrol.ClassifyRequest) {
 	host := c.hostForSession(f.SessionID)
 	if host == nil {
-		c.emitClassifyResult(f.OpID, f.SessionID, "", string(inserttext.DenyUnsupportedTarget))
+		c.emitClassifyResult(f.OpID, f.SessionID, "", string(inserttext.DenyUnknownSession))
 		return
 	}
 	c.cls.mu.Lock()

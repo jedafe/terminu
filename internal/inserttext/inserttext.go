@@ -57,6 +57,11 @@ const (
 	DenyPayloadTooLarge     Denial = "payload_too_large"
 	DenyPayloadControlBytes Denial = "payload_control_bytes"
 	DenyPayloadInvalidUTF8  Denial = "payload_invalid_utf8"
+	// DenyUnknownSession is a routing fact, not a context verdict: the
+	// node answering a classify round trip owns no such session — the
+	// client's mirror and the node's ownership have diverged (transient
+	// reconciliation or adoption in flight).
+	DenyUnknownSession Denial = "unknown_session"
 )
 
 // Evidence is the gathered live state of one session's input context.
