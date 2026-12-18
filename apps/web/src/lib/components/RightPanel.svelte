@@ -9,6 +9,7 @@
 	import { isLive, needsYou, toolBadge, pinUnv, label, fmtAgo, sessionOf } from '$lib/sessionfmt';
 	import { api, ApiError } from '$lib/api';
 	import CommandPalette from './CommandPalette.svelte';
+	import PromptCompose from './PromptCompose.svelte';
 	import { promptOptionBytes } from '$lib/prompt-action';
 	import type { PromptOption } from '$lib/ws';
 
@@ -218,6 +219,12 @@
 							<button class:on={$promptTapMode === 'send'} onclick={() => promptTapMode.set('send')}>send</button>
 							<button class:on={$promptTapMode === 'insert'} onclick={() => promptTapMode.set('insert')}>insert</button>
 						</div>
+					{/if}
+					<!-- freetext compose (ADR-015 amendment A6) — the operator-
+						authored payload class only, through the validated insert
+						invocation exactly as the terminal overlay card performs it. -->
+					{#if prm.kind === 'freetext' && ($me?.insert_text ?? false) && oninserttext}
+						<PromptCompose oninsert={(t) => oninserttext(sessionId, t)} />
 					{/if}
 				</div>
 			{/if}

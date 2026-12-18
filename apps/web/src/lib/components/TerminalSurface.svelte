@@ -13,6 +13,7 @@
 	import { estimateRowsAdded, restoredViewportY } from '$lib/viewport-restore';
 	import { OwnedCanvasRenderer } from '$lib/terminal/owned-canvas-renderer';
 	import { promptOptionBytes, promptOptionDefersCommit } from '$lib/prompt-action';
+	import PromptCompose from './PromptCompose.svelte';
 	import { decodeGrid, synthesizeGrid } from '$lib/gridv1';
 
 	let {
@@ -1445,6 +1446,16 @@
 					<button class:on={$promptTapMode === 'send'} onclick={() => setPromptTapMode('send')}>send</button>
 					<button class:on={$promptTapMode === 'insert'} onclick={() => setPromptTapMode('insert')}>insert</button>
 				</div>
+			{/if}
+			<!-- freetext compose (ADR-015 amendment A6): operator-authored
+					text through the validated insert invocation — never the adapter-
+					curated answer path, never a commit byte. Visible exactly when the
+					card is a freetext wait and the operator opted in. -->
+			{#if prompt.kind === 'freetext' && ($me?.insert_text ?? false)}
+				<PromptCompose
+					oninsert={(t) => insertText(t)}
+					onapplied={() => term?.focus()}
+				/>
 			{/if}
 		</div>
 	{/if}

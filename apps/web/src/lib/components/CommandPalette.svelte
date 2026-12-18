@@ -13,6 +13,7 @@
 		type ContextResult
 	} from '$lib/api';
 	import { agentStates, commandsTarget, commandsVersion, me } from '$lib/stores';
+	import { insertDenialText } from '$lib/insert-text';
 
 	let {
 		sessionId = '',
@@ -322,23 +323,6 @@
 			insertReason = 'the invocation never reached the session';
 		}
 	}
-	function insertDenialText(reason: string): string {
-		switch (reason) {
-			case 'opt_in_off': return 'insert is disabled on this deployment';
-			case 'unsupported_target': return 'insert supports local sessions only for now';
-			case 'alt_screen_active': return 'a full-screen application owns the terminal';
-			case 'hidden_input': return 'input is hidden (password-style prompt)';
-			case 'foreground_not_shell': return 'the foreground program is not a shell line editor';
-			case 'immediate_key_context': return 'the foreground reads keys immediately — insertion is unsafe';
-			case 'evidence_unavailable': return 'the input context could not be determined';
-			case 'payload_empty': return 'nothing to insert';
-			case 'payload_too_large': return 'the command is too long to insert';
-			case 'payload_control_bytes': return 'the text contains control bytes';
-			case 'payload_invalid_utf8': return 'the text is not valid UTF-8';
-			default: return 'insertion denied';
-		}
-	}
-
 	// "discover <exe>" — scrapes --help into provisional manifests
 	// (broker-gated controlled op, §04 auto-discovery). In app mode the
 	// inspected app is the target; in session mode the running tool
