@@ -9,14 +9,14 @@
 // failure, foreign termios shape, permission failure, or transport
 // death all deny — evidence absence never positive-classifies.
 //
-// Composer evidence is deliberately absent here though the screen
-// mirror could feed the same re-detection as local: the pin constraint
-// is a pure function of the tool version, but the version OBSERVED is
-// host-specific, and target-correct remote version probing is the
-// subsystem-scale evidence work the node licensed-probe machinery
-// exists for. Shell/canonical insertion is the SSH matrix entry; the
-// composer class arrives when target-correct version evidence does —
-// the taxonomy admits it without redesign.
+// Composer evidence is target-correct here exactly as everywhere else:
+// the pin constraint is a pure function of the tool version, and the
+// version observed must be the endpoint's own — so the escalation
+// probes it synchronously at invocation time (readlink the running
+// process's exe, then the licensed --version shape against exactly
+// that binary). No cache, no central-host substitution: a version
+// observed anywhere but the endpoint is no evidence at all, and a
+// failed or unparseable probe is absence, never a positive.
 package session
 
 import (
@@ -54,61 +54,78 @@ type execCapturer interface {
 func (s *ptySession) inputContextSSH(ctx context.Context) (inserttext.Class, inserttext.Denial) {
 	var ev inserttext.Evidence
 	ev.AltScreen = s.scr.AltScreen()
-	// Composer evidence is target-incorrect without remote version
-	// truth — see this file's header. The field stays unset honestly.
-	fgOK, termiosOK := s.sshEvidence(ctx, &ev)
-	// evidence failure is absence, never a positive class — the
-	// taxonomy prices every gap toward denial already (canonical input
-	// needs no foreground at all, so the pieces degrade independently)
+	fg, fgOK, termiosOK, probes := s.sshEvidence(ctx, &ev)
 	if !fgOK {
 		ev.FgErr = true
 	}
 	if !termiosOK {
 		ev.TermiosErr = true
 	}
-	return inserttext.Classify(ev)
+	class, denial := inserttext.Classify(ev)
+	if denial == "" {
+		return class, ""
+	}
+	// Base denial — the composer escalation evaluates its own chain:
+	// adapter binding by the fresh foreground evidence, invocation-time
+	// target-correct version proof, and the central screen mirror's
+	// frozen-frame re-detection. Every link or nothing.
+	if fgOK && s.sshComposerEvidence(ctx, fg, probes) {
+		return inserttext.ClassAgentComposer, ""
+	}
+	return "", denial
+}
+
+// sshProbes carries what the composer escalation needs of the probe
+// context — the connection, profile, and timeout — so the escalation's
+// own probes ride the same wire and discipline as the base pair.
+type sshProbes struct {
+	conn      execCapturer
+	profileID int64
+	timeout   time.Duration
 }
 
 // sshEvidence runs the probe pair, filling fg/termios evidence. Any
 // failure is partial — the caller degrades each missing piece
 // independently because the taxonomy prices them separately (canonical
 // input needs no foreground at all).
-func (s *ptySession) sshEvidence(ctx context.Context, ev *inserttext.Evidence) (fgOK, termiosOK bool) {
+func (s *ptySession) sshEvidence(ctx context.Context, ev *inserttext.Evidence) (fg proc.Info, fgOK, termiosOK bool, probes sshProbes) {
 	m := s.mgr
 	if m.sshConn == nil || m.br == nil || m.scrape == nil {
-		return false, false
+		return fg, false, false, probes
 	}
 	profileID, err := strconv.ParseInt(s.rec.Target.ID, 10, 64)
 	if err != nil {
-		return false, false
+		return fg, false, false, probes
 	}
 	row, err := m.q.GetSSHProfile(ctx, profileID)
 	if err != nil {
-		return false, false
+		return fg, false, false, probes
 	}
 	cp := scrapeConnProfile(row)
 	conn, err := m.sshConn.Connect(ctx, cp)
 	if err != nil {
-		return false, false
+		return fg, false, false, probes
 	}
 	if !m.scrape.revalidateEndpoint(ctx, cp, profileID) {
-		return false, false
+		return fg, false, false, probes
 	}
-	timeout := time.Duration(m.cfg.SSHInsertProbeTimeoutMS) * time.Millisecond
+	probes = sshProbes{conn: conn, profileID: profileID,
+		timeout: time.Duration(m.cfg.SSHInsertProbeTimeoutMS) * time.Millisecond}
 
 	// Probe 1: the fresh process table — the registered scrape argv,
 	// reused verbatim because the evidence need is identical, only the
 	// cadence differs (invocation-time, not periodic).
-	out, err := m.probeSSH(ctx, conn, profileID, proc.PSArgv, timeout)
+	out, err := m.probeSSH(ctx, conn, probes.profileID, proc.PSArgv, probes.timeout)
 	if err != nil {
-		return false, false
+		return fg, false, false, probes
 	}
 	table := proc.ParsePS(string(out))
 	bound := proc.Correlate(table, []proc.ChannelDescriptor{{SessionID: s.rec.ID, Argv: s.rec.Argv}})
-	fg, ok := bound[s.rec.ID]
+	bfg, ok := bound[s.rec.ID]
 	if !ok {
-		return false, false // ambiguous/absent binding — fg evidence absent honestly
+		return fg, false, false, probes // ambiguous/absent binding — fg evidence absent honestly
 	}
+	fg = bfg
 	ev.FgName, ev.FgArgv = fg.Name(), fg.Argv
 	fgOK = true
 
@@ -123,23 +140,23 @@ func (s *ptySession) sshEvidence(ctx context.Context, ev *inserttext.Evidence) (
 		}
 	}
 	if tty == "" {
-		return fgOK, false
+		return fg, fgOK, false, probes
 	}
 
 	// Probe 2: the exact terminal's line discipline. The slave-side
 	// termios is the same object the master reflects — the read is as
 	// exact as the local path's master-side read.
 	sttyArgv := []string{"stty", "-F", "/dev/" + tty, "-g"}
-	out, err = m.probeSSH(ctx, conn, profileID, sttyArgv, timeout)
+	out, err = m.probeSSH(ctx, conn, probes.profileID, sttyArgv, probes.timeout)
 	if err != nil {
-		return fgOK, false
+		return fg, fgOK, false, probes
 	}
 	icanon, echo, err := parseSttyG(strings.TrimSpace(string(out)))
 	if err != nil {
-		return fgOK, false
+		return fg, fgOK, false, probes
 	}
 	ev.ICANON, ev.ECHO = icanon, echo
-	return fgOK, true
+	return fg, fgOK, true, probes
 }
 
 // probeSSH executes one brokered evidence probe — daemon-originated,
