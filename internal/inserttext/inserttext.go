@@ -32,6 +32,12 @@ const (
 	// buffer input into the editable line without committing it. Fish
 	// presents the canonical class instead at the moments measured.
 	ClassShellLineEditing Class = "shell_line_editing"
+	// ClassAgentComposer: a pinned, verified, foreground-bound adapter
+	// re-detected a freetext composer at invocation time — printable
+	// bytes land in the composer's editable buffer. Evidentiary rather
+	// than structural (ADR-015 amendment A2): the strongest positive
+	// evidence in the system, preempting every generic proxy rule.
+	ClassAgentComposer Class = "agent_composer"
 )
 
 // Denial is the machine-readable refusal vocabulary — the catalogued
@@ -75,6 +81,16 @@ type Evidence struct {
 	FgErr  bool
 	FgName string   // basename of foreground argv[0], comm fallback
 	FgArgv []string // foreground argv for the interactivity heuristic
+
+	// Composer is the detection-positive evidence of the ADR-015
+	// amendment: the session package sets it only when an invocation-time
+	// re-detection (never cached pipeline state) with the session's
+	// bound, verified-pin, foreground-matching curated adapter yields a
+	// freetext prompt at medium or high confidence. Where it is set it
+	// preempts every generic rule below — it is specific measured
+	// knowledge of exactly what consumes the bytes, while the termios
+	// and screen rules are proxies for that knowledge.
+	Composer bool
 }
 
 // interactiveShell reports whether the foreground process is one of the
@@ -137,6 +153,14 @@ func interactiveShell(name string, argv []string) bool {
 // by parity-with-typing — the worst case is what fast typing would do —
 // and priced into ADR-015's honest-framing clause.
 func Classify(ev Evidence) (Class, Denial) {
+	// Detection-positive composer evidence preempts the entire generic
+	// taxonomy, including the alt-screen denial: a pinned, verified,
+	// foreground-bound adapter freshly re-detecting a freetext composer
+	// knows exactly what consumes the bytes — every rule below is a
+	// generic proxy for exactly that knowledge (ADR-015 amendment A2).
+	if ev.Composer {
+		return ClassAgentComposer, ""
+	}
 	if ev.AltScreen {
 		return "", DenyAltScreen
 	}

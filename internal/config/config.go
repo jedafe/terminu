@@ -52,6 +52,7 @@ type Config struct {
 	SSHConnectTimeoutSec        int
 	SSHKeepaliveSec             int
 	SSHPSIntervalSec            int
+	SSHInsertProbeTimeoutMS     int
 	AuditProbeRetentionDays     int
 	LogLevel                    string
 	SecretsKey                  string
@@ -85,6 +86,7 @@ type Config struct {
 	NodeSnapshotMaxKB         int
 	NodeInputWindowFrames     int
 	NodeProbeMaxInFlight      int
+	NodeClassifyTimeoutMS     int
 	NodeDistDir               string
 	NodeDistBaseURL           string
 	NodeDistMaxArtifacts      int
@@ -197,6 +199,7 @@ func Load() (*Config, error) {
 		SSHConnectTimeoutSec:        10,
 		SSHKeepaliveSec:             30,
 		SSHPSIntervalSec:            5,
+		SSHInsertProbeTimeoutMS:     3000,
 		AuditProbeRetentionDays:     90,
 		RateReadPerMin:              300,
 		RateMutatePerMin:            120,
@@ -218,6 +221,7 @@ func Load() (*Config, error) {
 		NodeSnapshotMaxKB:           2048,
 		NodeInputWindowFrames:       64,
 		NodeProbeMaxInFlight:        8,
+		NodeClassifyTimeoutMS:       3000,
 		NodeDistBaseURL:             "https://github.com/jedafe/terminu/releases/download",
 		NodeDistMaxArtifacts:        10,
 		NodeBootstrapTimeoutSec:     180,
@@ -268,6 +272,7 @@ func Load() (*Config, error) {
 	c.SSHConnectTimeoutSec = getint("TU_SSH_CONNECT_TIMEOUT_S", c.SSHConnectTimeoutSec)
 	c.SSHKeepaliveSec = getint("TU_SSH_KEEPALIVE_S", c.SSHKeepaliveSec)
 	c.SSHPSIntervalSec = getint("TU_SSH_PS_INTERVAL_S", c.SSHPSIntervalSec)
+	c.SSHInsertProbeTimeoutMS = getint("TU_SSH_INSERT_PROBE_TIMEOUT_MS", c.SSHInsertProbeTimeoutMS)
 	c.AuditProbeRetentionDays = getint("TU_AUDIT_PROBE_RETENTION_DAYS", c.AuditProbeRetentionDays)
 	c.LogLevel = getenv("TU_LOG_LEVEL", c.LogLevel)
 	c.SecretsKey = getenv("TU_SECRETS_KEY", c.SecretsKey)
@@ -300,6 +305,7 @@ func Load() (*Config, error) {
 		{"TU_NODE_SNAPSHOT_MAX_KB", &c.NodeSnapshotMaxKB},
 		{"TU_NODE_INPUT_WINDOW_FRAMES", &c.NodeInputWindowFrames},
 		{"TU_NODE_PROBE_MAX_IN_FLIGHT", &c.NodeProbeMaxInFlight},
+		{"TU_NODE_CLASSIFY_TIMEOUT_MS", &c.NodeClassifyTimeoutMS},
 		{"TU_NODE_DIST_MAX_ARTIFACTS", &c.NodeDistMaxArtifacts},
 		{"TU_NODE_BOOTSTRAP_TIMEOUT_S", &c.NodeBootstrapTimeoutSec},
 		{"TU_NODE_SSH_OP_TIMEOUT_S", &c.NodeSSHOpTimeoutSec},
@@ -347,6 +353,9 @@ func Load() (*Config, error) {
 	}
 	if c.SSHPSIntervalSec < 1 {
 		return nil, fmt.Errorf("TU_SSH_PS_INTERVAL_S must be positive, got %d", c.SSHPSIntervalSec)
+	}
+	if c.SSHInsertProbeTimeoutMS < 1 {
+		return nil, fmt.Errorf("TU_SSH_INSERT_PROBE_TIMEOUT_MS must be positive, got %d", c.SSHInsertProbeTimeoutMS)
 	}
 	if c.AuditProbeRetentionDays < 0 {
 		return nil, fmt.Errorf("TU_AUDIT_PROBE_RETENTION_DAYS must be zero (strict append-only) or positive, got %d", c.AuditProbeRetentionDays)

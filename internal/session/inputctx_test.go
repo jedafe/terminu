@@ -57,13 +57,13 @@ func awaitClass(t *testing.T, s *ptySession, wantClass inserttext.Class, wantDen
 	t.Helper()
 	deadline := time.Now().Add(6 * time.Second)
 	for time.Now().Before(deadline) {
-		cls, deny := s.InputContext()
+		cls, deny := s.InputContext(context.Background())
 		if cls == wantClass && deny == wantDeny {
 			return
 		}
 		time.Sleep(40 * time.Millisecond)
 	}
-	cls, deny := s.InputContext()
+	cls, deny := s.InputContext(context.Background())
 	t.Fatalf("classification never reached (%q,%q) — last (%q,%q)", wantClass, wantDeny, cls, deny)
 }
 

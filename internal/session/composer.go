@@ -1,0 +1,72 @@
+// Ref: .teos/adr/ADR-015-insert-no-enter.md amendment A2 — the composer
+// evidence chain. Positive composer identification is invocation-time
+// detection work, never cached pipeline state: the binding supplies the
+// adapter, the pin store supplies verification truth, the foreground
+// binder supplies process identity, and one frozen screen frame feeds
+// a fresh Detect evaluation. Every link failing denies — the evidence
+// is positive or absent, never assumed.
+package session
+
+import (
+	"github.com/jedafe/terminu/internal/adapter"
+	"github.com/jedafe/terminu/internal/domain"
+)
+
+// composerEvidence answers whether an invocation-time re-detection
+// positively identifies a freetext composer for this session — the
+// ADR-015 amendment A2 evidence chain, complete:
+//
+//  1. the session has a bound curated adapter (the detection pipeline's
+//     own binding — an unbound session has no composer identity);
+//  2. the tool's pin status is verified — output-fixture coverage of
+//     the running version. InputVerifiedAt is deliberately not required:
+//     it proves adapter-curated keystroke semantics, and inserted text
+//     claims none beyond ordinary typing;
+//  3. the foreground process resolves fresh and matches the adapter —
+//     the composer belongs to the tool that owns the input;
+//  4. a fresh Detect over one frozen screen frame — never the cached
+//     pipeline match — yields waiting-for-input, freetext kind, medium
+//     or high confidence. Medium is admitted though actuation never
+//     admits it: actuation commits answers, insertion never carries a
+//     commit byte — the blast radii differ in kind (amendment A2).
+//
+// The evaluation is pure adapter work over a frozen frame — the gate
+// is detection's cost control, not a correctness requirement, and an
+// insert invocation is exactly the operator-driven on-demand scan the
+// trigger vocabulary already names.
+func (r *registry) composerEvidence(s *ptySession) bool {
+	b := r.bindingFor(s)
+	if b == nil {
+		return false
+	}
+	b.mu.Lock()
+	ad := b.ad
+	b.mu.Unlock()
+	if ad == nil {
+		return false
+	}
+	if r.m.pins.Status(ad.Pin().Tool) != adapter.PinVerified {
+		return false
+	}
+	fg, err := s.Foreground()
+	if err != nil || fg.PID == 0 {
+		return false
+	}
+	if !ad.MatchesProcess(fg.Name(), fg.Argv) {
+		return false
+	}
+	ctx := &adapter.SessionCtx{
+		SessionID:      s.rec.ID,
+		FG:             fg,
+		ScanBottomRows: r.m.cfg.ScanBottomRows,
+		Trigger:        "on_demand",
+	}
+	m := ad.Detect(s.scr.Freeze(), ctx)
+	if m == nil || m.State != domain.StateWaitingForInput || m.Prompt == nil {
+		return false
+	}
+	if m.Prompt.Kind != domain.WaitFreetext {
+		return false
+	}
+	return m.Confidence == domain.ConfidenceHigh || m.Confidence == domain.ConfidenceMedium
+}

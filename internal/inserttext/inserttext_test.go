@@ -86,6 +86,42 @@ func TestClassifyTUIsAndUnknownsDeny(t *testing.T) {
 	}
 }
 
+func TestClassifyComposerEvidencePreempts(t *testing.T) {
+	// ADR-015 amendment A2: positive composer evidence is the strongest
+	// specific knowledge in the system — it preempts every generic
+	// proxy rule, including alt-screen, immediate-key, and
+	// foreground-not-shell denials. A bare composer-shaped termios
+	// WITHOUT the detection evidence still denies (the raw-mode
+	// non-shell shape alone proves nothing).
+	for _, tc := range []struct {
+		name string
+		ev   Evidence
+	}{
+		{"composer in raw mode", Evidence{Composer: true, ICANON: false, ECHO: false, FgName: "devin", FgArgv: []string{"devin"}}},
+		{"composer beats alt-screen", Evidence{Composer: true, AltScreen: true, ICANON: false, ECHO: false}},
+		{"composer beats immediate-key shape", Evidence{Composer: true, ICANON: false, ECHO: true}},
+		{"composer beats hidden-input shape", Evidence{Composer: true, ICANON: true, ECHO: false}},
+		{"composer beats fg resolution failure", Evidence{Composer: true, ICANON: false, ECHO: false, FgErr: true}},
+	} {
+		if cls, deny := Classify(tc.ev); cls != ClassAgentComposer || deny != "" {
+			t.Errorf("%s: got (%q,%q), want agent_composer", tc.name, cls, deny)
+		}
+	}
+	// and the negative: same shapes without composer evidence deny exactly
+	// as the unamended taxonomy always did
+	for _, tc := range []struct {
+		ev   Evidence
+		want Denial
+	}{
+		{Evidence{ICANON: false, ECHO: false, FgName: "devin", FgArgv: []string{"devin"}}, DenyForegroundNotShell},
+		{Evidence{AltScreen: true, ICANON: false, ECHO: false}, DenyAltScreen},
+	} {
+		if cls, deny := Classify(tc.ev); deny != tc.want || cls != "" {
+			t.Errorf("got (%q,%q), want denial %q without composer evidence", cls, deny, tc.want)
+		}
+	}
+}
+
 func TestSanitizePolicy(t *testing.T) {
 	for _, tc := range []struct {
 		name    string

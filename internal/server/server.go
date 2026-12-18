@@ -773,7 +773,7 @@ func (s *Server) auditPromptAnswer(ctx context.Context, actor *auth.Principal, s
 // inputContextClassifier is the slice of the live session the insert
 // path needs — the concrete type stays unexported in the session package.
 type inputContextClassifier interface {
-	InputContext() (inserttext.Class, inserttext.Denial)
+	InputContext(ctx context.Context) (inserttext.Class, inserttext.Denial)
 }
 
 // handleInsertText validates one insert-no-enter invocation end to end
@@ -797,7 +797,7 @@ func (s *Server) handleInsertText(ctx context.Context, c *websocket.Conn, actor 
 		deny(string(d))
 		return
 	}
-	class, d := sess.InputContext()
+	class, d := sess.InputContext(ctx)
 	if d != "" {
 		deny(string(d))
 		return
