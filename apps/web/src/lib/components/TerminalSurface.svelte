@@ -13,6 +13,7 @@
 	import { estimateRowsAdded, restoredViewportY } from '$lib/viewport-restore';
 	import { OwnedCanvasRenderer } from '$lib/terminal/owned-canvas-renderer';
 	import { promptOptionBytes, promptOptionDefersCommit } from '$lib/prompt-action';
+	import { decodeGrid, synthesizeGrid } from '$lib/gridv1';
 
 	let {
 		sessionId,
@@ -73,6 +74,14 @@
 	// the LF estimate in restoredViewportY.
 	let maxSbSeen = 0;
 	let maxSbDrop = 0;
+	// Checkpoint repair (§15): an output_loss barrier means the screen is
+	// replaced at the frontier — reset erases pre-frontier state
+	// synchronously, and bytes arriving while the snapshot fetch is in
+	// flight must queue rather than paint under the incoming grid. The
+	// generation counter discards stale fetch completions when a second
+	// barrier supersedes the first.
+	let repairQueue: [Uint8Array, boolean][] | null = null;
+	let repairGen = 0;
 
 	function sbAtCap(sbBefore: number) {
 		return sbBefore > 0 && sbBefore >= maxSbSeen - maxSbDrop - 2;
@@ -363,8 +372,10 @@
 			});
 			term.onScroll(() => updateThumb());
 
-			client = new SessionClient(sessionId, {
-				data: (p, live) => {
+			// writeOutput is the one byte-write path — direct data events and
+			// the post-repair flush share it so viewport/OSC discipline is
+			// identical regardless of when the bytes arrived.
+			const writeOutput = (p: Uint8Array, live: boolean) => {
 					const processed = output.process(p);
 					// OSC52 clipboard writes are external side effects, exactly
 					// like the terminal-query responses suppressed below: replay
@@ -430,6 +441,60 @@
 						}
 					}
 					updateThumb();
+			};
+
+			// repairScreen performs the asynchronous half of checkpoint
+			// repair: the reset already happened synchronously at the
+			// barrier; this fetches+renders the snapshot grid or paints the
+			// explicit unknown screen, then flushes the queued post-frontier
+			// bytes in order. A superseding barrier (generation change)
+			// discards the completion — its content is pre-frontier history
+			// for the newer frontier.
+			const repairScreen = async (gen: number, snapshotID: string | null, sessionID: string) => {
+				const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+				let gridBytes: Uint8Array | null = null;
+				if (snapshotID) {
+					// bounded retry: on the loss path the snapshot binary can
+					// still be in flight behind rehydrated bytes when the
+					// barrier arrives — a 404 there means "not yet", not
+					// "never". The route's honest negatives stay negative.
+					for (let attempt = 0; attempt < 6 && !gridBytes; attempt++) {
+						try {
+							const r = await fetch(`/api/sessions/${sessionID}/snapshots/${snapshotID}`, {
+								credentials: 'same-origin'
+							});
+							if (r.ok) {
+								gridBytes = synthesizeGrid(decodeGrid(await r.arrayBuffer()));
+								break;
+							}
+						} catch {
+							/* decode/transport failure — one negative fact, retried below */
+						}
+						await sleep(200 * (attempt + 1));
+					}
+				}
+				if (gen !== repairGen || cancelled) return;
+				if (gridBytes) {
+					term.write(gridBytes);
+				} else {
+					term.write(
+						'\x1b[2m[screen state unknown across this discontinuity — no snapshot survives; post-frontier output continues below]\x1b[0m\r\n'
+					);
+				}
+				const q = repairQueue ?? [];
+				repairQueue = null;
+				for (const [qp, qlive] of q) writeOutput(qp, qlive);
+			};
+
+			client = new SessionClient(sessionId, {
+				data: (p, live) => {
+					// during repair the snapshot grid is still incoming —
+					// post-frontier bytes queue rather than paint underneath it
+					if (repairQueue !== null) {
+						repairQueue.push([p, live]);
+						return;
+					}
+					writeOutput(p, live);
 				},
 				open: () => {
 					status = 'live';
@@ -490,19 +555,39 @@
 				// input advisories tell the operator to retype — the client
 				// never replays keystrokes automatically (§15).
 				outputLoss: (m) => {
+					// Ref: .teos/conventions/websocket-message-catalog.md — at a
+					// loss/checkpoint barrier the client renders the snapshot
+					// grid as a current-screen replacement, or an explicit
+					// unknown/reset screen when no snapshot exists — never a
+					// guessed continuous byte history. The reset is synchronous
+					// (pre-frontier content is invalid the moment the barrier
+					// arrives); the grid render is the async repair above.
 					const span =
 						m.lost_from != null && m.lost_to != null
 							? `${m.lost_to - m.lost_from} bytes`
 							: 'an unknown amount';
-					term.write(
-						`
-[2m[output lost — ${span} missing across a node transport boundary${m.snapshot_id ? ', screen state repairable' : ''}][0m
-`
+					output.reset();
+					maxSbSeen = 0;
+					maxSbDrop = 0;
+					// queued bytes from a superseded repair are pre-frontier
+					// history for the new frontier — discard, never flush
+					repairQueue = [];
+					repairGen++;
+					const gen = repairGen;
+					term.write('\x1b[3J\x1b[2J\x1b[H');
+					toast(
+						m.snapshot_id
+							? `output discontinuity — ${span} lost across a node transport boundary; screen repaired from snapshot`
+							: `output discontinuity — ${span} lost across a node transport boundary${m.snapshot_error ? ` (${m.snapshot_error})` : ''}`
 					);
+					void repairScreen(gen, m.snapshot_id ?? null, sessionId);
 				},
 				inputGap: (m) => {
+					// max_uncertain counts input FRAMES, not keystrokes — one
+					// frame can carry a whole paste. The honest unit is the
+					// catalog's; the paste hint keeps the count legible.
 					toast(
-						`input uncertain: up to ${m.max_uncertain} keystroke${m.max_uncertain === 1 ? '' : 's'} may not have reached the shell after reconnect — check the line and retype`
+						`input uncertain: up to ${m.max_uncertain} input frame${m.max_uncertain === 1 ? '' : 's'} may not have reached the shell after reconnect (one frame can carry a whole paste) — check the line and retype`
 					);
 				},
 				inputBackpressured: (m) => {

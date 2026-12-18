@@ -191,3 +191,109 @@ describe('SessionClient reconnect backoff', () => {
 		});
 	});
 });
+
+describe('SessionClient node resync truth (§15)', () => {
+	beforeEach(install);
+	afterEach(restore);
+
+	it('a changed stream_instance zeroes the cursor — the new namespace replay is not dropped', () => {
+		const got: { payload: Uint8Array; live: boolean }[] = [];
+		const c = client(got);
+		c.connect();
+		let ws = FakeWS.instances[0];
+		ws.onopen!();
+		ws.ctl({ type: 'hello', next_seq: 40, stream_instance: 'si_one' });
+		ws.frame(39, new Uint8Array([0x61]));
+		expect(got.length).toBe(1);
+
+		// central restart: the incarnation rotates and positions restart
+		// low. The stale cursor (39) must not drop the new replay.
+		c.resync();
+		c.connect();
+		ws = FakeWS.instances[1];
+		ws.onopen!();
+		ws.ctl({ type: 'hello', next_seq: 3, stream_instance: 'si_two' });
+		ws.frame(1, new Uint8Array([0x62]));
+		ws.frame(2, new Uint8Array([0x63]));
+		expect(got.length).toBe(3);
+		c.detach();
+	});
+
+	it('an unchanged stream_instance keeps the cursor — in-incarnation replay dedups', () => {
+		const got: { payload: Uint8Array; live: boolean }[] = [];
+		const c = client(got);
+		c.connect();
+		let ws = FakeWS.instances[0];
+		ws.onopen!();
+		ws.ctl({ type: 'hello', next_seq: 40, stream_instance: 'si_one' });
+		ws.frame(39, new Uint8Array([0x61]));
+
+		c.resync();
+		c.connect();
+		ws = FakeWS.instances[1];
+		ws.onopen!();
+		// same incarnation: replay of already-seen frames is deduped by seq
+		ws.frame(38, new Uint8Array([0x58]));
+		ws.frame(39, new Uint8Array([0x59]));
+		ws.ctl({ type: 'hello', next_seq: 41, stream_instance: 'si_one' });
+		ws.frame(40, new Uint8Array([0x62]));
+		expect(got.length).toBe(2); // 0x61 first attach + 0x62 only
+		c.detach();
+	});
+
+	it('an output_loss barrier consumes its position — post-frontier replay passes after a cross-instance reset', () => {
+		const got: { payload: Uint8Array; live: boolean }[] = [];
+		const losses: unknown[] = [];
+		const c = new SessionClient('s1', {
+			data: (payload, live) => got.push({ payload, live }),
+			eof: () => {},
+			error: () => {},
+			open: () => {},
+			close: () => {},
+			outputLoss: (m) => losses.push(m)
+		});
+		c.connect();
+		let ws = FakeWS.instances[0];
+		ws.onopen!();
+		ws.ctl({ type: 'hello', next_seq: 40, stream_instance: 'si_one' });
+		ws.frame(39, new Uint8Array([0x61]));
+
+		// central restart — the replay order is the spec's: byte frames
+		// arrive BEFORE the hello (and before any barrier interleaved in
+		// position order). Pre-frontier bytes are dropped against the stale
+		// cursor — correct, the checkpoint erases them anyway — but the
+		// barrier itself is a control frame the seq filter never touches,
+		// and consuming it re-anchors the cursor for the post-frontier
+		// replay that follows.
+		c.resync();
+		c.connect();
+		ws = FakeWS.instances[1];
+		ws.onopen!();
+		ws.frame(1, new Uint8Array([0x70])); // pre-frontier — dropped (stale cursor 39)
+		ws.ctl({ type: 'output_loss', seq: 2, repair_seq: 500, reason: 'central restart checkpoint' });
+		ws.frame(3, new Uint8Array([0x71])); // post-frontier — must render
+		ws.frame(4, new Uint8Array([0x72]));
+		ws.ctl({ type: 'hello', next_seq: 5, stream_instance: 'si_two' });
+		expect(losses.length).toBe(1);
+		expect(got.map((g) => g.payload[0])).toEqual([0x61, 0x71, 0x72]);
+		c.detach();
+	});
+
+	it('an in-incarnation loss barrier does not resurrect pre-frontier frames', () => {
+		const got: { payload: Uint8Array; live: boolean }[] = [];
+		const c = client(got);
+		c.connect();
+		const ws = FakeWS.instances[0];
+		ws.onopen!();
+		ws.ctl({ type: 'hello', next_seq: 4, stream_instance: 'si_one' });
+		ws.frame(1, new Uint8Array([0x61]));
+		ws.frame(2, new Uint8Array([0x62]));
+		ws.frame(3, new Uint8Array([0x63]));
+		// live loss: the barrier consumes position 4; post-frontier bytes
+		// continue at 5+. Nothing already-consumed may re-render.
+		ws.ctl({ type: 'output_loss', seq: 4, repair_seq: 900, lost_from: 100, lost_to: 899, reason: 'ring overrun' });
+		ws.frame(5, new Uint8Array([0x64]));
+		expect(got.map((g) => g.payload[0])).toEqual([0x61, 0x62, 0x63, 0x64]);
+		c.detach();
+	});
+});

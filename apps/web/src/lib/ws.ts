@@ -24,10 +24,16 @@ export type SessionEvents = {
 
 // Ref: .teos/conventions/websocket-message-catalog.md — node advisory frames.
 export interface OutputLossFrame {
+	// seq is the barrier's own position in the client-facing ordered
+	// sequence — consuming it is what lets post-frontier bytes pass the
+	// dedup filter after a namespace reset
+	seq: number;
 	lost_from?: number | null;
 	lost_to?: number | null;
 	snapshot_id?: string | null;
+	snapshot_error?: string | null;
 	repair_seq?: number | null;
+	format?: string;
 	reason: string;
 }
 // wire shapes are the catalog exactly — never renamed or invented
@@ -135,8 +141,15 @@ export class SessionClient {
 					this.live = true;
 					// incarnation truth: a changed/absent instance means the
 					// client-facing sequence namespace reset — the byte cursor
-					// alone is never proof of continuity across it
-					this.streamInstance = typeof msg.stream_instance === 'string' ? msg.stream_instance : '';
+					// alone is never proof of continuity across it. A changed
+					// instance invalidates the cursor itself: positions from
+					// the old incarnation would silently drop the new one's
+					// replay, which restarts low by construction.
+					const nextInstance = typeof msg.stream_instance === 'string' ? msg.stream_instance : '';
+					if (this.streamInstance && nextInstance && this.streamInstance !== nextInstance) {
+						this.lastSeq = 0;
+					}
+					this.streamInstance = nextInstance;
 					this.ev.open(msg.next_seq);
 					break;
 				case 'eof':
@@ -159,6 +172,18 @@ export class SessionClient {
 					this.ev.promptClear?.();
 					break;
 				case 'output_loss':
+					// The barrier consumes exactly one position, and the
+					// screen reset it triggers makes all prior positions
+					// irrelevant — the consumed cursor is therefore exactly
+					// the barrier's own seq. This is what carries a client
+					// across a full checkpoint resync: replayed barriers are
+					// control frames (never seq-filtered), so even when the
+					// byte replay was dropped against a stale cross-instance
+					// cursor, the barrier re-anchors the cursor low enough
+					// for the post-frontier replay that follows it.
+					if (typeof msg.seq === 'number') {
+						this.lastSeq = msg.seq;
+					}
 					this.ev.outputLoss?.(msg);
 					break;
 				case 'input_gap':
