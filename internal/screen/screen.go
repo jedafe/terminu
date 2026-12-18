@@ -86,6 +86,16 @@ func (s *Screen) Cell(x, y int) Cell {
 	return Cell{Rune: g.Char, FG: uint32(g.FG), BG: uint32(g.BG), Attr: g.Mode}
 }
 
+// AltScreen reports whether the model is in the alternate screen — the
+// positive evidence boundary for insert-no-enter classification
+// (ADR-015): an active alternate screen means a full-screen TUI owns the
+// display, whatever the line discipline claims.
+func (s *Screen) AltScreen() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.t.Mode()&vt.ModeAltScreen != 0
+}
+
 // Cursor reports the cursor position and visibility.
 func (s *Screen) Cursor() (x, y int, visible bool) {
 	s.mu.Lock()

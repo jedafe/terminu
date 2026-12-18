@@ -1,0 +1,189 @@
+// Ref: .teos/adr/ADR-015-insert-no-enter.md — the insert-no-enter taxonomy
+// and payload policy. This package is the pure, evidence-in/decision-out
+// core: no I/O, no PTY state, no session internals — the session package
+// gathers live evidence and the server enforces the outcome, but every
+// classification and sanitation rule lives here where tests can pin it.
+package inserttext
+
+import (
+	"unicode"
+	"unicode/utf8"
+)
+
+// MaxPayloadBytes bounds one invocation's payload — catalogued in the
+// websocket frame registry (insert_text, ADR-015). Single-line commands
+// and short composer text are the feature; the cap keeps the declaration
+// frame far inside every transport limit and makes payload size a
+// deliberate policy fact rather than an accident of framing.
+const MaxPayloadBytes = 4096
+
+// Class is the positive evidence class of an input context — the audit
+// row's evidence vocabulary (§09 session.insert_text).
+type Class string
+
+const (
+	// ClassCanonicalInput: the line discipline is ICANON+ECHO — bytes
+	// accumulate in the kernel line buffer, visible and editable, and
+	// structurally cannot reach any application before Enter. Safe
+	// regardless of which program will read the line.
+	ClassCanonicalInput Class = "canonical_input"
+	// ClassShellLineEditing: character mode with echo suppressed and the
+	// foreground process an interactive shell — zsh ZLE / bash readline
+	// buffer input into the editable line without committing it. Fish
+	// presents the canonical class instead at the moments measured.
+	ClassShellLineEditing Class = "shell_line_editing"
+)
+
+// Denial is the machine-readable refusal vocabulary — the catalogued
+// insert_result reason codes. Every uncertainty resolves toward denial:
+// the classifier returns a positive class only on positive evidence.
+type Denial string
+
+const (
+	DenyOptInOff            Denial = "opt_in_off"
+	DenyUnsupportedTarget   Denial = "unsupported_target"
+	DenyAltScreen           Denial = "alt_screen_active"
+	DenyHiddenInput         Denial = "hidden_input"
+	DenyForegroundNotShell  Denial = "foreground_not_shell"
+	DenyImmediateKey        Denial = "immediate_key_context"
+	DenyEvidenceUnavailable Denial = "evidence_unavailable"
+	DenyPayloadEmpty        Denial = "payload_empty"
+	DenyPayloadTooLarge     Denial = "payload_too_large"
+	DenyPayloadControlBytes Denial = "payload_control_bytes"
+	DenyPayloadInvalidUTF8  Denial = "payload_invalid_utf8"
+)
+
+// Evidence is the gathered live state of one session's input context.
+// The session package fills it from the PTY master, the foreground
+// binder, and the screen model; classification itself is pure.
+type Evidence struct {
+	// Line-discipline state read from the PTY master — on Linux the
+	// master's termios reflects the slave's settings exactly (verified
+	// against live zsh/bash/fish/cat/python readers).
+	ICANON bool
+	ECHO   bool
+	// TermiosErr records that the line discipline could not be read —
+	// raw-mode classification then has no positive evidence at all.
+	TermiosErr bool
+
+	// AltScreen is the headless screen model's alternate-screen state —
+	// active means a full-screen TUI owns the display and every input
+	// context denies regardless of other evidence.
+	AltScreen bool
+
+	// Foreground resolution — FgErr means the binder could not answer.
+	FgErr  bool
+	FgName string   // basename of foreground argv[0], comm fallback
+	FgArgv []string // foreground argv for the interactivity heuristic
+}
+
+// interactiveShell reports whether the foreground process is one of the
+// managed line-editing shells invoked as an interactive shell — bare or
+// login/flag forms only. A script argument or -c makes the shell a
+// program runner whose raw-mode states are builtin reads, never line
+// editing, so they exclude the shell-editing class entirely.
+func interactiveShell(name string, argv []string) bool {
+	base := name
+	if len(base) > 0 && base[0] == '-' {
+		base = base[1:] // login shells carry a leading dash in argv[0]
+	}
+	switch base {
+	case "zsh", "bash", "fish":
+	default:
+		return false
+	}
+	// argv inspection: reject -c and any non-option argument, except
+	// values consumed by the known managed-spawn options. The spawn
+	// shapes are small and enumerable: shell [-l] [-i], bash --rcfile f,
+	// fish -l -C cmd — anything outside them plus bare/flag forms is a
+	// script invocation.
+	for i := 1; i < len(argv); i++ {
+		a := argv[i]
+		switch {
+		case a == "-c":
+			return false
+		case a == "--rcfile" || a == "-C":
+			i++ // the option's value is not a script argument
+		case len(a) > 0 && a[0] == '-':
+			// a flag — interactive invocation shapes only
+		default:
+			return false // a bare word is a script path
+		}
+	}
+	return true
+}
+
+// Classify decides the input context from gathered evidence. Positive
+// classes require positive evidence; every gap, error, and ambiguity
+// denies. The taxonomy and its measured basis:
+//
+//   - alt-screen active: a full-screen TUI owns the display — deny
+//     before any other reading, whatever the line discipline says.
+//   - ICANON+ECHO: canonical line input — the kernel line buffer is the
+//     safety mechanism, so no foreground evidence is needed at all.
+//   - ICANON without ECHO: a hidden prompt (sudo/passwd/read -s) — input
+//     is invisible and unreviewable; never useful, always denied.
+//   - raw mode: only an interactive shell suppressing echo is positive —
+//     zsh ZLE and bash readline are exactly ICANON-off/ECHO-off (measured).
+//     Raw WITH echo is the immediate-key builtin shape (read -k/-n1,
+//     measured) — it denies by name because the bytes would be consumed
+//     key-by-key the moment they arrive.
+//
+// Known residual collision, documented honestly: an interactive shell
+// running a HIDDEN single-key read (zsh read -sk, bash read -sn1)
+// presents byte-identical termios to line editing (measured: ICANON=0
+// ECHO=0 both) — no master-side evidence separates them. The collision
+// is narrow (hidden one-key reads inside interactive shells), bounded
+// by parity-with-typing — the worst case is what fast typing would do —
+// and priced into ADR-015's honest-framing clause.
+func Classify(ev Evidence) (Class, Denial) {
+	if ev.AltScreen {
+		return "", DenyAltScreen
+	}
+	if ev.TermiosErr {
+		return "", DenyEvidenceUnavailable
+	}
+	if ev.ICANON {
+		if ev.ECHO {
+			return ClassCanonicalInput, ""
+		}
+		return "", DenyHiddenInput
+	}
+	// Character mode — the foreground must carry positive evidence.
+	if ev.FgErr {
+		return "", DenyEvidenceUnavailable
+	}
+	if !interactiveShell(ev.FgName, ev.FgArgv) {
+		return "", DenyForegroundNotShell
+	}
+	if !ev.ECHO {
+		return ClassShellLineEditing, ""
+	}
+	return "", DenyImmediateKey
+}
+
+// Sanitize validates one invocation payload against the ADR-015 byte
+// policy: single-line printable UTF-8, never a control byte — no newline,
+// carriage return, tab, escape sequence introducer, or any other byte
+// that could act as a commit or control key in any input context. The
+// feature's name is the invariant: nothing in a valid payload can
+// execute anything, even mistargeted. Rejects — never transforms —
+// because silently altering operator-authored text would make the audit
+// and the screen tell different stories.
+func Sanitize(payload string) Denial {
+	if payload == "" {
+		return DenyPayloadEmpty
+	}
+	if len(payload) > MaxPayloadBytes {
+		return DenyPayloadTooLarge
+	}
+	if !utf8.ValidString(payload) {
+		return DenyPayloadInvalidUTF8
+	}
+	for _, r := range payload {
+		if unicode.IsControl(r) {
+			return DenyPayloadControlBytes
+		}
+	}
+	return ""
+}

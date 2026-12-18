@@ -1,0 +1,122 @@
+package inserttext
+
+import "testing"
+
+func TestClassifyCanonicalInputNeedsNoForeground(t *testing.T) {
+	// cat, python input(), shell read builtins — ICANON+ECHO is the
+	// whole safety argument; foreground evidence is irrelevant
+	for _, ev := range []Evidence{
+		{ICANON: true, ECHO: true},
+		{ICANON: true, ECHO: true, FgErr: true},
+		{ICANON: true, ECHO: true, FgName: "cat", FgArgv: []string{"cat"}},
+	} {
+		if cls, deny := Classify(ev); cls != ClassCanonicalInput || deny != "" {
+			t.Fatalf("ev=%+v: got (%q,%q), want canonical_input", ev, cls, deny)
+		}
+	}
+}
+
+func TestClassifyHiddenPromptDenies(t *testing.T) {
+	// sudo/passwd/read -s: canonical but echo-suppressed — invisible
+	// input is never reviewable
+	if cls, deny := Classify(Evidence{ICANON: true, ECHO: false}); deny != DenyHiddenInput {
+		t.Fatalf("got (%q,%q), want hidden_input denial", cls, deny)
+	}
+}
+
+func TestClassifyShellLineEditing(t *testing.T) {
+	// measured zsh ZLE / bash readline: ICANON off, ECHO off, shell fg
+	for _, tc := range []struct {
+		name string
+		argv []string
+	}{
+		{"zsh", []string{"/bin/zsh", "-l"}},
+		{"zsh", []string{"zsh"}}, // nested bare shell
+		{"bash", []string{"bash", "--rcfile", "/x"}},
+		{"-bash", []string{"-bash"}}, // login-dash argv0
+		{"fish", []string{"fish", "-l", "-C", "source /x"}},
+	} {
+		ev := Evidence{ICANON: false, ECHO: false, FgName: tc.name, FgArgv: tc.argv}
+		if cls, deny := Classify(ev); cls != ClassShellLineEditing || deny != "" {
+			t.Errorf("%v: got (%q,%q), want shell_line_editing", tc.argv, cls, deny)
+		}
+	}
+}
+
+func TestClassifyImmediateKeyBuiltinsDeny(t *testing.T) {
+	// measured read -k / read -n1: raw WITH echo — bytes would be
+	// consumed key-by-key; denied by name even though foreground is a shell
+	ev := Evidence{ICANON: false, ECHO: true, FgName: "zsh", FgArgv: []string{"zsh", "-l"}}
+	if cls, deny := Classify(ev); deny != DenyImmediateKey {
+		t.Fatalf("got (%q,%q), want immediate_key_context denial", cls, deny)
+	}
+}
+
+func TestClassifyScriptShellsAreNotLineEditing(t *testing.T) {
+	// bash script.sh / bash -c: the shell is a program runner; raw-mode
+	// states inside it are builtin reads, never line editing
+	for _, argv := range [][]string{
+		{"bash", "script.sh"},
+		{"bash", "-c", "x"},
+		{"zsh", "./deploy"},
+	} {
+		ev := Evidence{ICANON: false, ECHO: false, FgName: argv[0], FgArgv: argv}
+		if cls, deny := Classify(ev); deny != DenyForegroundNotShell {
+			t.Errorf("%v: got (%q,%q), want foreground_not_shell", argv, cls, deny)
+		}
+	}
+}
+
+func TestClassifyTUIsAndUnknownsDeny(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		ev   Evidence
+		want Denial
+	}{
+		{"alt-screen shell", Evidence{ICANON: false, ECHO: false, AltScreen: true, FgName: "zsh", FgArgv: []string{"zsh"}}, DenyAltScreen},
+		{"alt-screen canonical", Evidence{ICANON: true, ECHO: true, AltScreen: true}, DenyAltScreen},
+		{"vim raw", Evidence{ICANON: false, ECHO: false, FgName: "vim", FgArgv: []string{"vim"}}, DenyForegroundNotShell},
+		{"claude composer", Evidence{ICANON: false, ECHO: false, FgName: "claude", FgArgv: []string{"claude"}}, DenyForegroundNotShell},
+		{"fg resolution failed", Evidence{ICANON: false, ECHO: false, FgErr: true}, DenyEvidenceUnavailable},
+		{"termios unreadable", Evidence{TermiosErr: true}, DenyEvidenceUnavailable},
+	} {
+		if cls, deny := Classify(tc.ev); deny != tc.want || cls != "" {
+			t.Errorf("%s: got (%q,%q), want denial %q", tc.name, cls, deny, tc.want)
+		}
+	}
+}
+
+func TestSanitizePolicy(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		payload string
+		want    Denial
+	}{
+		{"plain command", "git status", ""},
+		{"unicode text", "héllo wörld ✓", ""},
+		{"empty", "", DenyPayloadEmpty},
+		{"newline", "ls\n", DenyPayloadControlBytes},
+		{"carriage return", "ls\r", DenyPayloadControlBytes},
+		{"tab completion", "ls\t", DenyPayloadControlBytes},
+		{"escape sequence", "\x1b[A", DenyPayloadControlBytes},
+		{"mid control", "a\x00b", DenyPayloadControlBytes},
+		{"delete byte", "a\x7f", DenyPayloadControlBytes},
+		{"c1 control", "a\xc2\x85b", DenyPayloadControlBytes}, // U+0085 NEL
+		{"invalid utf8", "\xff\xfe", DenyPayloadInvalidUTF8},
+	} {
+		if got := Sanitize(tc.payload); got != tc.want {
+			t.Errorf("%s: got %q, want %q", tc.name, got, tc.want)
+		}
+	}
+	// cap boundary
+	big := make([]byte, MaxPayloadBytes)
+	for i := range big {
+		big[i] = 'a'
+	}
+	if got := Sanitize(string(big)); got != "" {
+		t.Errorf("at-cap payload: got %q, want pass", got)
+	}
+	if got := Sanitize(string(big) + "a"); got != DenyPayloadTooLarge {
+		t.Errorf("over-cap payload: got %q, want payload_too_large", got)
+	}
+}
