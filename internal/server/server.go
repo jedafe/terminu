@@ -15,12 +15,15 @@ import (
 	"sync"
 	"time"
 
+	"github.com/coder/websocket"
+
 	"github.com/jedafe/terminu/internal/auth"
 	"github.com/jedafe/terminu/internal/broker"
 	"github.com/jedafe/terminu/internal/config"
 	"github.com/jedafe/terminu/internal/conn"
 	"github.com/jedafe/terminu/internal/db/gen"
 	"github.com/jedafe/terminu/internal/domain"
+	"github.com/jedafe/terminu/internal/inserttext"
 	"github.com/jedafe/terminu/internal/nodeboot"
 	"github.com/jedafe/terminu/internal/nodecentral"
 	"github.com/jedafe/terminu/internal/nodedist"
@@ -512,6 +515,11 @@ func (s *Server) me(w http.ResponseWriter, r *http.Request) {
 		// this to render the honest reason actuation is unavailable rather
 		// than conflating it with adapter ignorance.
 		"prompt_actions": s.cfg.PromptActionsOn(),
+		// ADR-015 — same bootstrapping disclosure as prompt actions: the
+		// opt-in is fixed at boot, and the client renders the honest
+		// availability of the insert affordance rather than a button
+		// whose every click denies.
+		"insert_text": s.cfg.InsertTextOn(),
 	})
 }
 
@@ -760,6 +768,54 @@ func (s *Server) auditPromptAnswer(ctx context.Context, actor *auth.Principal, s
 	if err := s.br.Audit(context.WithoutCancel(ctx), op, "invoked"); err != nil {
 		slog.Error("prompt_answer audit write failed", "session", sessionID, "err", err)
 	}
+}
+
+// inputContextClassifier is the slice of the live session the insert
+// path needs — the concrete type stays unexported in the session package.
+type inputContextClassifier interface {
+	InputContext() (inserttext.Class, inserttext.Denial)
+}
+
+// handleInsertText validates one insert-no-enter invocation end to end
+// (ADR-015): the operator opt-in gate, the payload policy, and the
+// positive-evidence context classification all run here, before any byte
+// exists. The audit row is written before the grant response so the
+// declaration strictly precedes the bytes that only then flow as ordinary
+// input frames. Every denial is answered with its catalogued reason —
+// the feature never fails silently. Audit writes are invocation evidence,
+// never a control boundary: a failed row is logged loudly and the
+// invocation proceeds exactly as ADR-014 prices prompt answers.
+func (s *Server) handleInsertText(ctx context.Context, c *websocket.Conn, actor *auth.Principal, sess inputContextClassifier, sessionID string, m ctl) {
+	deny := func(reason string) {
+		_ = sendCtl(c, insertResultMsg{Type: "insert_result", Outcome: "denied", Reason: reason})
+	}
+	if !s.cfg.InsertTextOn() {
+		deny("opt_in_off")
+		return
+	}
+	if d := inserttext.Sanitize(m.Payload); d != "" {
+		deny(string(d))
+		return
+	}
+	class, d := sess.InputContext()
+	if d != "" {
+		deny(string(d))
+		return
+	}
+	op := broker.Op{
+		Actor:  actor,
+		Action: "session.insert_text",
+		Target: sessionID,
+		Argv:   []string{string(class), strconv.Itoa(len(m.Payload))},
+		Risk:   broker.RiskControlled,
+	}
+	// Survive client disconnect for the same reason as prompt answers:
+	// the invocation was received, and its evidence must not depend on
+	// the socket living another millisecond.
+	if err := s.br.Audit(context.WithoutCancel(ctx), op, "invoked"); err != nil {
+		slog.Error("insert_text audit write failed", "session", sessionID, "err", err)
+	}
+	_ = sendCtl(c, insertResultMsg{Type: "insert_result", Outcome: "applied", Context: string(class)})
 }
 
 // killSession is the catalog's DELETE /api/sessions/{id}: a live session

@@ -27,9 +27,10 @@ type ctl struct {
 	LastSeq uint64 `json:"last_seq,omitempty"`
 	Cols    int    `json:"cols,omitempty"`
 	Rows    int    `json:"rows,omitempty"`
-	Kind    string `json:"kind,omitempty"`  // prompt_answer evidence
-	Label   string `json:"label,omitempty"` // prompt_answer evidence
-	Mode    string `json:"mode,omitempty"`  // prompt_answer evidence
+	Kind    string `json:"kind,omitempty"`    // prompt_answer evidence
+	Label   string `json:"label,omitempty"`   // prompt_answer evidence
+	Mode    string `json:"mode,omitempty"`    // prompt_answer evidence
+	Payload string `json:"payload,omitempty"` // insert_text invocation (ADR-015)
 }
 
 // s→c control frames. Binary s→c frames = seq-prefixed PTY output.
@@ -50,6 +51,14 @@ type errMsg struct {
 	Type    string `json:"type"`
 	Code    string `json:"code"`
 	Message string `json:"message"`
+}
+
+// Ref: .teos/conventions/websocket-message-catalog.md — insert-no-enter.
+type insertResultMsg struct {
+	Type    string `json:"type"`
+	Outcome string `json:"outcome"` // applied | denied
+	Context string `json:"context,omitempty"`
+	Reason  string `json:"reason,omitempty"`
 }
 
 // Ref: .teos/conventions/websocket-message-catalog.md — detection frames.
@@ -297,6 +306,8 @@ func (s *Server) wsSession(w http.ResponseWriter, r *http.Request) {
 			// JSON input variant: {type:"input", data:"..."} — reserved.
 		case "prompt_answer":
 			s.auditPromptAnswer(ctx, actor, id, m)
+		case "insert_text":
+			s.handleInsertText(ctx, c, actor, sess, id, m)
 		case "resize":
 			// Same bounds as spawn — the screen model allocates
 			// cols×rows cells on resize too.

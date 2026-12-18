@@ -266,6 +266,14 @@ func (s *Server) wsNodeSession(w http.ResponseWriter, r *http.Request, rec *doma
 		switch m.Type {
 		case "prompt_answer":
 			s.auditPromptAnswer(ctx, actor, mir.SessionID, m)
+		case "insert_text":
+			// ADR-015 target matrix: node sessions deny in v1 — central
+			// holds no detection screen mirror for node targets by
+			// deliberate privacy architecture, so no positive evidence
+			// exists here at all. The denial is immediate and explicit:
+			// silence would hang the client into its own timeout and
+			// misreport a policy fact as a transport problem.
+			_ = sendCtl(c, insertResultMsg{Type: "insert_result", Outcome: "denied", Reason: "unsupported_target"})
 		case "resize":
 			if m.Cols > 0 && m.Cols <= maxSpawnCols && m.Rows > 0 && m.Rows <= maxSpawnRows {
 				_ = s.nodes.DispatchResize(mir.SessionID, m.Cols, m.Rows)

@@ -30,6 +30,7 @@ type Config struct {
 	QuiescenceMS                int
 	ScanBottomRows              int
 	PromptActions               string // off | on — ADR-014 operator opt-in; anything unrecognized is off
+	InsertText                  string // off | on — ADR-015 insert-no-enter opt-in; anything unrecognized is off
 	AlertRearmSec               int
 	ScreenScrollback            int
 	LLMEnabled                  bool
@@ -126,6 +127,12 @@ func (c *Config) HostPlacement() hostctx.Placement {
 // string — is off (ADR-014: default-off, unrecognized is off).
 func (c *Config) PromptActionsOn() bool { return c.PromptActions == "on" }
 
+// InsertTextOn is the single interpretation of the insert-no-enter
+// opt-in: exactly "on" enables the feature; every other value is off
+// (ADR-015: default-off, server-authoritative, independent of the
+// prompt-actions gate).
+func (c *Config) InsertTextOn() bool { return c.InsertText == "on" }
+
 func getenv(key, def string) string {
 	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
 		return v
@@ -177,6 +184,7 @@ func Load() (*Config, error) {
 		QuiescenceMS:                400,
 		ScanBottomRows:              12,
 		PromptActions:               "off",
+		InsertText:                  "off",
 		AlertRearmSec:               5,
 		ScreenScrollback:            1000,
 		DockerSocket:                "/var/run/docker.sock",
@@ -238,6 +246,7 @@ func Load() (*Config, error) {
 	c.QuiescenceMS = getint("TU_QUIESCENCE_MS", c.QuiescenceMS)
 	c.ScanBottomRows = getint("TU_SCAN_BOTTOM_ROWS", c.ScanBottomRows)
 	c.PromptActions = getenv("TU_PROMPT_ACTIONS", c.PromptActions)
+	c.InsertText = getenv("TU_INSERT_TEXT", c.InsertText)
 	c.AlertRearmSec = getint("TU_ALERT_REARM_S", c.AlertRearmSec)
 	c.ScreenScrollback = getint("TU_SCREEN_SCROLLBACK_ROWS", c.ScreenScrollback)
 	c.LLMEnabled = getbool("TU_LLM_ENABLED", c.LLMEnabled)
@@ -427,6 +436,8 @@ func (c *Config) setToml(key, val string) {
 		c.ScanBottomRows, _ = strconv.Atoi(val)
 	case "prompt.actions":
 		c.PromptActions = val
+	case "insert.text":
+		c.InsertText = val
 	case "alert.rearm_s":
 		c.AlertRearmSec, _ = strconv.Atoi(val)
 	case "screen.scrollback_rows":
