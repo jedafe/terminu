@@ -201,19 +201,23 @@ func (h *Host) handleResize(r *hcontrol.Resize) {
 	if s.gt != nil {
 		s.gt.Request()
 	}
-	h.sendStreamState(s)
+	h.sendStreamState(s, "", "")
 }
 
-// sendStreamState emits current per-session truth.
-func (h *Host) sendStreamState(s *hostSession) {
+// sendStreamState emits current per-session truth. snapID/snapErr carry a
+// resume capture's outcome — exactly one is non-empty when a checkpoint
+// capture was attempted, empty in every other context.
+func (h *Host) sendStreamState(s *hostSession, snapID, snapErr string) {
 	s.mu.Lock()
 	st := &hcontrol.StreamState{
-		Envelope:   hcontrol.Envelope{V: 1, Type: hcontrol.TStreamState},
-		SessionID:  s.id,
-		Generation: h.generation,
-		Instance:   h.instance,
-		Cols:       s.cols,
-		Rows:       s.rows,
+		Envelope:    hcontrol.Envelope{V: 1, Type: hcontrol.TStreamState},
+		SessionID:   s.id,
+		Generation:  h.generation,
+		Instance:    h.instance,
+		Cols:        s.cols,
+		Rows:        s.rows,
+		SnapshotID:  snapID,
+		SnapshotErr: snapErr,
 	}
 	st.BaseSeq, st.NextSeq = s.ring.positions()
 	if s.inputOpen {
@@ -291,8 +295,14 @@ func (h *Host) handleStreamResume(f *hcontrol.StreamResume) error {
 		next = capNext
 	}
 
-	// resume truth first
-	h.sendStreamState(s)
+	// resume truth first. The capture outcome rides stream_state only when
+	// no loss frame follows — when loss exists the loss frame is the carrier
+	// and duplicating the identity here would double the central checkpoint.
+	stateSnap, stateErr := "", ""
+	if wantSnapshot && !loss {
+		stateSnap, stateErr = snapID, snapErr
+	}
+	h.sendStreamState(s, stateSnap, stateErr)
 
 	// then the loss frame — before any post-frontier output
 	if loss {
