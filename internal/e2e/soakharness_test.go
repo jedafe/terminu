@@ -249,6 +249,7 @@ func startSoakCentral(t *testing.T) *soakCentral {
 	cfg := &config.Config{
 		DataDir: dir, LocalTargetMode: "container",
 		SessionBufferKB: 256, QuiescenceMS: 80, ScanBottomRows: 12, MaxSessions: 16,
+		InsertText:                "on",
 		NodeEnrollTTLSec:          900,
 		NodeEnrollMaxTTLSec:       86400,
 		NodeEnrollAttemptsPerMin:  100,
