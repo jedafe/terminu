@@ -41,48 +41,73 @@ func (m *Manager) ForwardInput(sessionID string, payload []byte) InputOutcome {
 	// cheap; correctness is not negotiable.
 	mir.inputFwdMu.Lock()
 	defer mir.inputFwdMu.Unlock()
-	if !mir.inputWindowOpen(m.cfg.NodeInputWindowFrames) {
+	if len(payload) == 0 {
+		return InputSent // nothing to deliver — an empty write is never a frame
+	}
+	// §15: central segments browser input into sequenced frames within
+	// the host's chunk cap — the browser's websocket message is never the
+	// wire frame size, and oversize payloads are a connection-fatal
+	// protocol error at the host rather than an input the operator can
+	// trust. Acceptance is all-or-nothing across the whole segmentation:
+	// a partially-accepted paste is a garbled line the operator cannot
+	// reason about, while honest backpressure says exactly what happened.
+	chunkCap := m.cfg.NodeStreamChunkKB * 1024
+	if chunkCap <= 0 {
+		chunkCap = 16 * 1024
+	}
+	frames := (len(payload) + chunkCap - 1) / chunkCap
+	if !mir.inputWindowHas(m.cfg.NodeInputWindowFrames, frames) {
 		return InputWindowFull
 	}
-	epoch, seq, err := mir.nextInputSeq()
-	if err != nil {
-		if errors.Is(err, ErrMirrorClosed) {
-			return InputOffline
-		}
-		return InputNoEpoch
-	}
-	fail := func() InputOutcome {
-		// rewind is safe exactly because the critical section excludes
-		// interleaving — no other goroutine can have consumed positions
-		mir.inputUnsent()
-		mir.rewindInputSeq()
-		return InputOffline
-	}
-	// in-flight accounting precedes the write inside the section — an
-	// ack can never arrive before the frame exists, so increment-first
-	// makes the window arithmetic exact rather than racy
-	mir.inputSent()
 	ch := m.onlineChannel(mir.NodeID)
 	if ch == nil {
-		return fail()
+		return InputOffline
 	}
-	// high-water durability precedes the write: a crash after the frame
-	// left but before persistence must not undercount positions the node
-	// may have received — overcounting degrades to honest uncertainty,
-	// undercounting would lie. The update itself is max-semantics, so
-	// even persistence reordering can never regress the durable truth.
-	if err := m.q.UpdateSessionInputHighwater(context.Background(),
-		gen.UpdateSessionInputHighwaterParams{InputHighwater: int64(seq), ID: sessionID}); err != nil {
-		return fail()
-	}
-	hdr := &ncontrol.BinaryHeader{
-		V: 1, Type: ncontrol.BInput,
-		SessionID: sessionID, Seq: seq, Epoch: epoch,
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if err := ch.writeInput(ctx, hdr, payload); err != nil {
-		return fail()
+	for off := 0; off < len(payload); off += chunkCap {
+		end := off + chunkCap
+		if end > len(payload) {
+			end = len(payload)
+		}
+		epoch, seq, err := mir.nextInputSeq()
+		if err != nil {
+			if errors.Is(err, ErrMirrorClosed) {
+				return InputOffline
+			}
+			return InputNoEpoch
+		}
+		fail := func() InputOutcome {
+			// rewind is safe exactly because the critical section excludes
+			// interleaving — no other goroutine can have consumed positions.
+			// Chunks already written keep their positions: they are real
+			// send-truth, and the epoch-finalization machinery owns the
+			// uncertainty truth for exactly this mid-run channel death.
+			mir.inputUnsent()
+			mir.rewindInputSeq()
+			return InputOffline
+		}
+		// in-flight accounting precedes the write inside the section — an
+		// ack can never arrive before the frame exists, so increment-first
+		// makes the window arithmetic exact rather than racy
+		mir.inputSent()
+		// high-water durability precedes the write: a crash after the frame
+		// left but before persistence must not undercount positions the node
+		// may have received — overcounting degrades to honest uncertainty,
+		// undercounting would lie. The update itself is max-semantics, so
+		// even persistence reordering can never regress the durable truth.
+		if err := m.q.UpdateSessionInputHighwater(context.Background(),
+			gen.UpdateSessionInputHighwaterParams{InputHighwater: int64(seq), ID: sessionID}); err != nil {
+			return fail()
+		}
+		hdr := &ncontrol.BinaryHeader{
+			V: 1, Type: ncontrol.BInput,
+			SessionID: sessionID, Seq: seq, Epoch: epoch,
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		err = ch.writeInput(ctx, hdr, payload[off:end])
+		cancel()
+		if err != nil {
+			return fail()
+		}
 	}
 	return InputSent
 }
