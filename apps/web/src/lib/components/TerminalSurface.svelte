@@ -1163,6 +1163,13 @@
 		client?.promptAnswer(kind, label, mode);
 	}
 
+	// insertText carries one insert-no-enter invocation through the
+	// validate-grant-bytes dance on this pane's own connection (ADR-015).
+	export function insertText(payload: string): Promise<import('$lib/ws').InsertResult> {
+		if (!client) return Promise.resolve({ outcome: 'denied', reason: 'evidence_unavailable' });
+		return client.requestInsert(payload);
+	}
+
 	// Called by KeyBar — same path as physical input. On touch devices the
 	// InputLine owns the OS keyboard: focusing xterm's hidden textarea
 	// would blur it and drop the keyboard after every keybar press.

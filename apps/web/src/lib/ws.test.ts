@@ -297,3 +297,73 @@ describe('SessionClient node resync truth (§15)', () => {
 		c.detach();
 	});
 });
+
+describe('SessionClient insert-no-enter dance', () => {
+	beforeEach(install);
+	afterEach(restore);
+
+	function openClient() {
+		const got: { payload: Uint8Array; live: boolean }[] = [];
+		const c = client(got);
+		c.connect();
+		const ws = FakeWS.instances[0];
+		ws.onopen!();
+		ws.ctl({ type: 'hello', next_seq: 1 });
+		return { c, ws };
+	}
+
+	// Ref: .teos/conventions/websocket-message-catalog.md — declaration,
+	// validated grant, then ordinary input bytes; a denial delivers nothing.
+	it('sends the declaration first and bytes only after the applied grant', async () => {
+		const { c, ws } = openClient();
+		const pending = c.requestInsert('git status');
+		// after the attach frame, exactly one more: the JSON declaration
+		// carrying the payload
+		expect(ws.sent.length).toBe(2);
+		const decl = JSON.parse(ws.sent[1] as string);
+		expect(decl).toEqual({ type: 'insert_text', payload: 'git status' });
+
+		ws.ctl({ type: 'insert_result', outcome: 'applied', context: 'shell_line_editing' });
+		const r = await pending;
+		expect(r.outcome).toBe('applied');
+		expect(r.context).toBe('shell_line_editing');
+		// the payload bytes followed the grant as ordinary binary input
+		expect(ws.sent.length).toBe(3);
+		const bytes = ws.sent[2] as Uint8Array;
+		expect(new TextDecoder().decode(bytes)).toBe('git status');
+		c.detach();
+	});
+
+	it('a denial delivers no bytes', async () => {
+		const { c, ws } = openClient();
+		const pending = c.requestInsert('echo never');
+		ws.ctl({ type: 'insert_result', outcome: 'denied', reason: 'foreground_not_shell' });
+		const r = await pending;
+		expect(r.outcome).toBe('denied');
+		expect(r.reason).toBe('foreground_not_shell');
+		// only the declaration ever left the client (plus the attach)
+		expect(ws.sent.length).toBe(2);
+		c.detach();
+	});
+
+	it('a dead socket settles the invocation instead of hanging it', async () => {
+		const { c, ws } = openClient();
+		const pending = c.requestInsert('echo x');
+		ws.onclose!();
+		const r = await pending;
+		expect(r.outcome).toBe('denied');
+		c.detach();
+	});
+
+	it('a late or unsolicited result settles nothing twice', async () => {
+		const { c, ws } = openClient();
+		const pending = c.requestInsert('echo x');
+		ws.ctl({ type: 'insert_result', outcome: 'applied', context: 'canonical_input' });
+		await pending;
+		const sentAfterGrant = ws.sent.length;
+		// a duplicate result arriving late must not re-send the payload
+		ws.ctl({ type: 'insert_result', outcome: 'applied', context: 'canonical_input' });
+		expect(ws.sent.length).toBe(sentAfterGrant);
+		c.detach();
+	});
+});

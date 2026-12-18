@@ -74,6 +74,13 @@ export interface PromptFrame {
 	options?: PromptOption[] | null;
 }
 
+// Ref: .teos/conventions/websocket-message-catalog.md — insert-no-enter.
+export interface InsertResult {
+	outcome: 'applied' | 'denied';
+	context?: string;
+	reason?: string;
+}
+
 const BACKOFF = [500, 1000, 2000, 4000, 8000, 15000];
 
 // A connection surviving this long earned its backoff reset. Shorter
@@ -97,6 +104,15 @@ export class SessionClient {
 	private live = false;
 	private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 	private helloAt = 0;
+	// at most one insert invocation is in flight — the UI serializes
+	// operator clicks, and the ordering contract lives entirely inside
+	// requestInsert: bytes flow only after the server's applied grant,
+	// on this same connection, never before.
+	private pendingInsert: {
+		payload: string;
+		resolve: (r: InsertResult) => void;
+		timer: ReturnType<typeof setTimeout>;
+	} | null = null;
 
 	constructor(
 		private sessionId: string,
@@ -192,9 +208,19 @@ export class SessionClient {
 				case 'input_backpressured':
 					this.ev.inputBackpressured?.(msg);
 					break;
+				case 'insert_result':
+					this.settleInsert(msg);
+					break;
 			}
 		};
 		ws.onclose = () => {
+			// a dead socket can never deliver the grant — settle the
+			// invocation as undelivered rather than hanging the UI
+			if (this.pendingInsert) {
+				clearTimeout(this.pendingInsert.timer);
+				this.pendingInsert.resolve({ outcome: 'denied', reason: 'evidence_unavailable' });
+				this.pendingInsert = null;
+			}
 			this.ev.close();
 			if (this.closed) return;
 			// The stability window decides the reset: a connection that
@@ -229,6 +255,52 @@ export class SessionClient {
 	promptAnswer(kind: string, label: string, mode: 'send' | 'insert') {
 		if (this.ws?.readyState === WebSocket.OPEN) {
 			this.ws.send(JSON.stringify({ type: 'prompt_answer', kind, label, mode }));
+		}
+	}
+
+	// requestInsert carries one insert-no-enter invocation through the
+	// catalogued dance (ADR-015): declare the exact payload, wait for the
+	// server's validated grant, and only then let the bytes flow as
+	// ordinary input on this same connection. A denial delivers nothing.
+	// The ordering guarantee is structural — declaration, grant, and bytes
+	// share this one ordered connection.
+	requestInsert(payload: string): Promise<InsertResult> {
+		if (this.pendingInsert) {
+			// one invocation at a time; the UI serializes clicks, so an
+			// overlap means the previous grant never arrived — settle it
+			// honestly rather than queue bytes behind an unknown context
+			clearTimeout(this.pendingInsert.timer);
+			this.pendingInsert.resolve({ outcome: 'denied', reason: 'evidence_unavailable' });
+			this.pendingInsert = null;
+		}
+		if (this.ws?.readyState !== WebSocket.OPEN) {
+			return Promise.resolve({ outcome: 'denied', reason: 'evidence_unavailable' });
+		}
+		return new Promise<InsertResult>((resolve) => {
+			const timer = setTimeout(() => {
+				if (this.pendingInsert) {
+					this.pendingInsert = null;
+					resolve({ outcome: 'denied', reason: 'evidence_unavailable' });
+				}
+			}, 10000);
+			this.pendingInsert = { payload, resolve, timer };
+			this.ws!.send(JSON.stringify({ type: 'insert_text', payload }));
+		});
+	}
+
+	private settleInsert(msg: { outcome?: string; context?: string; reason?: string }) {
+		const pending = this.pendingInsert;
+		if (!pending) return; // unsolicited or late result — nothing waiting
+		clearTimeout(pending.timer);
+		this.pendingInsert = null;
+		if (msg.outcome === 'applied') {
+			// the grant is for exactly the declared payload — the bytes
+			// flow now as ordinary input frames, indistinguishable
+			// downstream from typing (ADR-009/ADR-015)
+			this.send(pending.payload);
+			pending.resolve({ outcome: 'applied', context: msg.context });
+		} else {
+			pending.resolve({ outcome: 'denied', reason: msg.reason });
 		}
 	}
 

@@ -15,11 +15,13 @@
 	let {
 		sessionId,
 		onclose,
-		onsendinput
+		onsendinput,
+		oninserttext
 	}: {
 		sessionId: string;
 		onclose: () => void;
 		onsendinput?: (sessionId: string, input: string, declaration?: { kind: string; label: string; mode: 'send' | 'insert' }) => boolean;
+		oninserttext?: (sessionId: string, payload: string) => Promise<{ outcome: 'applied' | 'denied'; context?: string; reason?: string }>;
 	} = $props();
 
 	// Permission answers are the destructive class — first tap arms the
@@ -230,7 +232,7 @@
 		</div>
 	{/if}
 {:else}
-	<CommandPalette sessionId={sessionId} onclose={onclose} />
+	<CommandPalette sessionId={sessionId} onclose={onclose} {oninserttext} />
 {/if}
 
 {#if toastMsg}

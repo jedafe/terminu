@@ -12,14 +12,16 @@
 		type CommandSummary,
 		type ContextResult
 	} from '$lib/api';
-	import { agentStates, commandsTarget, commandsVersion } from '$lib/stores';
+	import { agentStates, commandsTarget, commandsVersion, me } from '$lib/stores';
 
 	let {
 		sessionId = '',
-		onclose
+		onclose,
+		oninserttext
 	}: {
 		sessionId?: string;
 		onclose?: () => void;
+		oninserttext?: (sessionId: string, payload: string) => Promise<{ outcome: 'applied' | 'denied'; context?: string; reason?: string }>;
 	} = $props();
 
 	// App mode — an apps-modal pick replaces the session cheat-sheet
@@ -36,6 +38,11 @@
 	let err = $state('');
 	let manifest = $state<CommandManifest | null>(null);
 	let copied = $state(false);
+	// insert-no-enter outcome feedback (ADR-015) — the affordance exists
+	// only when the deployment opts in, and every denial explains itself
+	// in the surface rather than failing silently.
+	let insertState = $state<'idle' | 'busy' | 'applied' | 'denied'>('idle');
+	let insertReason = $state('');
 	let discBusy = $state(false);
 	let inputEl: HTMLInputElement | undefined = $state();
 	let listEl: HTMLDivElement | undefined = $state();
@@ -239,6 +246,8 @@
 		try {
 			manifest = await api.command(c.id);
 			copied = false;
+			insertState = 'idle';
+			insertReason = '';
 			phase = 'detail';
 		} catch (e) {
 			err = e instanceof Error ? e.message : 'failed to load command';
@@ -285,6 +294,48 @@
 			copied = true;
 		} catch {
 			err = 'copy failed — clipboard unavailable';
+		}
+	}
+
+	// insert-no-enter (ADR-015): the one write-capable affordance on this
+	// display-only surface, in the ADR-014 shape — operator opt-in,
+	// validated invocation, brokered audit. The bytes are typed without a
+	// trailing Enter, so the terminal's own line editor is the review
+	// surface: placeholders get filled in exactly where the command runs.
+	// Templates insert verbatim — what the sheet shows is what lands in
+	// the line editor.
+	const insertEnabled = $derived(($me?.insert_text ?? false) && sessionId !== '' && !!oninserttext);
+	async function insertArgv() {
+		if (!manifest || !oninserttext || insertState === 'busy') return;
+		insertState = 'busy';
+		insertReason = '';
+		try {
+			const r = await oninserttext(sessionId, argvText(manifest));
+			if (r.outcome === 'applied') {
+				insertState = 'applied';
+			} else {
+				insertState = 'denied';
+				insertReason = insertDenialText(r.reason ?? '');
+			}
+		} catch {
+			insertState = 'denied';
+			insertReason = 'the invocation never reached the session';
+		}
+	}
+	function insertDenialText(reason: string): string {
+		switch (reason) {
+			case 'opt_in_off': return 'insert is disabled on this deployment';
+			case 'unsupported_target': return 'insert supports local sessions only for now';
+			case 'alt_screen_active': return 'a full-screen application owns the terminal';
+			case 'hidden_input': return 'input is hidden (password-style prompt)';
+			case 'foreground_not_shell': return 'the foreground program is not a shell line editor';
+			case 'immediate_key_context': return 'the foreground reads keys immediately — insertion is unsafe';
+			case 'evidence_unavailable': return 'the input context could not be determined';
+			case 'payload_empty': return 'nothing to insert';
+			case 'payload_too_large': return 'the command is too long to insert';
+			case 'payload_control_bytes': return 'the text contains control bytes';
+			case 'payload_invalid_utf8': return 'the text is not valid UTF-8';
+			default: return 'insertion denied';
 		}
 	}
 
@@ -423,7 +474,17 @@
 				<button class="pcopy" onclick={() => void copyArgv()}>
 					{copied ? 'copied ✓' : 'copy command'}
 				</button>
+				{#if insertEnabled}
+					<button class="pinsert" onclick={() => void insertArgv()} disabled={insertState === 'busy'}>
+						{insertState === 'busy' ? 'inserting…' : insertState === 'applied' ? 'inserted ✓' : 'insert in terminal'}
+					</button>
+				{/if}
 			</div>
+			{#if insertState === 'applied'}
+				<div class="pnote">typed in the terminal — edit the placeholders there, Enter runs it</div>
+			{:else if insertState === 'denied' && insertReason}
+				<div class="perr">{insertReason}</div>
+			{/if}
 		</div>
 	{/if}
 </div>
@@ -697,6 +758,23 @@
 		background: #0e1a26;
 		color: #4cc9f0;
 		font: 13px ui-monospace, monospace;
+	}
+	.pinsert {
+		border: 1px solid #2d4a6b;
+		background: #12283f;
+		color: #7ea4d4;
+		font: 11px ui-monospace, monospace;
+		padding: 5px 12px;
+		border-radius: 4px;
+		cursor: pointer;
+	}
+	.pinsert:hover:not(:disabled) {
+		color: #e6f2ff;
+		border-color: #4a6b8f;
+	}
+	.pinsert:disabled {
+		opacity: 0.5;
+		cursor: default;
 	}
 	.pcopy:active {
 		background: #1c2a44;

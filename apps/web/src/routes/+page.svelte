@@ -709,6 +709,23 @@
 		return true;
 	}
 
+	// insert-no-enter invocation routed to the pane owning the session's
+	// input path — no pane means no input path at all, and the honest
+	// answer is a denial-shaped result rather than a pretend delivery.
+	// On a grant the terminal takes focus: the line editor is the review
+	// surface, and the operator's next keystroke belongs there (roadmap
+	// 9.05 — insert, focus, leave the cursor for review).
+	function insertSessionText(sessionId: string, payload: string) {
+		const pane = $panes.find((p) => p.sessionId === sessionId);
+		if (!pane) return Promise.resolve({ outcome: 'denied' as const, reason: 'evidence_unavailable' });
+		const surface = surfaces[pane.id];
+		if (!surface) return Promise.resolve({ outcome: 'denied' as const, reason: 'evidence_unavailable' });
+		return surface.insertText(payload).then((r) => {
+			if (r.outcome === 'applied') surface.focus();
+			return r;
+		});
+	}
+
 	async function paste(paneId?: string) {
 		try {
 			const t = await navigator.clipboard.readText();
@@ -978,7 +995,7 @@
 				{#if $rightView === 'builder'}
 					<BuilderPanel sessionId={activeSessionId} onclose={closeRight} />
 				{:else}
-					<RightPanel sessionId={activeSessionId} onclose={closeRight} onsendinput={sendSessionInput} />
+					<RightPanel sessionId={activeSessionId} onclose={closeRight} onsendinput={sendSessionInput} oninserttext={insertSessionText} />
 				{/if}
 			{/if}
 		</aside>
