@@ -487,11 +487,18 @@ func (m *Manager) streamState(ctx context.Context, ch *channel, f *ncontrol.Stre
 	if mir == nil {
 		return nil // session unknown/terminal — truth already reconciled
 	}
-	// snapshot truth: non-null id promises the frame follows in order;
-	// error is the explicit negative — cold starts treat it as
-	// unknown-screen checkpoint truth, never byte-suffix guessing
-	if f.SnapshotErr != nil {
+	// snapshot truth: a non-null id promises the exact frame follows in
+	// order — the checkpoint barrier lands when that binary frame arrives,
+	// because its ordered position IS the frontier. A capture failure has
+	// no in-stream marker, so the checkpoint is an immediate explicit
+	// unknown-screen reset anchored at the reported frontier; pre-frontier
+	// bytes are omitted (discarded as stale below the re-anchored
+	// continuity), never a fabricated byte-suffix screen.
+	if f.SnapshotID != nil && *f.SnapshotID != "" {
+		mir.setPendingCheckpoint(*f.SnapshotID, itemCheckpoint, nil, nil, "central restart checkpoint — screen repaired from host snapshot")
+	} else if f.SnapshotErr != nil && *f.SnapshotErr != "" {
 		mir.appendBarrier(itemCheckpoint, nil, nil, f.NextSeq, nil, f.SnapshotErr, "snapshot unavailable")
+		mir.resetContinuity(f.NextSeq)
 	}
 	var evicted sql.NullInt64
 	if f.InputFinalEvictedThrough != nil {
@@ -532,8 +539,18 @@ func (m *Manager) streamLoss(ctx context.Context, ch *channel, f *ncontrol.Strea
 		return nil
 	}
 	from, to := f.LostFrom, f.LostTo
-	mir.appendBarrier(itemLoss, &from, &to, f.RepairSeq, f.SnapshotID, f.SnapshotErr,
-		"output bytes lost before node ring retention")
+	if f.SnapshotID != nil && *f.SnapshotID != "" {
+		// the barrier lands when the ordered snapshot binary arrives: the
+		// cache is populated before any client hears the snapshot exists
+		// (§15's cache-before-emit rule), and the position is identical —
+		// pre-frontier bytes are discarded below the re-anchored
+		// continuity either way, so nothing intervenes
+		mir.setPendingCheckpoint(*f.SnapshotID, itemLoss, &from, &to,
+			"output bytes lost before node ring retention")
+	} else {
+		mir.appendBarrier(itemLoss, &from, &to, f.RepairSeq, nil, f.SnapshotErr,
+			"output bytes lost before node ring retention")
+	}
 	mir.resetContinuity(f.RepairSeq)
 	// Credit reissue at the new frontier is mandatory, not optional
 	// (§15): the mirror's cursor just jumped past the loss, and the
@@ -615,6 +632,16 @@ func (m *Manager) snapshotBytes(ctx context.Context, ch *channel, hdr *ncontrol.
 	}
 	if err := mir.cacheSnapshotWire(hdr.SnapshotID, payload, gzipped, plainLen); err != nil {
 		return err
+	}
+	// a cold-start checkpoint resolves exactly here: the snapshot's
+	// ordered position is the frontier — every pre-frontier byte is
+	// already mirrored, no post-frontier byte has arrived. The barrier
+	// therefore lands in the one truthful position in the client-facing
+	// sequence. Loss-path barriers already exist from stream_loss and
+	// never pend here, so this fires exactly once per cold checkpoint.
+	if pb := mir.consumePendingCheckpoint(hdr.SnapshotID); pb != nil {
+		sid := hdr.SnapshotID
+		mir.appendBarrier(pb.kind, pb.lostFrom, pb.lostTo, hdr.Seq, &sid, nil, pb.reason)
 	}
 	return nil
 }

@@ -169,6 +169,14 @@ type Mirror struct {
 	// ID, evicted on supersede/mirror eviction.
 	snapshots map[string]cachedSnapshot
 
+	// pendingSnap is a snapshot-bearing barrier whose frame the ordered
+	// byte stream still owes: the identity was announced (stream_state
+	// for a cold-start checkpoint, stream_loss for a loss barrier) and
+	// the barrier is appended only when the binary frame lands — its
+	// ordered position IS the exact frontier, and §15 requires the cache
+	// populated before any client can be told the snapshot exists.
+	pendingSnap *pendingBarrier
+
 	// input truth — epoch/seq assignment and ack tracking
 	inputEpoch    uint64
 	inputSeen     uint64
@@ -211,7 +219,7 @@ func newMirror(sessionID, nodeID string, retainBytes int) *Mirror {
 		streamInstance: newID("si_"),
 		snapshots:      map[string]cachedSnapshot{},
 		clients:        map[*Client]struct{}{},
-		nextClient:     0,
+		nextClient:     1,
 	}
 }
 
@@ -265,7 +273,7 @@ func (m *Mirror) acceptOutput(nodeSeq uint64, payload []byte) error {
 		nodeFrom: nodeSeq,
 		nodeTo:   end,
 	}
-	m.nextClient += uint64(len(payload))
+	m.nextClient++
 	m.items = append(m.items, it)
 	m.nodeNext = end
 	m.evictLocked()
@@ -390,6 +398,39 @@ type cachedSnapshot struct {
 	plainLen int // validated decompressed size — the exact serve-time cap
 }
 
+// pendingBarrier is one owed snapshot-resolved barrier: the append
+// parameters are fixed at announcement time; the position and repair
+// frontier are fixed by the snapshot frame's ordered arrival.
+type pendingBarrier struct {
+	id       string
+	kind     byte
+	lostFrom *uint64
+	lostTo   *uint64
+	reason   string
+}
+
+// setPendingCheckpoint records a snapshot-announced barrier awaiting its
+// ordered snapshot frame.
+func (m *Mirror) setPendingCheckpoint(id string, kind byte, lostFrom, lostTo *uint64, reason string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.pendingSnap = &pendingBarrier{id: id, kind: kind, lostFrom: lostFrom, lostTo: lostTo, reason: reason}
+}
+
+// consumePendingCheckpoint reports whether this snapshot frame resolves a
+// pending barrier, clearing and returning it. A mismatch leaves the
+// pending state untouched — the owed frame is still owed.
+func (m *Mirror) consumePendingCheckpoint(id string) *pendingBarrier {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.pendingSnap == nil || m.pendingSnap.id != id {
+		return nil
+	}
+	pb := m.pendingSnap
+	m.pendingSnap = nil
+	return pb
+}
+
 // cacheSnapshotWire stores the current repair snapshot in wire form —
 // memory-only, superseded entries evicted; reuse of an ID for different
 // bytes is corruption the caller reports as a protocol error.
@@ -486,49 +527,38 @@ func (m *Mirror) AttachClient(c *Client, lastSeq uint64) (frames [][]byte, barri
 	}
 	m.clients[c] = struct{}{}
 
-	// find the first item straddling or after lastSeq
+	// positions are ordinal — every item consumes exactly one, starting
+	// at 1 — so items are atomic: the client either holds one whole or
+	// not at all, and there is no straddle to trim. Retention evicts
+	// strictly from the front, leaving a contiguous position suffix, so
+	// the hole check on the first replayed item is the whole overflow
+	// truth. lastSeq 0 is a fresh attach: everything retained replays.
 	started := false
 	for _, it := range m.items {
-		end := it.seq + uint64(len(it.data))
-		if it.kind != itemBytes {
-			end = it.seq + 1
-		}
-		if end <= lastSeq {
+		if it.seq <= lastSeq {
 			continue
 		}
 		if !started {
 			started = true
-			if it.seq > lastSeq {
+			if it.seq > lastSeq+1 {
 				// hole: positions between the cursor and the first
-				// available item are gone — eviction or reset truth
+				// available item are gone — eviction truth
 				overflowed = true
 			}
 		}
 		if it.kind == itemBytes {
-			data := it.data
-			seq := it.seq
-			if it.seq < lastSeq {
-				off := lastSeq - it.seq
-				if off < uint64(len(data)) {
-					data = data[off:]
-					seq = lastSeq
-				} else {
-					continue
-				}
-			}
-			frame := make([]byte, 8+len(data))
-			putU64(frame[:8], seq)
-			copy(frame[8:], data)
+			frame := make([]byte, 8+len(it.data))
+			putU64(frame[:8], it.seq)
+			copy(frame[8:], it.data)
 			frames = append(frames, frame)
 		} else {
 			barriers = append(barriers, barrierOf(it))
 		}
-		lastSeq = end
 	}
 	if len(m.items) > 0 && !started {
 		// cursor beyond everything retained — either already current or
 		// hopelessly stale; the instance guard distinguishes
-		if lastSeq > m.nextClient {
+		if lastSeq >= m.nextClient {
 			overflowed = true
 		}
 	}
@@ -556,10 +586,15 @@ func (m *Mirror) nextInputSeq() (epoch, seq uint64, err error) {
 	return m.inputEpoch, m.inputSeen, nil
 }
 
-func (m *Mirror) inputWindowOpen(windowFrames int) bool {
+// inputWindowHas reports whether the window can absorb needed additional
+// unacknowledged frames. One browser input can segment into several wire
+// frames under the host chunk cap, and acceptance is all-or-nothing — so
+// the check is batch arithmetic, not a single-slot probe. At needed=1 the
+// semantics are exactly the pre-segmentation single-frame check.
+func (m *Mirror) inputWindowHas(windowFrames, needed int) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.inputInFlight < windowFrames
+	return m.inputInFlight+needed <= windowFrames
 }
 
 // rewindInputSeq undoes one assignment when the frame could not be

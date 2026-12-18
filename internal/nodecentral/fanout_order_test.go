@@ -37,14 +37,14 @@ func TestFanoutPreservesItemOrder(t *testing.T) {
 	if err := mir.acceptOutput(0, make([]byte, 100)); err != nil {
 		t.Fatalf("acceptOutput pre: %v", err)
 	}
-	wants = append(wants, want{false, 0})
+	wants = append(wants, want{false, 1})
 	mir.appendBarrier(itemLoss, &lf, &lt, 500, nil, nil, "test loss")
-	wants = append(wants, want{true, 100})
+	wants = append(wants, want{true, 2})
 	mir.resetContinuity(500)
 	if err := mir.acceptOutput(500, make([]byte, 50)); err != nil {
 		t.Fatalf("acceptOutput post: %v", err)
 	}
-	wants = append(wants, want{false, 101})
+	wants = append(wants, want{false, 3})
 
 	for i, w := range wants {
 		select {
