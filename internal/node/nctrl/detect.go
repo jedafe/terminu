@@ -291,15 +291,23 @@ func (c *Control) evaluateSession(sid string, pg *pendingGate, wireTrigger strin
 	c.log.Debug("detection evaluating", "session", sid, "trigger", trigger,
 		"have_fg", haveFG, "fg_pid", fg.PID, "fg_name", fg.Name(), "bound", bound != nil)
 	view := gridview{pg.grid}
-	var match *adapter.StateMatch
+	// adapterMatch is tracked with its provenance intact: the composer
+	// escalation's evidence is the curated adapter's own recognition,
+	// never the generic fallthrough — a G3 '?' line is a regex over
+	// text any tool can print, while the composer class asserts a
+	// recognized agent's input surface. The two tiers share the match
+	// variable for state emission, but only the adapter tier may carry
+	// composer truth across the escalation boundary.
+	var adapterMatch *adapter.StateMatch
 	if bound != nil {
 		ctx := &adapter.SessionCtx{
 			SessionID: sid,
 			FG:        fg,
 			Trigger:   trigger,
 		}
-		match = bound.Detect(view, ctx)
+		adapterMatch = bound.Detect(view, ctx)
 	}
+	match := adapterMatch
 	if match == nil {
 		match = adapter.DetectGeneric(view, &adapter.SessionCtx{SessionID: sid, FG: fg, ScanBottomRows: scanRows, Trigger: trigger})
 	}
@@ -318,8 +326,11 @@ func (c *Control) evaluateSession(sid string, pg *pendingGate, wireTrigger strin
 	// insert classification escalation: a pending invocation settles
 	// from this fresh evaluation regardless of edge dedup — the match
 	// is invocation-time evidence even when it equals the last emitted
-	// state, and the escalation's scan exists exactly to produce it
-	c.resolveClassifyEscalation(sid, match, bound != nil)
+	// state, and the escalation's scan exists exactly to produce it.
+	// The adapter tier's match only — a generic freetext hit is not
+	// composer knowledge (ADR-015 amendment A2: positive identification
+	// is the pinned adapter's own recognition).
+	c.resolveClassifyEscalation(sid, adapterMatch)
 
 	// edge dedup: only transitions emit — reconciliation refresh and
 	// process re-triggers are the deliberate exceptions per contract

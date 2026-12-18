@@ -104,15 +104,22 @@ export class SessionClient {
 	private live = false;
 	private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 	private helloAt = 0;
-	// at most one insert invocation is in flight — the UI serializes
-	// operator clicks, and the ordering contract lives entirely inside
-	// requestInsert: bytes flow only after the server's applied grant,
-	// on this same connection, never before.
+	// at most one insert invocation is EVER in flight. The wire protocol
+	// carries no invocation correlation — a result is attributable only
+	// because exactly one invocation is outstanding — so invocations
+	// serialize through insertTail: a second request queues behind the
+	// first's settlement rather than replacing it, because a replaced
+	// invocation's grant would otherwise arrive and release the wrong
+	// payload's bytes (the association defect this queue exists to
+	// close). The ordering contract lives entirely inside the one
+	// in-flight invocation: bytes flow only after that invocation's own
+	// applied grant, on this same connection, never before.
 	private pendingInsert: {
 		payload: string;
 		resolve: (r: InsertResult) => void;
 		timer: ReturnType<typeof setTimeout>;
 	} | null = null;
+	private insertTail: Promise<unknown> = Promise.resolve();
 
 	constructor(
 		private sessionId: string,
@@ -265,14 +272,15 @@ export class SessionClient {
 	// The ordering guarantee is structural — declaration, grant, and bytes
 	// share this one ordered connection.
 	requestInsert(payload: string): Promise<InsertResult> {
-		if (this.pendingInsert) {
-			// one invocation at a time; the UI serializes clicks, so an
-			// overlap means the previous grant never arrived — settle it
-			// honestly rather than queue bytes behind an unknown context
-			clearTimeout(this.pendingInsert.timer);
-			this.pendingInsert.resolve({ outcome: 'denied', reason: 'evidence_unavailable' });
-			this.pendingInsert = null;
-		}
+		// serialize behind every prior invocation — operator-paced, so
+		// the queue is never more than a click or two deep, and each
+		// invocation's own timeout starts only when it actually fires
+		const run = this.insertTail.then(() => this.invokeInsert(payload));
+		this.insertTail = run.catch(() => {});
+		return run;
+	}
+
+	private invokeInsert(payload: string): Promise<InsertResult> {
 		if (this.ws?.readyState !== WebSocket.OPEN) {
 			return Promise.resolve({ outcome: 'denied', reason: 'evidence_unavailable' });
 		}

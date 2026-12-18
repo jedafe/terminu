@@ -138,7 +138,12 @@ func (c *Control) onClassifyEvidence(f *hcontrol.ClassifyEvidence) {
 // evaluation for a session with an escalating classification settles it.
 // The match is invocation-time evidence — a fresh snapshot at the
 // current frontier, evaluated now — whatever gate reason authorized it.
-func (c *Control) resolveClassifyEscalation(sid string, match *adapter.StateMatch, adapterBound bool) {
+// The match parameter is the ADAPTER TIER's result exclusively: the
+// generic fallthrough never crosses this boundary, because a generic
+// freetext match is not composer knowledge — the class asserts a
+// recognized agent's composer, and only the curated adapter's own
+// detection carries that recognition (ADR-015 amendment A2).
+func (c *Control) resolveClassifyEscalation(sid string, match *adapter.StateMatch) {
 	c.cls.mu.Lock()
 	var ops []string
 	for id, p := range c.cls.pendings {
@@ -150,11 +155,7 @@ func (c *Control) resolveClassifyEscalation(sid string, match *adapter.StateMatc
 	if len(ops) == 0 {
 		return
 	}
-	// adapter-bound only: a generic freetext match is not composer
-	// knowledge — the class asserts a recognized agent's composer, and
-	// only the curated adapter's own detection carries that recognition
-	composer := adapterBound &&
-		match != nil &&
+	composer := match != nil &&
 		match.State == domain.StateWaitingForInput &&
 		match.Prompt != nil &&
 		match.Prompt.Kind == domain.WaitFreetext &&

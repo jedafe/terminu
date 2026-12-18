@@ -302,6 +302,10 @@ describe('SessionClient insert-no-enter dance', () => {
 	beforeEach(install);
 	afterEach(restore);
 
+	// the invocation queue fires through a promise chain — tests flush
+	// microtasks to observe wire state causally
+	const flush = () => new Promise((r) => setTimeout(r, 0));
+
 	function openClient() {
 		const got: { payload: Uint8Array; live: boolean }[] = [];
 		const c = client(got);
@@ -317,6 +321,7 @@ describe('SessionClient insert-no-enter dance', () => {
 	it('sends the declaration first and bytes only after the applied grant', async () => {
 		const { c, ws } = openClient();
 		const pending = c.requestInsert('git status');
+		await flush();
 		// after the attach frame, exactly one more: the JSON declaration
 		// carrying the payload
 		expect(ws.sent.length).toBe(2);
@@ -337,6 +342,7 @@ describe('SessionClient insert-no-enter dance', () => {
 	it('a denial delivers no bytes', async () => {
 		const { c, ws } = openClient();
 		const pending = c.requestInsert('echo never');
+		await flush();
 		ws.ctl({ type: 'insert_result', outcome: 'denied', reason: 'foreground_not_shell' });
 		const r = await pending;
 		expect(r.outcome).toBe('denied');
@@ -349,6 +355,7 @@ describe('SessionClient insert-no-enter dance', () => {
 	it('a dead socket settles the invocation instead of hanging it', async () => {
 		const { c, ws } = openClient();
 		const pending = c.requestInsert('echo x');
+		await flush();
 		ws.onclose!();
 		const r = await pending;
 		expect(r.outcome).toBe('denied');
@@ -358,12 +365,74 @@ describe('SessionClient insert-no-enter dance', () => {
 	it('a late or unsolicited result settles nothing twice', async () => {
 		const { c, ws } = openClient();
 		const pending = c.requestInsert('echo x');
+		await flush();
 		ws.ctl({ type: 'insert_result', outcome: 'applied', context: 'canonical_input' });
 		await pending;
 		const sentAfterGrant = ws.sent.length;
 		// a duplicate result arriving late must not re-send the payload
 		ws.ctl({ type: 'insert_result', outcome: 'applied', context: 'canonical_input' });
 		expect(ws.sent.length).toBe(sentAfterGrant);
+		c.detach();
+	});
+
+	// the association invariant: the wire protocol carries no invocation
+	// correlation, so a result is attributable only because exactly one
+	// invocation is ever outstanding. A second request must queue behind
+	// the first's settlement — never replace it — because the replaced
+	// invocation's grant would otherwise arrive and release the wrong
+	// payload's bytes.
+	it('a second invocation queues — the first grant never releases the second payload', async () => {
+		const { c, ws } = openClient();
+		const first = c.requestInsert('first-payload');
+		await flush();
+		expect(ws.sent.length).toBe(2); // attach + first declaration
+		const second = c.requestInsert('second-payload');
+		await flush();
+		// the second invocation has NOT fired — the queue holds it
+		expect(ws.sent.length).toBe(2);
+
+		// the first invocation's grant arrives: it settles the first only
+		ws.ctl({ type: 'insert_result', outcome: 'applied', context: 'canonical_input' });
+		const r1 = await first;
+		expect(r1.outcome).toBe('applied');
+		// exactly the first payload's bytes flowed — nothing of the second
+		expect(ws.sent.length).toBe(3);
+		expect(new TextDecoder().decode(ws.sent[2] as Uint8Array)).toBe('first-payload');
+
+		// only now does the second declaration reach the wire
+		await flush();
+		expect(ws.sent.length).toBe(4);
+		const decl2 = JSON.parse(ws.sent[3] as string);
+		expect(decl2).toEqual({ type: 'insert_text', payload: 'second-payload' });
+
+		// and its bytes wait for its own grant
+		ws.ctl({ type: 'insert_result', outcome: 'applied', context: 'shell_line_editing' });
+		const r2 = await second;
+		expect(r2.outcome).toBe('applied');
+		expect(ws.sent.length).toBe(5);
+		expect(new TextDecoder().decode(ws.sent[4] as Uint8Array)).toBe('second-payload');
+		c.detach();
+	});
+
+	it('a denied first invocation still lets the queued second fire on its own evidence', async () => {
+		const { c, ws } = openClient();
+		const first = c.requestInsert('first-payload');
+		await flush();
+		const second = c.requestInsert('second-payload');
+		await flush();
+		ws.ctl({ type: 'insert_result', outcome: 'denied', reason: 'alt_screen_active' });
+		const r1 = await first;
+		expect(r1.outcome).toBe('denied');
+		// no bytes for the first — and the second now fires independently
+		expect(ws.sent.length).toBe(2);
+		await flush();
+		expect(ws.sent.length).toBe(3);
+		const decl2 = JSON.parse(ws.sent[2] as string);
+		expect(decl2).toEqual({ type: 'insert_text', payload: 'second-payload' });
+		ws.ctl({ type: 'insert_result', outcome: 'denied', reason: 'hidden_input' });
+		const r2 = await second;
+		expect(r2.outcome).toBe('denied');
+		expect(r2.reason).toBe('hidden_input');
 		c.detach();
 	});
 });
