@@ -1154,14 +1154,14 @@
 	}
 
 	// Raw input path — no focus steal (the InputLine owns the keyboard).
-	export function send(seq: string) {
-		client?.send(seq);
+	export function send(seq: string): boolean {
+		return client?.send(seq) ?? false;
 	}
 
 	// The right panel answers through the pane's connection — the
 	// declaration and the bytes must travel in order on one wire.
-	export function promptAnswer(kind: string, label: string, mode: 'send' | 'insert') {
-		client?.promptAnswer(kind, label, mode);
+	export function promptAnswer(kind: string, label: string, mode: 'send' | 'insert'): boolean {
+		return client?.promptAnswer(kind, label, mode) ?? false;
 	}
 
 	// insertText carries one insert-no-enter invocation through the
@@ -1299,22 +1299,28 @@
 	// ("Allow" everywhere), and an arm must never survive into a prompt
 	// the operator hadn't seen yet when they first tapped.
 	let armedKey = $state('');
-	function armKey(o: PromptOption): string {
-		return (prompt?.title ?? '') + '\u001f' + o.label;
-	}
+	let armedPrompt: PromptFrame | null = null;
 	let armedTimer: ReturnType<typeof setTimeout> | null = null;
 	function arm(o: PromptOption): boolean {
-		const k = armKey(o);
-		if (armedKey === k) {
+		if (armedPrompt === prompt && armedKey === o.label) {
 			armedKey = '';
+			armedPrompt = null;
 			if (armedTimer) clearTimeout(armedTimer);
 			return true; // second tap — commit
 		}
-		armedKey = k;
+		armedKey = o.label;
+		armedPrompt = prompt;
 		if (armedTimer) clearTimeout(armedTimer);
-		armedTimer = setTimeout(() => (armedKey = ''), 3000);
+		armedTimer = setTimeout(() => {
+			armedKey = '';
+			armedPrompt = null;
+		}, 3000);
 		toast('tap again to confirm');
 		return false;
+	}
+
+	function isArmed(o: PromptOption): boolean {
+		return armedPrompt === prompt && armedKey === o.label;
 	}
 
 	function answerPrompt(o: PromptOption) {
@@ -1327,8 +1333,12 @@
 		if (prompt?.kind === 'permission' && !arm(o)) return;
 		// Declare before bytes — the catalog ordering contract; both share
 		// this connection, so the audit evidence lands first by construction.
-		client?.promptAnswer(prompt?.kind ?? '', o.label, mode);
-		send(bytes);
+		// A closed/reconnecting socket is not a degraded send: the answer
+		// went nowhere, the card stays up, and the wording says so.
+		if (!client || !client.promptAnswer(prompt?.kind ?? '', o.label, mode) || !send(bytes)) {
+			toast('answer not delivered — terminal connection is down');
+			return;
+		}
 		dismissPrompt();
 		if (mode === 'insert' && !promptOptionDefersCommit(o)) {
 			toast('immediate answer sent');
@@ -1426,7 +1436,7 @@
 						<button
 							class="popt"
 							class:def={o.default}
-							class:armed={armedKey !== '' && armedKey === armKey(o)}
+							class:armed={isArmed(o)}
 							disabled={!o.input}
 							title={o.input
 								? o.hint
@@ -1437,7 +1447,7 @@
 									: 'no verified input sequence for this prompt'}
 							onclick={() => answerPrompt(o)}
 						>
-							{o.label}{#if o.hint}<kbd class="phint">{o.hint}</kbd>{/if}{#if armedKey !== '' && armedKey === armKey(o)}<span class="armtag">sure?</span>{/if}
+							{o.label}{#if o.hint}<kbd class="phint">{o.hint}</kbd>{/if}{#if isArmed(o)}<span class="armtag">sure?</span>{/if}
 						</button>
 					{/each}
 				</div>

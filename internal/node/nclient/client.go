@@ -161,11 +161,12 @@ func (e *EnrollError) Error() string {
 
 // Channel is one live machine connection.
 type Channel struct {
-	WS         *websocket.Conn
-	ConnID     string
-	Nonce      string
-	Build      BuildFacts
-	keyVersion int
+	WS               *websocket.Conn
+	ConnID           string
+	Nonce            string
+	Build            BuildFacts
+	SelectedProtocol int
+	keyVersion       int
 	// ReadyKeyVersion is central's current-version report from the ready
 	// frame — the rotation state machine's promotion-confirmation evidence
 	ReadyKeyVersion int
@@ -297,7 +298,11 @@ func (ch *Channel) handshake(ctx context.Context, timeout time.Duration) error {
 		}
 		return fmt.Errorf("expected ready, got %T", frame)
 	}
+	if ready.SelectedProtocol != overlap {
+		return fmt.Errorf("central selected protocol %d, want maximum overlap %d", ready.SelectedProtocol, overlap)
+	}
 	ch.ReadyKeyVersion = ready.KeyVersion
+	ch.SelectedProtocol = ready.SelectedProtocol
 	return nil
 }
 

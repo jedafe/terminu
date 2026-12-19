@@ -54,8 +54,12 @@ type Manager struct {
 
 	// pins tracks adapter pin status per tool — declared constraints
 	// synced at boot, seen versions probed lazily on first bind.
-	pins     *pinStore
-	procPins *procPinStore
+	pins       *pinStore
+	procPins   *procPinStore
+	targetPins *targetPinStore
+
+	targetPinSem     chan struct{}
+	targetPinSemOnce sync.Once
 
 	// br is the execution broker for daemon-originated probes (pin
 	// probes, remote ps scrapes) — wired by SetBroker. scrape is the
@@ -111,6 +115,7 @@ func NewManager(cfg *config.Config, q *gen.Queries, bus *EventBus) *Manager {
 	m := &Manager{cfg: cfg, q: q, live: map[string]*ptySession{}, events: bus}
 	m.pins = newPinStore(q)
 	m.procPins = newProcPinStore()
+	m.targetPins = newTargetPinStore()
 	m.scrape = newScraper(m)
 	m.reg = newRegistry(m)
 	m.env = shellenv.Materialize(cfg.DataDir)
@@ -508,6 +513,21 @@ func (m *Manager) Attach(id string) (*ptySession, error) {
 		return nil, ErrNotFound
 	}
 	return s, nil
+}
+
+// processEvidenceEdges admits one scrape-published binding edge into the
+// authorized detection pipeline. The scrape is the expensive remote probe;
+// this fanout only wakes sessions whose cached foreground truth changed,
+// so a waiting prompt emitted before the next scrape is not stranded until
+// unrelated output arrives.
+func (m *Manager) processEvidenceEdges(sessionIDs []string) {
+	for _, id := range sessionIDs {
+		s, err := m.Attach(id)
+		if err != nil || s.gt == nil {
+			continue
+		}
+		s.gt.RequestProcessEvidence()
+	}
 }
 
 // ForegroundProcess resolves a live session's foreground process —
@@ -917,7 +937,7 @@ func (m *Manager) SetBroker(br *broker.Broker) {
 			}
 			ver := ""
 			err := br.Execute(context.Background(), op, func() error {
-				ver = probeVersionArgvPattern(probeArgv, pattern)
+				ver = probeVersionArgvPattern(probeArgv, pattern, m.cfg.PinProbeOutputMaxKB*1024)
 				if ver == "" {
 					return errPinNoVersion
 				}
@@ -1002,7 +1022,7 @@ func (m *Manager) Agents() []AgentView {
 			Tool: tool, State: u.State, Since: u.At,
 		}
 		if tool != "" {
-			v.PinStatus = m.pins.Status(tool)
+			v.PinStatus = m.reg.targetPinStatus(s.rec.ID)
 		}
 		if u.Match != nil {
 			v.Kind, v.Confidence, v.Prompt = u.Match.Kind, u.Match.Confidence, u.Match.Prompt

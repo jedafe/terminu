@@ -20,6 +20,12 @@ import (
 	"syscall"
 )
 
+// currentBinaryPath is a test seam. Production must measure the running
+// binary itself; inside `go test` os.Args[0] is the generated test harness,
+// which would run the test suite recursively rather than the package's
+// build-facts verb.
+var currentBinaryPath = func() string { return os.Args[0] }
+
 // runUpgrade performs the manual upgrade: verify, gate, install, restart.
 //
 //	terminu-node upgrade <artifact-file> [--digest sha256] [--allow-unmanaged-incompatible]
@@ -80,7 +86,7 @@ func runUpgrade(args []string) error {
 		}
 		return fmt.Errorf("artifact cannot report build facts — not a terminu-node binary: %w", err)
 	}
-	current, err := probeBuildFacts(os.Args[0])
+	current, err := probeBuildFacts(currentBinaryPath())
 	if err == nil {
 		breaking := facts.HostProtocol.Max < current.HostProtocol.Min || facts.HostProtocol.Min > current.HostProtocol.Max
 		if breaking && hostGenerationEvidence() && !allowIncompatible {

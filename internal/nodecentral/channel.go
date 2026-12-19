@@ -57,11 +57,12 @@ type channel struct {
 	nodeID string
 
 	// handshake-established identity
-	connID     string
-	instance   string
-	bootID     string
-	keyVersion int
-	buildVer   string
+	connID           string
+	instance         string
+	bootID           string
+	keyVersion       int
+	buildVer         string
+	selectedProtocol int
 
 	activatedAt time.Time
 
@@ -389,6 +390,7 @@ func (ch *channel) handshake(ctx context.Context) error {
 	ch.mu.Lock()
 	ch.phase = "awaiting_inventory"
 	ch.activatedAt = m.now()
+	ch.selectedProtocol = overlap
 	ch.mu.Unlock()
 
 	return ch.writeControl(ctx, &ncontrol.Ready{

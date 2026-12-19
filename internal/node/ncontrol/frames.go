@@ -6,12 +6,16 @@
 package ncontrol
 
 // ProtoMin/ProtoMax bound the control protocol range this implementation
-// speaks; the host protocol range is negotiated independently.
+// speaks; the host protocol range is negotiated independently. v1 is the
+// Phase-07 machine protocol. v2 is additive: it carries the insert-no-enter
+// classify round trip. Keeping the floor at 1 lets mixed generations share
+// the original substrate; feature frames must be gated on the selected
+// protocol rather than sent merely because the peer connected.
 const (
 	ProtoMin     = 1
-	ProtoMax     = 1
+	ProtoMax     = 2
 	HostProtoMin = 1
-	HostProtoMax = 1
+	HostProtoMax = 2
 )
 
 // Control type vocabulary — the registered catalog names exactly.

@@ -33,6 +33,18 @@ func promptActionFixture(t *testing.T, actions string) (*Server, *gen.Queries, f
 	return s, q, func() { _ = d.Close() }
 }
 
+func promptTruthForLabel(tool, kind, label string) func(string) (promptAuditTruth, bool) {
+	return func(string) (promptAuditTruth, bool) {
+		return promptAuditTruth{tool: tool, match: &adapter.StateMatch{
+			Kind: domain.WaitKind(kind),
+			Prompt: &adapter.Prompt{
+				Kind:    domain.WaitKind(kind),
+				Options: []adapter.PromptOption{{Label: label, Input: "1\r"}},
+			},
+		}}, true
+	}
+}
+
 func promptAnswerRows(t *testing.T, q *gen.Queries) []string {
 	t.Helper()
 	rows, err := q.ListAudit(context.Background(), 100)
@@ -52,6 +64,7 @@ func TestPromptAnswerAuditWrittenWhenOptedIn(t *testing.T) {
 	s, q, cleanup := promptActionFixture(t, "on")
 	defer cleanup()
 	actor := &auth.Principal{Username: "operator", Role: "operator", UserID: 1}
+	s.promptTruthHook = promptTruthForLabel("devin", "option", "2. token")
 	s.auditPromptAnswer(context.Background(), actor, "sess-1", ctl{Kind: "option", Label: "2. token", Mode: "insert"})
 	rows := promptAnswerRows(t, q)
 	if len(rows) != 1 {
@@ -62,12 +75,12 @@ func TestPromptAnswerAuditWrittenWhenOptedIn(t *testing.T) {
 	if !strings.HasPrefix(row, "operator|sess-1|") || !strings.HasSuffix(row, "|invoked") {
 		t.Fatalf("row shape: %q", row)
 	}
-	// argv is the canonical JSON array [kind, label, mode]
+	// argv is the canonical JSON array [tool, kind, label, mode]
 	jsonPart := row[len("operator|sess-1|") : len(row)-len("|invoked")]
 	if err := json.Unmarshal([]byte(jsonPart), &argv); err != nil {
 		t.Fatalf("argv not canonical JSON: %q", jsonPart)
 	}
-	if len(argv) != 3 || argv[0] != "option" || argv[1] != "2. token" || argv[2] != "insert" {
+	if len(argv) != 4 || argv[0] != "devin" || argv[1] != "option" || argv[2] != "2. token" || argv[3] != "insert" {
 		t.Fatalf("argv = %v", argv)
 	}
 }
@@ -92,6 +105,7 @@ func TestPromptAnswerMalformedEvidenceWritesNothing(t *testing.T) {
 	s, q, cleanup := promptActionFixture(t, "on")
 	defer cleanup()
 	actor := &auth.Principal{Username: "operator", Role: "operator", UserID: 1}
+	s.promptTruthHook = promptTruthForLabel("devin", "option", "1. yes")
 	for _, m := range []ctl{
 		{Kind: "", Label: "1. yes", Mode: "send"},     // missing kind
 		{Kind: "option", Label: "", Mode: "send"},     // missing label
@@ -110,6 +124,7 @@ func TestPromptAnswerLabelBounded(t *testing.T) {
 	defer cleanup()
 	actor := &auth.Principal{Username: "operator", Role: "operator", UserID: 1}
 	long := strings.Repeat("x", 400)
+	s.promptTruthHook = promptTruthForLabel("devin", "option", long)
 	s.auditPromptAnswer(context.Background(), actor, "sess-1", ctl{Kind: "option", Label: long, Mode: "send"})
 	rows := promptAnswerRows(t, q)
 	if len(rows) != 1 {
@@ -120,8 +135,8 @@ func TestPromptAnswerLabelBounded(t *testing.T) {
 	if err := json.Unmarshal([]byte(jsonPart), &argv); err != nil {
 		t.Fatalf("argv: %v", err)
 	}
-	if len(argv[1]) != 200 {
-		t.Fatalf("label len = %d, want bounded 200", len(argv[1]))
+	if len(argv[2]) != 200 {
+		t.Fatalf("label len = %d, want bounded 200", len(argv[2]))
 	}
 }
 
@@ -165,5 +180,43 @@ func TestNodeActuationPolicy(t *testing.T) {
 	}
 	if out.Prompt.Options[0].Hint != "1" {
 		t.Fatal("hints survive the strip — they are display text")
+	}
+}
+
+// Client declarations that disagree with the server's live prompt
+// projection write nothing — an attacker-controlled evidence row is worse
+// than an absent one. Tool identity is likewise never client-shaped.
+func TestPromptAnswerUncorroboratedEvidenceWritesNothing(t *testing.T) {
+	s, q, cleanup := promptActionFixture(t, "on")
+	defer cleanup()
+	actor := &auth.Principal{Username: "operator", Role: "operator", UserID: 1}
+	s.promptTruthHook = promptTruthForLabel("devin", "option", "1. yes")
+	for _, m := range []ctl{
+		{Kind: "option", Label: "2. no", Mode: "send"},      // label absent from server truth
+		{Kind: "confirm", Label: "1. yes", Mode: "send"},    // wrong structural kind
+		{Kind: "freetext", Label: "1. yes", Mode: "insert"}, // closed-vocabulary violation
+	} {
+		s.auditPromptAnswer(context.Background(), actor, "sess-1", m)
+	}
+	if rows := promptAnswerRows(t, q); len(rows) != 0 {
+		t.Fatalf("uncorroborated evidence wrote rows: %v", rows)
+	}
+}
+
+func TestPromptAnswerRequiresActuatableServerOption(t *testing.T) {
+	s, q, cleanup := promptActionFixture(t, "on")
+	defer cleanup()
+	actor := &auth.Principal{Username: "operator", Role: "operator", UserID: 1}
+	s.promptTruthHook = func(string) (promptAuditTruth, bool) {
+		return promptAuditTruth{tool: "devin", match: &adapter.StateMatch{
+			Kind: domain.WaitOption,
+			Prompt: &adapter.Prompt{Kind: domain.WaitOption, Options: []adapter.PromptOption{
+				{Label: "display only"}, // no machine input — stripped/informational only
+			}},
+		}}, true
+	}
+	s.auditPromptAnswer(context.Background(), actor, "sess-1", ctl{Kind: "option", Label: "display only", Mode: "send"})
+	if rows := promptAnswerRows(t, q); len(rows) != 0 {
+		t.Fatalf("display-only option wrote audit rows: %v", rows)
 	}
 }

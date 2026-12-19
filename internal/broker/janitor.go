@@ -1,9 +1,10 @@
 // Ref: .teos/sections/09-security-execution-broker.md — the retention
-// carve-out. High-frequency daemon-probe audit rows (the ssh.ps_scrape
-// class) are the one retention-managed class: their forensic content is
-// byte-identical every time, so deletion loses nothing reconstructible.
-// Everything else is untouchable — operator actions, errors, and the
-// prune evidence rows themselves. Every pruning writes its own audit
+// carve-out. High-frequency daemon-probe audit rows (ssh.ps_scrape and
+// ssh.pin_identity_scrape) are the retention-managed classes: their forensic
+// content is structured probe argv with no output, so deletion loses
+// nothing that cannot be reconstructed from the registered evidence
+// shape. Everything else is untouchable — operator actions, errors, and
+// the prune evidence rows themselves. Every pruning writes its own audit
 // row with cutoff and count, so the log always shows what retention did.
 package broker
 

@@ -4,7 +4,9 @@ package session
 
 import (
 	"context"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
@@ -14,6 +16,53 @@ import (
 	"github.com/jedafe/terminu/internal/db/gen"
 	"github.com/jedafe/terminu/internal/domain"
 )
+
+// buildPinProbeFakeDevin compiles the target-correct pin fixture: one
+// compiled executable whose live mode renders the real v3000 menu shape
+// and idles, and whose --version mode blocks until the test releases it.
+// A symlinked shell cannot test this path anymore — the security gate now
+// measures /proc/<pid>/exe itself, which resolves through the symlink to
+// the real shell binary. The fixture must therefore be the executable the
+// kernel reports, exactly like the production truth it exercises.
+func buildPinProbeFakeDevin(t *testing.T, releasePath string) string {
+	t.Helper()
+	tmp := t.TempDir()
+	src := fmt.Sprintf(`package main
+
+import (
+	"fmt"
+	"os"
+	"time"
+)
+
+func main() {
+	if len(os.Args) > 1 && os.Args[1] == "--version" {
+		for {
+			if _, err := os.Stat(%q); err == nil {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		fmt.Println("devin 3000.16.16")
+		return
+	}
+	fmt.Print("How would you like to log in?\r\n\r\n ❭ 1 Log in with browser\r\n   2 Paste a token manually\r\n   3 Enterprise login\r\n\r\n ↑↓ select · ↵ confirm · esc cancel\r\n")
+	for {
+		time.Sleep(time.Hour)
+	}
+}
+`, releasePath)
+	srcPath := filepath.Join(tmp, "main.go")
+	if err := os.WriteFile(srcPath, []byte(src), 0o644); err != nil {
+		t.Fatalf("write fake devin: %v", err)
+	}
+	exePath := filepath.Join(tmp, "devin")
+	cmd := exec.Command("go", "build", "-o", exePath, srcPath)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("compile fake devin: %v — %s", err, out)
+	}
+	return exePath
+}
 
 // ADR-014 regression: a prompt scanned BEFORE the pin probe completes is
 // emitted stripped, but eligibility is per-frame — when proof lands, the
@@ -31,30 +80,14 @@ func TestPinUpgradeEnrichesDisplayedPrompt(t *testing.T) {
 	}
 	defer func() { _ = d.Close() }()
 
-	// devin-named bash: the binder keys on the foreground process name,
-	// and basename-of-argv0 is what /proc truth reports.
-	bin := t.TempDir()
-	devinSh := filepath.Join(bin, "devin")
-	if err := os.Symlink("/bin/bash", devinSh); err != nil {
-		t.Fatalf("symlink: %v", err)
-	}
+	releasePath := filepath.Join(t.TempDir(), "release")
+	devinSh := buildPinProbeFakeDevin(t, releasePath)
 
 	m := NewManager(&config.Config{
 		DataDir: t.TempDir(), LocalTargetMode: "container", PromptActions: "on",
 		SessionBufferKB: 64, QuiescenceMS: 80, ScanBottomRows: 12, MaxSessions: 5,
 	}, gen.New(d), NewEventBus())
 	defer m.CloseAll()
-
-	// The probe blocks on a test-controlled gate: scan 1 runs with the
-	// probe in flight (status unknown), and proof lands only when the
-	// test releases it — the real async completion timing.
-	release := make(chan struct{})
-	m.pins.mu.Lock()
-	m.pins.execute = func(tool string) string {
-		<-release
-		return "3000.16.16"
-	}
-	m.pins.mu.Unlock()
 
 	rec, err := m.Spawn(ctx, domain.SpawnRequest{
 		Target: "local", Shell: devinSh, Name: "t", Cols: 80, Rows: 24,
@@ -69,14 +102,6 @@ func TestPinUpgradeEnrichesDisplayedPrompt(t *testing.T) {
 	}
 	feed, unsub := sess.SubscribeState()
 	defer unsub()
-
-	// The real v3000 menu grammar: interrogative title, bare-number rows
-	// with the ❭ selection marker, keybinding footer — then read blocks,
-	// quiescing the session exactly as a waiting CLI does.
-	menu := "printf 'How would you like to log in?\\n\\n ❭ 1 Log in with browser\\n   2 Paste a token manually\\n   3 Enterprise login\\n\\n ↑↓ select · ↵ confirm · esc cancel\\n'; read x\n"
-	if err := sess.Write([]byte(menu)); err != nil {
-		t.Fatalf("write: %v", err)
-	}
 
 	inputsOf := func(u StateUpdate) []string {
 		if u.Match == nil || u.Match.Prompt == nil {
@@ -125,7 +150,9 @@ func TestPinUpgradeEnrichesDisplayedPrompt(t *testing.T) {
 	// Proof lands — the probe goroutine completes. NOTHING else happens:
 	// no output, no input, no scans. Propagation must arrive purely
 	// through the pin-edge re-emission, because a waiting menu is idle.
-	close(release)
+	if err := os.WriteFile(releasePath, []byte("go"), 0o600); err != nil {
+		t.Fatalf("release pin probe: %v", err)
+	}
 
 	deadline2 := time.After(8 * time.Second)
 	for {
@@ -172,11 +199,8 @@ func TestPinUpgradeFansOutToSiblingSessions(t *testing.T) {
 	}
 	defer func() { _ = d.Close() }()
 
-	bin := t.TempDir()
-	devinSh := filepath.Join(bin, "devin")
-	if err := os.Symlink("/bin/bash", devinSh); err != nil {
-		t.Fatalf("symlink: %v", err)
-	}
+	releasePath := filepath.Join(t.TempDir(), "release")
+	devinSh := buildPinProbeFakeDevin(t, releasePath)
 
 	m := NewManager(&config.Config{
 		DataDir: t.TempDir(), LocalTargetMode: "container", PromptActions: "on",
@@ -184,15 +208,6 @@ func TestPinUpgradeFansOutToSiblingSessions(t *testing.T) {
 	}, gen.New(d), NewEventBus())
 	defer m.CloseAll()
 
-	release := make(chan struct{})
-	m.pins.mu.Lock()
-	m.pins.execute = func(tool string) string {
-		<-release
-		return "3000.16.16"
-	}
-	m.pins.mu.Unlock()
-
-	menu := "printf 'How would you like to log in?\\n\\n ❭ 1 Log in with browser\\n   2 Paste a token manually\\n   3 Enterprise login\\n\\n ↑↓ select · ↵ confirm · esc cancel\\n'; read x\n"
 	type sessFeed struct {
 		id   string
 		feed <-chan StateUpdate
@@ -213,9 +228,6 @@ func TestPinUpgradeFansOutToSiblingSessions(t *testing.T) {
 		feed, unsub := sess.SubscribeState()
 		defer unsub()
 		feeds = append(feeds, sessFeed{id: rec.ID, feed: feed})
-		if err := sess.Write([]byte(menu)); err != nil {
-			t.Fatalf("write %d: %v", i, err)
-		}
 	}
 
 	hasInput := func(u StateUpdate) bool {
@@ -253,7 +265,9 @@ func TestPinUpgradeFansOutToSiblingSessions(t *testing.T) {
 	for _, f := range feeds {
 		drainFeed(f.feed)
 	}
-	close(release)
+	if err := os.WriteFile(releasePath, []byte("go"), 0o600); err != nil {
+		t.Fatalf("release pin probe: %v", err)
+	}
 
 	// BOTH sessions must enrich — the sibling is the regression.
 	for i, f := range feeds {

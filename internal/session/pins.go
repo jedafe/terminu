@@ -6,6 +6,7 @@ package session
 
 import (
 	"context"
+	"io"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -180,28 +181,60 @@ func probeVersionExe(exe, arg string) string {
 }
 
 func probeVersionArgv(argv []string) string {
-	return probeVersionArgvPattern(argv, "")
+	return probeVersionArgvPattern(argv, "", 64*1024)
+}
+
+// probeChildEnv is the strict probe-child environment. argv[0] is always
+// already resolved/absolute in production, so PATH is deliberately absent:
+// version probes must not inherit daemon service secrets or accidentally
+// resolve helper programs through a daemon-specific search path. HOME,
+// USER, and LANG survive because some CLIs require basic user locale/home
+// truth to print their version at all — the same boundary the node-side
+// licensed probe uses.
+func probeChildEnv() []string {
+	env := make([]string, 0, 3)
+	for _, e := range os.Environ() {
+		if strings.HasPrefix(e, "HOME=") || strings.HasPrefix(e, "USER=") || strings.HasPrefix(e, "LANG=") {
+			env = append(env, e)
+		}
+	}
+	return env
 }
 
 // probeVersionArgvPattern is probeVersionArgv with adapter-declared
 // extraction — the pattern is authoritative when present, noise-rejecting
-// exactly as the node and SSH measurements are.
-func probeVersionArgvPattern(argv []string, pattern string) string {
+// exactly as the node and SSH measurements are. Output is byte-capped:
+// a broken or hostile --version implementation is a failed probe, never
+// an unbounded memory consumer in the daemon.
+func probeVersionArgvPattern(argv []string, pattern string, maxBytes int) string {
 	if len(argv) == 0 {
 		return ""
 	}
+	if maxBytes <= 0 {
+		maxBytes = 64 * 1024
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), pinProbeTimeout)
 	defer cancel()
-	env := make([]string, 0, len(os.Environ()))
-	for _, e := range os.Environ() {
-		if strings.HasPrefix(e, "TU_") {
-			continue
-		}
-		env = append(env, e)
-	}
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
-	cmd.Env = env
-	out, _ := cmd.CombinedOutput() // several CLIs print versions on stderr
+	cmd.Env = probeChildEnv()
+	pr, pw := io.Pipe()
+	cmd.Stdout = pw
+	cmd.Stderr = pw // several CLIs print versions on stderr
+	if err := cmd.Start(); err != nil {
+		_ = pr.Close()
+		_ = pw.Close()
+		return ""
+	}
+	go func() {
+		_ = cmd.Wait()
+		_ = pw.Close()
+	}()
+	out, _ := io.ReadAll(io.LimitReader(pr, int64(maxBytes)+1))
+	cancel() // a cap overflow or a completed read both end the measurement window
+	_ = pr.Close()
+	if len(out) > maxBytes {
+		return ""
+	}
 	return adapter.ExtractVersion(string(out), pattern)
 }
 

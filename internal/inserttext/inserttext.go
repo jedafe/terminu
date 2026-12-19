@@ -54,6 +54,8 @@ const (
 	DenyForegroundNotShell  Denial = "foreground_not_shell"
 	DenyImmediateKey        Denial = "immediate_key_context"
 	DenyEvidenceUnavailable Denial = "evidence_unavailable"
+	DenyClassificationBusy  Denial = "classification_busy"
+	DenyComposerOptInOff    Denial = "composer_opt_in_off"
 	DenyPayloadEmpty        Denial = "payload_empty"
 	DenyPayloadTooLarge     Denial = "payload_too_large"
 	DenyPayloadControlBytes Denial = "payload_control_bytes"
@@ -64,6 +66,37 @@ const (
 	// reconciliation or adoption in flight).
 	DenyUnknownSession Denial = "unknown_session"
 )
+
+// ValidClass reports whether class is in the closed positive-evidence
+// vocabulary. Wire answers and internal classification results both pass
+// this check before audit/grant: an unknown positive is evidence failure,
+// never something an audit row can truthfully carry.
+func ValidClass(class Class) bool {
+	switch class {
+	case ClassCanonicalInput, ClassShellLineEditing, ClassAgentComposer:
+		return true
+	default:
+		return false
+	}
+}
+
+// ValidDenial reports whether denial is in the catalogued closed refusal
+// vocabulary. The set deliberately includes server-side and client-facing
+// payload/admission reasons even though a node classifier never originates
+// them: machine-wire validation accepts the shared registered vocabulary
+// and rejects everything outside it as evidence_unavailable.
+func ValidDenial(denial Denial) bool {
+	switch denial {
+	case DenyOptInOff, DenyUnsupportedTarget, DenyAltScreen, DenyHiddenInput,
+		DenyForegroundNotShell, DenyImmediateKey, DenyEvidenceUnavailable,
+		DenyClassificationBusy, DenyComposerOptInOff, DenyPayloadEmpty,
+		DenyPayloadTooLarge, DenyPayloadControlBytes, DenyPayloadInvalidUTF8,
+		DenyUnknownSession:
+		return true
+	default:
+		return false
+	}
+}
 
 // Evidence is the gathered live state of one session's input context.
 // The session package fills it from the PTY master, the foreground

@@ -11,6 +11,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/jedafe/terminu/internal/inserttext"
 	"github.com/jedafe/terminu/internal/node/ncontrol"
 )
 
@@ -41,6 +42,15 @@ func (m *Manager) ClassifySessionInput(ctx context.Context, sessionID string) (c
 	ch := m.onlineChannel(mir.NodeID)
 	if ch == nil {
 		return "", "evidence_unavailable"
+	}
+	ch.mu.Lock()
+	selectedProtocol := ch.selectedProtocol
+	ch.mu.Unlock()
+	if selectedProtocol < 2 {
+		// v1 is a complete pre-classify machine protocol. The additive v2
+		// round trip must degrade as an unsupported target rather than
+		// killing a mixed-generation peer with an unknown frame.
+		return "", "unsupported_target"
 	}
 	opID := newID("cls_")
 	answer := &classifyAnswer{ch: make(chan classifyOutcome, 1)}
@@ -82,16 +92,11 @@ func (m *Manager) ClassifySessionInput(ctx context.Context, sessionID string) (c
 
 // classifyResult resolves one pending invocation — correlation is the
 // minted op_id, and an unknown id is a late/duplicate frame, dropped.
-// The answer is wire input and validated as such: the class vocabulary
-// is the registered closed set, and anything outside it is evidence
-// absence — a positive class is never taken on trust, because the audit
-// row and the grant both carry exactly what central validated.
-var validClassifyClasses = map[string]bool{
-	"canonical_input":    true,
-	"shell_line_editing": true,
-	"agent_composer":     true,
-}
-
+// The answer is wire input and validated as such: exactly one field may
+// be present, class and denial must both come from their registered
+// closed vocabularies, and anything else is evidence absence — a positive
+// class or attacker-shaped reason is never taken on trust, because the
+// audit row and the grant both carry exactly what central validated.
 func (ch *channel) classifyResult(f *ncontrol.ClassifyResult) {
 	ch.m.clsMu.Lock()
 	answer, ok := ch.m.clsPendings[f.OpID]
@@ -100,12 +105,12 @@ func (ch *channel) classifyResult(f *ncontrol.ClassifyResult) {
 		return
 	}
 	outcome := classifyOutcome{class: f.Class, denial: f.Denial}
-	if outcome.class != "" && !validClassifyClasses[outcome.class] {
+	validClass := outcome.class != "" && inserttext.ValidClass(inserttext.Class(outcome.class))
+	validDenial := outcome.denial != "" && inserttext.ValidDenial(inserttext.Denial(outcome.denial))
+	exactlyOne := (outcome.class == "") != (outcome.denial == "")
+	if !exactlyOne || (outcome.class != "" && !validClass) || (outcome.denial != "" && !validDenial) {
 		outcome.class = ""
-		outcome.denial = "evidence_unavailable" // unregistered class — never a positive
-	}
-	if outcome.denial == "" && outcome.class == "" {
-		outcome.denial = "evidence_unavailable" // malformed answer — never a positive
+		outcome.denial = "evidence_unavailable" // malformed/unregistered wire answer — never a positive or attacker-shaped reason
 	}
 	select {
 	case answer.ch <- outcome:

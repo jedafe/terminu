@@ -1,6 +1,7 @@
 package nctrl
 
 import (
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -8,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -61,6 +63,51 @@ func writeFakeTool(t *testing.T) string {
 	return exe
 }
 
+// writeBlockingVersionTool compiles a fixture whose --version mode
+// announces that it started, blocks on a test-controlled release file,
+// and then prints a satisfying version. That controlled window lets the
+// pid-reuse regression kill the measured target while the version probe
+// is genuinely in flight rather than merely before licensing.
+func writeBlockingVersionTool(t *testing.T, startedPath, releasePath string) string {
+	t.Helper()
+	dir := t.TempDir()
+	src := fmt.Sprintf(`package main
+
+import (
+	"fmt"
+	"os"
+	"time"
+)
+
+func main() {
+	if len(os.Args) > 1 && os.Args[1] == "--version" {
+		_ = os.WriteFile(%q, []byte("started"), 0600)
+		for {
+			if _, err := os.Stat(%q); err == nil {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		fmt.Println("faketool 1.2.3")
+		return
+	}
+	for {
+		time.Sleep(time.Hour)
+	}
+}
+`, startedPath, releasePath)
+	srcPath := filepath.Join(dir, "main.go")
+	if err := os.WriteFile(srcPath, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	exe := filepath.Join(dir, "faketool-block")
+	cmd := exec.Command("go", "build", "-o", exe, srcPath)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("compile blocking fake tool: %v — %s", err, out)
+	}
+	return exe
+}
+
 // spawnFakeTool launches the fake tool as a live process — the probe
 // machinery measures a running process through its proc-exe, so the
 // harness must provide one.
@@ -70,8 +117,28 @@ func spawnFakeTool(t *testing.T, exe string) int {
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = cmd.Process.Kill() })
-	return cmd.Process.Pid
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait() // reap — a zombie would keep procfs truth alive for the wrong reason
+	})
+	pid := cmd.Process.Pid
+	// Start returns after fork, not after exec. The production probe
+	// intentionally measures /proc/<pid>/exe, so resolving it here before
+	// the child has execed would sometimes measure the test binary and
+	// correctly fail target_changed. Wait for the kernel's executable
+	// identity to become the fixture before handing the pid to the probe.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		link, err := os.Readlink("/proc/" + strconv.Itoa(pid) + "/exe")
+		if err == nil && link == exe {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("fake tool never execed fixture: proc-exe = %q err %v", link, err)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	return pid
 }
 
 // readOneScanRequest reads framed traffic off the host-end pipe until a
@@ -312,5 +379,79 @@ func TestProbeRefusesMeasurementAfterPidReuse(t *testing.T) {
 	c.probes.mu.Unlock()
 	if st != "unverified" {
 		t.Fatalf("dead target's probe status = %q, want unverified — either a wrong measurement happened or the failure was not honest", st)
+	}
+}
+
+// The licensing pre-check is not sufficient by itself: /proc/<pid>/exe
+// is re-resolved when the version child executes, and the target can die
+// inside the measurement window. This regression kills it exactly there;
+// the post-execution identity revalidation must discard the otherwise
+// successful version output rather than keying another process's measurement
+// to the dead target's identity.
+func TestProbeRevalidatesTargetIdentityAfterExecution(t *testing.T) {
+	started := filepath.Join(t.TempDir(), "probe-started")
+	release := filepath.Join(t.TempDir(), "probe-release")
+	exe := writeBlockingVersionTool(t, started, release)
+	pid := spawnFakeTool(t, exe)
+	procExe, ident, ok := resolveTargetExeIdentity(pid)
+	if !ok {
+		t.Fatal("proc-exe identity unresolvable")
+	}
+	c := &Control{
+		cfg:           probeTestCfg(),
+		log:           slog.New(slog.NewTextHandler(io.Discard, nil)),
+		det:           newDetectState(),
+		probes:        newProbeState(),
+		cls:           newClassifyState(),
+		hosts:         map[string]*hostConn{},
+		pendingSpawns: map[string]*hostConn{},
+	}
+	key := probeKey("faketool", ident)
+	c.probes.pins[key] = &probePin{
+		tool: "faketool", executable: procExe, ident: ident, pid: pid,
+		argvShape: []string{procExe, "--version"}, constraint: ">=1.0",
+		sessionID: "sess-initiator", status: "unknown", probeID: "prb_window",
+	}
+	c.probes.inFlight = 1
+
+	done := make(chan struct{})
+	go func() {
+		c.onProbePermit(&ncontrol.ProbePermit{
+			Envelope: ncontrol.Envelope{V: 1, Type: ncontrol.TProbePermit},
+			ProbeID:  "prb_window",
+		})
+		close(done)
+	}()
+	deadline := time.Now().Add(4 * time.Second)
+	for {
+		if _, err := os.Stat(started); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("version probe never started")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
+		t.Fatalf("kill measured target: %v", err)
+	}
+	if err := os.WriteFile(release, []byte("go"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+	case <-time.After(4 * time.Second):
+		t.Fatal("probe did not finish after release")
+	}
+
+	c.probes.mu.Lock()
+	st := c.probes.pins[key].status
+	failed := c.probes.pins[key].failedTransient
+	c.probes.mu.Unlock()
+	if st == "verified" {
+		t.Fatal("target death inside the measurement window still produced verified pin evidence")
+	}
+	if !failed {
+		t.Fatalf("discarded measurement was not recorded as transient failure: status=%q", st)
 	}
 }

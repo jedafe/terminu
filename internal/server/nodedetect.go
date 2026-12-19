@@ -40,6 +40,7 @@ func (s *Server) handleNodeDetection(nodeID string, det *ncontrol.Detection) {
 	// adapter contract; region is unknown remotely (the wire carries no
 	// cell positions beyond the bottom rows, and none are needed)
 	var match *adapter.StateMatch
+	promptFP := ""
 	if st != domain.StateWorking || det.Prompt != nil {
 		match = &adapter.StateMatch{
 			State:      st,
@@ -62,6 +63,10 @@ func (s *Server) handleNodeDetection(nodeID string, det *ncontrol.Detection) {
 			}
 			match.Prompt = p
 		}
+		// Fingerprint the node's unstripped semantic truth before central
+		// operator policy strips bytes for display — stripping must never
+		// erase the identity difference between two actuation shapes.
+		promptFP = adapter.SemanticFingerprint(match)
 		// ADR-014 central operator policy — the node's strip enforces
 		// target-scoped pin proof (inputs present already mean the node
 		// verified the binary against the pin), but the operator opt-in,
@@ -73,7 +78,7 @@ func (s *Server) handleNodeDetection(nodeID string, det *ncontrol.Detection) {
 		}
 	}
 
-	key := string(st) + "|" + det.Kind + "|" + det.Confidence + "|" + det.Evidence + "|" + pinStatusOf(det)
+	key := nodeDetectionKey(det, string(st), pinStatusOf(det), promptFP)
 	now := time.Now()
 	u := nodecentral.StateUpdate{State: st, Match: match, At: now}
 
@@ -126,6 +131,10 @@ func (s *Server) handleNodeDetection(nodeID string, det *ncontrol.Detection) {
 			}
 		}
 	}
+}
+
+func nodeDetectionKey(det *ncontrol.Detection, state, pinStatus, promptFP string) string {
+	return state + "|" + det.Kind + "|" + det.Confidence + "|" + det.Evidence + "|" + pinStatus + "|" + promptFP
 }
 
 func pinStatusOf(det *ncontrol.Detection) string {

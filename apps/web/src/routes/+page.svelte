@@ -704,9 +704,8 @@
 		if (!pane) return false;
 		// Audit declaration strictly before the input bytes on the same
 		// connection — the catalog ordering contract for prompt actions.
-		if (declaration) surfaces[pane.id]?.promptAnswer(declaration.kind, declaration.label, declaration.mode);
-		surfaces[pane.id]?.send(input);
-		return true;
+		if (declaration && !surfaces[pane.id]?.promptAnswer(declaration.kind, declaration.label, declaration.mode)) return false;
+		return surfaces[pane.id]?.send(input) ?? false;
 	}
 
 	// insert-no-enter invocation routed to the pane owning the session's

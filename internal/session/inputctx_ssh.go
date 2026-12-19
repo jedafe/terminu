@@ -12,9 +12,9 @@
 // Composer evidence is target-correct here exactly as everywhere else:
 // the pin constraint is a pure function of the tool version, and the
 // version observed must be the endpoint's own — so the escalation
-// probes it synchronously at invocation time (readlink the running
-// process's exe, then the licensed --version shape against exactly
-// that binary). No cache, no central-host substitution: a version
+// probes it synchronously at invocation time (the running process's
+// own proc-exe inode inside before/after endpoint identity revalidation).
+// No cache, no central-host substitution: a version
 // observed anywhere but the endpoint is no evidence at all, and a
 // failed or unparseable probe is absence, never a positive.
 package session
@@ -26,8 +26,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/jedafe/terminu/internal/auth"
-	"github.com/jedafe/terminu/internal/broker"
 	"github.com/jedafe/terminu/internal/inserttext"
 	"github.com/jedafe/terminu/internal/proc"
 )
@@ -159,25 +157,10 @@ func (s *ptySession) sshEvidence(ctx context.Context, ev *inserttext.Evidence) (
 	return fg, fgOK, true, probes
 }
 
-// probeSSH executes one brokered evidence probe — daemon-originated,
+// probeSSH executes one brokered insert-evidence probe — daemon-originated,
 // structured argv, audit row per probe exactly like the periodic scrape.
 func (m *Manager) probeSSH(ctx context.Context, conn execCapturer, profileID int64, argv []string, timeout time.Duration) ([]byte, error) {
-	probeCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	op := broker.Op{
-		Actor:  auth.SystemPrincipal,
-		Action: "ssh.insert_evidence",
-		Target: "ssh:" + strconv.FormatInt(profileID, 10),
-		Argv:   append([]string(nil), argv...),
-		Risk:   broker.RiskInformational,
-	}
-	var out []byte
-	err := m.br.Execute(probeCtx, op, func() error {
-		var cerr error
-		out, cerr = conn.ExecCapture(probeCtx, argv, psScrapeMaxBytes)
-		return cerr
-	})
-	return out, err
+	return m.probeSSHAction(ctx, conn, profileID, "ssh.insert_evidence", argv, timeout, psScrapeMaxBytes)
 }
 
 // parseSttyG decodes Linux `stty -g` output — colon-separated hex

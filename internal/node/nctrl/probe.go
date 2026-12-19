@@ -157,6 +157,13 @@ func (c *Control) onProbePermit(f *ncontrol.ProbePermit) {
 	version, outcome, errClass := "", "failed", "target_changed"
 	if _, identNow, ok := resolveTargetExeIdentity(target.pid); ok && identNow == target.ident {
 		version, outcome, errClass = c.executeProbe(argv, target.pattern)
+		// The pre-check alone cannot close the race: the target may exit
+		// and its pid may be recycled while the measurement child runs.
+		// Re-resolve after execution as well; only identity stable across
+		// the whole measurement window is evidence for this pin key.
+		if _, identAfter, ok := resolveTargetExeIdentity(target.pid); !ok || identAfter != target.ident {
+			version, outcome, errClass = "", "failed", "target_changed"
+		}
 	}
 	c.probes.mu.Lock()
 	if target.status == "unknown" {
@@ -241,7 +248,8 @@ func (c *Control) executeProbe(argv []string, pattern string) (version, outcome,
 	ctx, cancel := context.WithTimeout(context.Background(),
 		time.Duration(c.cfg.ProbeTimeoutS)*time.Second)
 	cmd := exec.CommandContext(ctx, argv[0], argv[1])
-	// scrubbed minimal environment — TU_* never enters a probe child;
+	// strict minimal environment — only basic home/user/locale truth
+	// survives; daemon service secrets never enter a probe child, and
 	// PATH is irrelevant because argv[0] is absolute
 	env := make([]string, 0, 4)
 	for _, e := range os.Environ() {
@@ -269,6 +277,9 @@ func (c *Control) executeProbe(argv []string, pattern string) (version, outcome,
 	out, _ := io.ReadAll(io.LimitReader(pr, cap+1))
 	cancel()
 	_ = pr.Close()
+	if int64(len(out)) > cap {
+		return "", "failed", "version_unparseable" // overflow is corrupt evidence, never a truncated measurement
+	}
 	if v := adapter.ExtractVersion(string(out), pattern); v != "" {
 		return v, "ok", ""
 	}

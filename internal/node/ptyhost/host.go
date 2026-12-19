@@ -269,6 +269,23 @@ func jitter(d time.Duration) time.Duration {
 	return time.Duration(float64(d) * factor)
 }
 
+// validateHostReadyProtocol enforces maximum-overlap selection without
+// confusing the host's own newest additive version with the pair's
+// negotiated version. A v2 host speaking to a v1 control must accept
+// protocol 1: that is the overlap's maximum, not a downgrade. A selection
+// below the computed overlap remains protocol drift and is fatal.
+func validateHostReadyProtocol(ready *hcontrol.HostReady) error {
+	overlap := min(ready.ControlProtoMax, hcontrol.ProtoMax)
+	floor := max(ready.ControlProtoMin, hcontrol.ProtoMin)
+	if overlap < floor {
+		return fmt.Errorf("no host protocol overlap with control")
+	}
+	if ready.Protocol != overlap {
+		return fmt.Errorf("selected protocol %d is not maximum overlap %d — downgrade or drift", ready.Protocol, overlap)
+	}
+	return nil
+}
+
 // serveOne runs one connection incarnation: dial, credential check,
 // handshake, inventory, dispatch. Any failure ends the incarnation.
 func (h *Host) serveOne() error {
@@ -313,12 +330,8 @@ func (h *Host) serveOne() error {
 	if !ok {
 		return errors.New("host_ready expected first")
 	}
-	// maximum-overlap selection, never a silent downgrade
-	if ready.Protocol < hcontrol.ProtoMin || ready.Protocol > hcontrol.ProtoMax {
-		return fmt.Errorf("selected protocol %d outside supported range — incompatible", ready.Protocol)
-	}
-	if ready.Protocol != hcontrol.ProtoMax {
-		return fmt.Errorf("selected protocol %d below maximum overlap %d — downgrade", ready.Protocol, hcontrol.ProtoMax)
+	if err := validateHostReadyProtocol(ready); err != nil {
+		return err
 	}
 	raw.SetDeadline(time.Time{})
 

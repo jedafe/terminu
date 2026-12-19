@@ -50,7 +50,13 @@ func setupTarget(t *testing.T) string {
 	upgradeTarget = func() (string, error) { return target, nil }
 	origRoot := procRoot
 	procRoot = t.TempDir() // empty — no process evidence unless planted
-	t.Cleanup(func() { upgradeTarget = orig; procRoot = origRoot })
+	// The generated test binary is not the production CLI: executing it
+	// with "build-facts" reruns the test suite recursively. Measure a
+	// fixture current binary instead; production still uses os.Args[0].
+	current := fakeArtifact(t, t.TempDir(), 1, 1)
+	origCurrent := currentBinaryPath
+	currentBinaryPath = func() string { return current }
+	t.Cleanup(func() { upgradeTarget = orig; procRoot = origRoot; currentBinaryPath = origCurrent })
 	return target
 }
 

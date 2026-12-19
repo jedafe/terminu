@@ -4,7 +4,11 @@
 // against tcgetattr on a live PTY).
 package session
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/jedafe/terminu/internal/proc"
+)
 
 func TestParseSttyG(t *testing.T) {
 	for _, tc := range []struct {
@@ -37,5 +41,45 @@ func TestParseSttyG(t *testing.T) {
 		if ic != tc.icanon || ec != tc.echo {
 			t.Errorf("%s: got icanon=%v echo=%v, want %v/%v", tc.name, ic, ec, tc.icanon, tc.echo)
 		}
+	}
+}
+
+func TestScrapeBindingEdges(t *testing.T) {
+	shell := procInfoForEdgeTest(10, "sh", "/bin/sh")
+	devin := procInfoForEdgeTest(11, "devin", "/opt/devin")
+	edges := scrapeBindingEdges(
+		map[string]proc.Info{"same": shell, "move": shell, "gone": shell},
+		map[string]proc.Info{"same": shell, "move": devin, "new": devin},
+	)
+	got := map[string]bool{}
+	for _, id := range edges {
+		got[id] = true
+	}
+	for _, want := range []string{"move", "gone", "new"} {
+		if !got[want] {
+			t.Fatalf("missing edge %s in %v", want, edges)
+		}
+	}
+	if got["same"] {
+		t.Fatalf("unchanged binding emitted as edge: %v", edges)
+	}
+}
+
+func procInfoForEdgeTest(pid int, comm, argv0 string) proc.Info {
+	return proc.Info{PID: pid, PGID: pid, Comm: comm, Argv: []string{argv0}}
+}
+
+func TestScrapePinIdentityEdges(t *testing.T) {
+	oldIDs := map[string]string{"k1": "inode1", "k2": "inode2"}
+	nextIDs := map[string]string{"k1": "inode1", "k2": "inode2b", "k3": "inode3"}
+	oldOwners := map[string]string{"k1": "s1", "k2": "s2"}
+	nextOwners := map[string]string{"k1": "s1", "k2": "s2", "k3": "s3"}
+	edges := scrapePinIdentityEdges(oldIDs, nextIDs, oldOwners, nextOwners)
+	got := map[string]bool{}
+	for _, id := range edges {
+		got[id] = true
+	}
+	if got["s1"] || !got["s2"] || !got["s3"] {
+		t.Fatalf("identity edges = %v, want s2/s3 only", edges)
 	}
 }

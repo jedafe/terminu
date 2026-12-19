@@ -84,11 +84,11 @@ func TestInputContextComposerEvidence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("spawn: %v", err)
 	}
-	t.Cleanup(func() { _ = m.Kill(context.Background(), rec.ID) })
 	s, err := m.Attach(rec.ID)
 	if err != nil {
 		t.Fatalf("attach: %v", err)
 	}
+	t.Cleanup(func() { terminateAndWait(t, m, s) })
 
 	// the chain assembles through the real pipeline: gate fires, the
 	// foreground matches the devin adapter, the binding lands — then
@@ -112,11 +112,11 @@ func TestInputContextComposerRequiresVerifiedPin(t *testing.T) {
 	if err != nil {
 		t.Fatalf("spawn: %v", err)
 	}
-	t.Cleanup(func() { _ = m.Kill(context.Background(), rec.ID) })
 	s, err := m.Attach(rec.ID)
 	if err != nil {
 		t.Fatalf("attach: %v", err)
 	}
+	t.Cleanup(func() { terminateAndWait(t, m, s) })
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		if cls, _ := s.InputContext(context.Background()); cls == inserttext.ClassAgentComposer {

@@ -27,7 +27,7 @@ func (devinAdapter) Pin() AdapterPin {
 	// the extraction pattern is pinned against the real output shape
 	// "devin 3000.17.20 (5f23852263c1)" — the token after the tool name
 	// is the version, never the commit hash's digit runs
-	return AdapterPin{Tool: "devin", Constraint: ">=3000.15 <3000.17", VerifiedAt: "2026-12-05", InputVerifiedAt: "2026-12-05",
+	return AdapterPin{Tool: "devin", Constraint: ">=3000.15 <3000.18", VerifiedAt: "2026-12-19", InputVerifiedAt: "2026-12-19",
 		VersionPattern: `devin\s+v?(\d+\.\d+\.\d+)`}
 }
 

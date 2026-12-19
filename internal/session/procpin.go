@@ -73,6 +73,16 @@ func (m *Manager) verifyProcessPin(pin adapter.AdapterPin, pid int) bool {
 	}
 	m.procPins.mu.Unlock()
 
+	// Composer evidence is invocation-time and synchronous, but it is the
+	// same target-correct probe work as prompt-actuation evidence — the
+	// catalogued cardinality bound must cover both shapes, not only the
+	// asynchronous prompt-pin path.
+	release, ok := m.acquireTargetPinSlot()
+	if !ok {
+		return false
+	}
+	defer release()
+
 	version, measured := m.executeProcPinProbe(procExe, ident, pid, pin)
 	st := adapter.PinUnknown
 	eternal := false
@@ -95,7 +105,7 @@ func (m *Manager) verifyProcessPin(pin adapter.AdapterPin, pid int) bool {
 func (m *Manager) executeProcPinProbe(procExe, ident string, pid int, pin adapter.AdapterPin) (version string, measured bool) {
 	argv := []string{procExe, "--version"}
 	run := func() (string, error) {
-		ver := probeVersionArgvPattern(argv, pin.VersionPattern)
+		ver := probeVersionArgvPattern(argv, pin.VersionPattern, m.cfg.PinProbeOutputMaxKB*1024)
 		// the re-verification is part of the measurement, inside the same
 		// audited operation: execution occupied a window in which the
 		// process may have exited and its pid been recycled

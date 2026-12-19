@@ -31,6 +31,8 @@ type Config struct {
 	ScanBottomRows              int
 	PromptActions               string // off | on — ADR-014 operator opt-in; anything unrecognized is off
 	InsertText                  string // off | on — ADR-015 insert-no-enter opt-in; anything unrecognized is off
+	InsertAgentComposer         string // off | on — separate composer-class opt-in; anything unrecognized is off
+	InsertMaxInFlight           int
 	AlertRearmSec               int
 	ScreenScrollback            int
 	LLMEnabled                  bool
@@ -53,6 +55,8 @@ type Config struct {
 	SSHKeepaliveSec             int
 	SSHPSIntervalSec            int
 	SSHInsertProbeTimeoutMS     int
+	TargetPinProbeMaxInFlight   int
+	PinProbeOutputMaxKB         int
 	AuditProbeRetentionDays     int
 	LogLevel                    string
 	SecretsKey                  string
@@ -135,6 +139,11 @@ func (c *Config) PromptActionsOn() bool { return c.PromptActions == "on" }
 // prompt-actions gate).
 func (c *Config) InsertTextOn() bool { return c.InsertText == "on" }
 
+// InsertAgentComposerOn is the single interpretation of the separate
+// composer-class opt-in. It is deliberately independent: the global insert
+// gate does not imply consent to the immediate-key-adjacent composer class.
+func (c *Config) InsertAgentComposerOn() bool { return c.InsertAgentComposer == "on" }
+
 func getenv(key, def string) string {
 	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
 		return v
@@ -187,6 +196,8 @@ func Load() (*Config, error) {
 		ScanBottomRows:              12,
 		PromptActions:               "off",
 		InsertText:                  "off",
+		InsertAgentComposer:         "off",
+		InsertMaxInFlight:           4,
 		AlertRearmSec:               5,
 		ScreenScrollback:            1000,
 		DockerSocket:                "/var/run/docker.sock",
@@ -200,6 +211,8 @@ func Load() (*Config, error) {
 		SSHKeepaliveSec:             30,
 		SSHPSIntervalSec:            5,
 		SSHInsertProbeTimeoutMS:     3000,
+		TargetPinProbeMaxInFlight:   4,
+		PinProbeOutputMaxKB:         64,
 		AuditProbeRetentionDays:     90,
 		RateReadPerMin:              300,
 		RateMutatePerMin:            120,
@@ -251,6 +264,8 @@ func Load() (*Config, error) {
 	c.ScanBottomRows = getint("TU_SCAN_BOTTOM_ROWS", c.ScanBottomRows)
 	c.PromptActions = getenv("TU_PROMPT_ACTIONS", c.PromptActions)
 	c.InsertText = getenv("TU_INSERT_TEXT", c.InsertText)
+	c.InsertAgentComposer = getenv("TU_INSERT_AGENT_COMPOSER", c.InsertAgentComposer)
+	c.InsertMaxInFlight = getint("TU_INSERT_MAX_IN_FLIGHT", c.InsertMaxInFlight)
 	c.AlertRearmSec = getint("TU_ALERT_REARM_S", c.AlertRearmSec)
 	c.ScreenScrollback = getint("TU_SCREEN_SCROLLBACK_ROWS", c.ScreenScrollback)
 	c.LLMEnabled = getbool("TU_LLM_ENABLED", c.LLMEnabled)
@@ -273,6 +288,8 @@ func Load() (*Config, error) {
 	c.SSHKeepaliveSec = getint("TU_SSH_KEEPALIVE_S", c.SSHKeepaliveSec)
 	c.SSHPSIntervalSec = getint("TU_SSH_PS_INTERVAL_S", c.SSHPSIntervalSec)
 	c.SSHInsertProbeTimeoutMS = getint("TU_SSH_INSERT_PROBE_TIMEOUT_MS", c.SSHInsertProbeTimeoutMS)
+	c.TargetPinProbeMaxInFlight = getint("TU_TARGET_PIN_PROBE_MAX_IN_FLIGHT", c.TargetPinProbeMaxInFlight)
+	c.PinProbeOutputMaxKB = getint("TU_PIN_PROBE_OUTPUT_MAX_KB", c.PinProbeOutputMaxKB)
 	c.AuditProbeRetentionDays = getint("TU_AUDIT_PROBE_RETENTION_DAYS", c.AuditProbeRetentionDays)
 	c.LogLevel = getenv("TU_LOG_LEVEL", c.LogLevel)
 	c.SecretsKey = getenv("TU_SECRETS_KEY", c.SecretsKey)
@@ -287,6 +304,9 @@ func Load() (*Config, error) {
 		key string
 		dst *int
 	}{
+		{"TU_INSERT_MAX_IN_FLIGHT", &c.InsertMaxInFlight},
+		{"TU_TARGET_PIN_PROBE_MAX_IN_FLIGHT", &c.TargetPinProbeMaxInFlight},
+		{"TU_PIN_PROBE_OUTPUT_MAX_KB", &c.PinProbeOutputMaxKB},
 		{"TU_NODE_ENROLL_TTL_S", &c.NodeEnrollTTLSec},
 		{"TU_NODE_ENROLL_MAX_TTL_S", &c.NodeEnrollMaxTTLSec},
 		{"TU_NODE_ENROLL_BUNDLE_MAX_KB", &c.NodeEnrollBundleMaxKB},
@@ -447,6 +467,8 @@ func (c *Config) setToml(key, val string) {
 		c.PromptActions = val
 	case "insert.text":
 		c.InsertText = val
+	case "insert.agent_composer":
+		c.InsertAgentComposer = val
 	case "alert.rearm_s":
 		c.AlertRearmSec, _ = strconv.Atoi(val)
 	case "screen.scrollback_rows":

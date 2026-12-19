@@ -86,7 +86,7 @@ func newSSHIctxRig(t *testing.T) *sshIctxRig {
 	}
 
 	m := NewManager(&config.Config{
-		DataDir: dir, LocalTargetMode: "container",
+		DataDir: dir, LocalTargetMode: "container", PromptActions: "on",
 		SessionBufferKB: 64, QuiescenceMS: 80, ScanBottomRows: 12,
 		MaxSessions: 4, SSHPSIntervalSec: 1, SSHInsertProbeTimeoutMS: 3000,
 	}, q, NewEventBus())
@@ -112,10 +112,28 @@ func uniqShell(t *testing.T) string {
 	return link
 }
 
+// uniqNamedShell links one shell under a per-test unique directory while
+// preserving the basename the shell-editing classifier must see — zsh
+// ZLE and bash readline are keyed by the real shell name, not by the
+// correlation-uniqueness wrapper.
+func uniqNamedShell(t *testing.T, target, name string) string {
+	t.Helper()
+	link := filepath.Join(t.TempDir(), name)
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatalf("shell link: %v", err)
+	}
+	return link
+}
+
 func (r *sshIctxRig) spawn(t *testing.T) *ptySession {
 	t.Helper()
+	return r.spawnShell(t, uniqShell(t))
+}
+
+func (r *sshIctxRig) spawnShell(t *testing.T, shell string) *ptySession {
+	t.Helper()
 	rec, err := r.m.Spawn(context.Background(), domain.SpawnRequest{
-		Target: "ssh:" + strconv64(r.row.ID), Name: "ssh-ictx", Shell: uniqShell(t),
+		Target: "ssh:" + strconv64(r.row.ID), Name: "ssh-ictx", Shell: shell,
 		Cols: 100, Rows: 30,
 	})
 	if err != nil {
@@ -161,4 +179,19 @@ func TestInputContextSSHRawReaderDenies(t *testing.T) {
 		t.Fatalf("write: %v", err)
 	}
 	awaitClass(t, s, "", inserttext.DenyForegroundNotShell)
+}
+
+// SSH shell-line-editing matrix proof: the same raw-with-echo-suppressed
+// interactive-shell shape measured locally must classify through fresh
+// brokered endpoint probes, never cached detection state. The fixtures
+// run in per-test unique directories so ps correlation stays unambiguous
+// while the basename remains the real shell name the taxonomy keys on.
+func TestInputContextSSHShellLineEditing(t *testing.T) {
+	// zsh is the unambiguous matrix proof here. bash carries the same
+	// taxonomy locally, but this host already runs ambient `/bin/bash -l`
+	// sessions; SSH correlation intentionally refuses that ambiguous shape
+	// rather than binding the wrong terminal.
+	rig := newSSHIctxRig(t)
+	s := rig.spawnShell(t, uniqNamedShell(t, "/bin/zsh", "zsh"))
+	awaitClass(t, s, inserttext.ClassShellLineEditing, "")
 }

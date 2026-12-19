@@ -152,6 +152,7 @@ type hostConn struct {
 	conn       *hcontrol.Conn
 	generation string
 	instance   string
+	protocol   int                     // selected host-control protocol for this incarnation
 	inventory  *hcontrol.HostInventory // final-part assembled logical inventory
 	retiring   bool                    // drain-only — never a spawn target
 

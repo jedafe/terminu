@@ -4,10 +4,12 @@
 package hcontrol
 
 // Protocol is the independently versioned host-control protocol. v1 is the
-// initial contract; selection is maximum-overlap with downgrade rejection.
+// initial contract; v2 is additive and carries insert-no-enter input-context
+// classification. Selection is maximum-overlap with downgrade rejection;
+// v2-only frames must never be sent on a v1 connection.
 const (
 	ProtoMin = 1
-	ProtoMax = 1
+	ProtoMax = 2
 )
 
 // Control frame types — control→host.

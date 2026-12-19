@@ -300,10 +300,18 @@ func (s *Server) handleNodeInsertText(ctx context.Context, c *websocket.Conn, ac
 		deny(string(d))
 		return
 	}
-	go s.completeInsertText(ctx, c, actor, sessionID, len(m.Payload), m.OpID, deny, func() (inserttext.Class, inserttext.Denial) {
-		class, denial := s.nodes.ClassifySessionInput(ctx, sessionID)
-		return inserttext.Class(class), inserttext.Denial(denial)
-	})
+	release, ok := s.acquireInsert(sessionID)
+	if !ok {
+		deny(string(inserttext.DenyClassificationBusy))
+		return
+	}
+	go func() {
+		defer release()
+		s.completeInsertText(ctx, c, actor, sessionID, len(m.Payload), m.OpID, deny, func() (inserttext.Class, inserttext.Denial) {
+			class, denial := s.nodes.ClassifySessionInput(ctx, sessionID)
+			return inserttext.Class(class), inserttext.Denial(denial)
+		})
+	}()
 }
 
 // nodeScrollback serves the post-frontier contiguous byte projection —

@@ -15,7 +15,9 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -43,9 +45,11 @@ type profileScrape struct {
 	channels map[string][]string // session id → spawn argv
 	cancel   context.CancelFunc
 
-	mu        sync.RWMutex
-	bound     map[string]proc.Info
-	scrapedAt time.Time
+	mu             sync.RWMutex
+	bound          map[string]proc.Info
+	pinIdent       map[string]string // sshPinProcessKey → endpoint executable identity
+	pinIdentOwners map[string]string // sshPinProcessKey → owning session id
+	scrapedAt      time.Time
 }
 
 // scraper owns all profiles' scrape loops. Lifecycle follows the live
@@ -121,6 +125,25 @@ func (s *scraper) foreground(profileID int64, sessionID string) (proc.Info, erro
 		return proc.Info{}, proc.ErrNoProcess
 	}
 	return info, nil
+}
+
+// pinIdentity returns the current scrape's endpoint executable identity
+// for one target-pin process key. It obeys exactly the same staleness
+// boundary as foreground bindings: old identity is worse than none.
+func (s *scraper) pinIdentity(profileID int64, key string) (string, bool) {
+	s.mu.Lock()
+	ps, ok := s.profiles[profileID]
+	s.mu.Unlock()
+	if !ok {
+		return "", false
+	}
+	ps.mu.RLock()
+	defer ps.mu.RUnlock()
+	if time.Since(ps.scrapedAt) > scrapeStaleIntervals*s.interval() {
+		return "", false
+	}
+	ident, ok := ps.pinIdent[key]
+	return ident, ok
 }
 
 func (s *scraper) interval() time.Duration {
@@ -205,10 +228,119 @@ func (s *scraper) scrape(ctx context.Context, profileID int64, ps *profileScrape
 		return // audited failure — the previous snapshot ages honestly
 	}
 	bound := proc.Correlate(proc.ParsePS(string(out)), descs)
+	pinIdent, pinOwners := s.scrapePinIdentities(probeCtx, conn, profileID, bound)
 	ps.mu.Lock()
+	changed := scrapeBindingEdges(ps.bound, bound)
+	changed = appendUniqueStrings(changed, scrapePinIdentityEdges(ps.pinIdent, pinIdent, ps.pinIdentOwners, pinOwners)...)
 	ps.bound = bound
+	ps.pinIdent = pinIdent
+	ps.pinIdentOwners = pinOwners
 	ps.scrapedAt = time.Now()
 	ps.mu.Unlock()
+	// A scrape edge is detection evidence, not background bookkeeping: the
+	// output gate often fired while the previous scrape still showed the
+	// shell, and a waiting agent produces no further output by definition.
+	// Wake only sessions whose binding actually changed; quiet sessions
+	// still do no per-tick process work.
+	s.mgr.processEvidenceEdges(changed)
+}
+
+func scrapeBindingEdges(old, next map[string]proc.Info) []string {
+	seen := map[string]bool{}
+	var changed []string
+	for sid, ni := range next {
+		seen[sid] = true
+		oi, ok := old[sid]
+		if !ok || !oi.Same(ni) || oi.Name() != ni.Name() || !slices.Equal(oi.Argv, ni.Argv) {
+			changed = append(changed, sid)
+		}
+	}
+	for sid := range old {
+		if !seen[sid] {
+			changed = append(changed, sid)
+		}
+	}
+	return changed
+}
+
+// scrapePinIdentities refreshes executable-inode identity only for
+// foreground processes a curated adapter can bind. Shells and ordinary
+// readers do not need pin evidence, so the added endpoint round trips are
+// bounded by live agent sessions rather than by every remote process.
+// Missing/failed identity is deliberate: prompt actuation fails closed.
+func (s *scraper) scrapePinIdentities(ctx context.Context, conn execCapturer, profileID int64, bound map[string]proc.Info) (map[string]string, map[string]string) {
+	idents, owners := map[string]string{}, map[string]string{}
+	if len(bound) == 0 {
+		return idents, owners
+	}
+	timeout := time.Duration(s.mgr.cfg.SSHInsertProbeTimeoutMS) * time.Millisecond
+	if timeout <= 0 {
+		timeout = 3 * time.Second
+	}
+	for sessionID, info := range bound {
+		pin := curatedPinForProcess(info)
+		if pin == nil {
+			continue
+		}
+		key := sshPinProcessKey(profileID, pin.Tool, info)
+		procExe := "/proc/" + strconv.Itoa(info.PID) + "/exe"
+		argv := []string{"stat", "-Lc", "%d:%i:%s:%y", procExe}
+		buf, err := s.mgr.probeSSHAction(ctx, conn, profileID, "ssh.pin_identity_scrape", argv, timeout, s.mgr.pinProbeOutputCap())
+		if err != nil {
+			continue
+		}
+		ident := strings.TrimSpace(string(buf))
+		if ident == "" || strings.Contains(ident, "\n") {
+			continue
+		}
+		idents[key] = ident
+		owners[key] = sessionID
+	}
+	return idents, owners
+}
+
+// scrapePinIdentityEdges translates executable-identity transitions back
+// to their owning sessions. Identity changes matter even when pid and
+// argv are unchanged: exec-in-place and some self-update shapes are
+// invisible in ps but exactly what target-correct evidence must invalidate.
+func scrapePinIdentityEdges(old, next, oldOwners, nextOwners map[string]string) []string {
+	ids := map[string]bool{}
+	var out []string
+	add := func(key string) {
+		owner := nextOwners[key]
+		if owner == "" {
+			owner = oldOwners[key]
+		}
+		if owner != "" && !ids[owner] {
+			ids[owner] = true
+			out = append(out, owner)
+		}
+	}
+	for key, ni := range next {
+		if old[key] != ni {
+			add(key)
+		}
+	}
+	for key := range old {
+		if _, ok := next[key]; !ok {
+			add(key)
+		}
+	}
+	return out
+}
+
+func appendUniqueStrings(in []string, more ...string) []string {
+	seen := map[string]bool{}
+	for _, v := range in {
+		seen[v] = true
+	}
+	for _, v := range more {
+		if !seen[v] {
+			seen[v] = true
+			in = append(in, v)
+		}
+	}
+	return in
 }
 
 // revalidateEndpoint enforces the mutation/deletion boundary between

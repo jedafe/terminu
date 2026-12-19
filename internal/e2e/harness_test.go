@@ -70,6 +70,7 @@ func startCentral(t *testing.T) *centralRig {
 		DataDir: dir, LocalTargetMode: "container",
 		SessionBufferKB: 256, QuiescenceMS: 80, ScanBottomRows: 12, MaxSessions: 16,
 		InsertText:                "on",
+		InsertAgentComposer:       "on",
 		NodeClassifyTimeoutMS:     3000,
 		NodeEnrollTTLSec:          900,
 		NodeEnrollMaxTTLSec:       86400,

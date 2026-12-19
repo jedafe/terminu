@@ -17,7 +17,9 @@ export function insertDenialText(reason: string): string {
 		case 'hidden_input': return 'input is hidden (password-style prompt)';
 		case 'foreground_not_shell': return 'the foreground program is not a shell line editor';
 		case 'immediate_key_context': return 'the foreground reads keys immediately — insertion is unsafe';
-		case 'evidence_unavailable': return 'the input context could not be determined';
+		case 'evidence_unavailable': return 'the input path or context evidence is unavailable';
+		case 'classification_busy': return 'another insert is still being classified';
+		case 'composer_opt_in_off': return 'agent-composer insertion is disabled on this deployment';
 		case 'payload_empty': return 'nothing to insert';
 		case 'payload_too_large': return 'the text is too long to insert';
 		case 'payload_control_bytes': return 'the text contains control bytes';

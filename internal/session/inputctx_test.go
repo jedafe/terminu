@@ -7,6 +7,7 @@ package session
 import (
 	"context"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 
@@ -34,6 +35,36 @@ func inputctxManager(t *testing.T) *Manager {
 	}, gen.New(d), NewEventBus())
 }
 
+// terminateAndWait ends a test session only after its read loop has
+// drained and persisted scrollback. Manager.Kill is intentionally async
+// production semantics; without waiting here, t.TempDir can remove the
+// data directory underneath the persistence goroutine and turn correct
+// production behavior into a cleanup flake.
+func terminateAndWait(t *testing.T, m *Manager, s *ptySession) {
+	t.Helper()
+	select {
+	case <-s.readDone:
+		return // the process died on its own before cleanup
+	default:
+	}
+	if lt, ok := s.tio.(*localTermio); ok {
+		// Test cleanup needs prompt process-tree death, not the production
+		// terminate grace semantics. creack/pty makes the child a session
+		// leader, so the negative pid is exactly this terminal's process
+		// group; killing it also reaps foreground readers (cat/python)
+		// that would otherwise hold the slave open past TempDir cleanup.
+		_ = syscall.Kill(-lt.cmd.Process.Pid, syscall.SIGKILL)
+		_ = lt.cmd.Process.Kill()
+	} else {
+		_ = m.Kill(context.Background(), s.rec.ID)
+	}
+	select {
+	case <-s.readDone:
+	case <-time.After(5 * time.Second):
+		t.Errorf("test session did not drain after termination")
+	}
+}
+
 func spawnShell(t *testing.T, m *Manager, shell string) *ptySession {
 	t.Helper()
 	rec, err := m.Spawn(context.Background(), domain.SpawnRequest{
@@ -42,11 +73,11 @@ func spawnShell(t *testing.T, m *Manager, shell string) *ptySession {
 	if err != nil {
 		t.Fatalf("spawn %s: %v", shell, err)
 	}
-	t.Cleanup(func() { _ = m.Kill(context.Background(), rec.ID) })
 	s, err := m.Attach(rec.ID)
 	if err != nil {
 		t.Fatalf("attach: %v", err)
 	}
+	t.Cleanup(func() { terminateAndWait(t, m, s) })
 	return s
 }
 

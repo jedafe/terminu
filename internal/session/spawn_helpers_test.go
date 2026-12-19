@@ -303,7 +303,7 @@ func TestActuationEligibilityPolicy(t *testing.T) {
 	m.pins.status["devin"] = adapter.PinVerified
 	m.pins.mu.Unlock()
 
-	if !m.reg.actuationAllowed(adapter.Devin(), eligibleMatch) {
+	if !m.reg.actuationAllowed(adapter.Devin(), eligibleMatch, adapter.PinVerified) {
 		t.Fatal("devin: high-confidence input-verified pinned option match must be eligible when opted in")
 	}
 
@@ -312,26 +312,26 @@ func TestActuationEligibilityPolicy(t *testing.T) {
 	off.pins.mu.Lock()
 	off.pins.status["devin"] = adapter.PinVerified
 	off.pins.mu.Unlock()
-	if off.reg.actuationAllowed(adapter.Devin(), eligibleMatch) {
+	if off.reg.actuationAllowed(adapter.Devin(), eligibleMatch, adapter.PinVerified) {
 		t.Fatal("opt-in off must strip machine bytes regardless of pin proof")
 	}
 	unrecognized := NewManager(&config.Config{DataDir: t.TempDir(), LocalTargetMode: "container", PromptActions: "yes"}, gen.New(d), NewEventBus())
 	unrecognized.pins.mu.Lock()
 	unrecognized.pins.status["devin"] = adapter.PinVerified
 	unrecognized.pins.mu.Unlock()
-	if unrecognized.reg.actuationAllowed(adapter.Devin(), eligibleMatch) {
+	if unrecognized.reg.actuationAllowed(adapter.Devin(), eligibleMatch, adapter.PinVerified) {
 		t.Fatal("unrecognized opt-in values are off — only exactly \"on\" enables")
 	}
 
 	// Generic tiers are permanently display-only — nil adapter is the generic path.
-	if m.reg.actuationAllowed(nil, eligibleMatch) {
+	if m.reg.actuationAllowed(nil, eligibleMatch, adapter.PinVerified) {
 		t.Fatal("generic heuristic tiers must never actuate")
 	}
 
 	// Confidence below high never actuates.
 	medium := *eligibleMatch
 	medium.Confidence = domain.ConfidenceMedium
-	if m.reg.actuationAllowed(adapter.Devin(), &medium) {
+	if m.reg.actuationAllowed(adapter.Devin(), &medium, adapter.PinVerified) {
 		t.Fatal("medium confidence must not actuate")
 	}
 
@@ -340,7 +340,7 @@ func TestActuationEligibilityPolicy(t *testing.T) {
 	fp := *eligibleMatch.Prompt
 	fp.Kind = domain.WaitFreetext
 	freetext.Prompt = &fp
-	if m.reg.actuationAllowed(adapter.Devin(), &freetext) {
+	if m.reg.actuationAllowed(adapter.Devin(), &freetext, adapter.PinVerified) {
 		t.Fatal("freetext prompts must not actuate")
 	}
 
@@ -348,10 +348,10 @@ func TestActuationEligibilityPolicy(t *testing.T) {
 	outputOnly := inputPinOverrideAdapter{Adapter: adapter.Devin(), pin: adapter.AdapterPin{
 		Tool: "devin", Constraint: ">=3000.15 <3000.16", VerifiedAt: "2026-11-30",
 	}}
-	if m.reg.actuationAllowed(outputOnly, eligibleMatch) {
+	if m.reg.actuationAllowed(outputOnly, eligibleMatch, adapter.PinVerified) {
 		t.Fatal("output-fixture verification alone must not enable machine input")
 	}
-	if m.reg.actuationAllowed(adapter.Claude(), eligibleMatch) {
+	if m.reg.actuationAllowed(adapter.Claude(), eligibleMatch, adapter.PinVerified) {
 		t.Fatal("claude has no input verification date and must stay informational")
 	}
 
@@ -359,7 +359,7 @@ func TestActuationEligibilityPolicy(t *testing.T) {
 	m.pins.mu.Lock()
 	m.pins.status["devin"] = adapter.PinUnknown
 	m.pins.mu.Unlock()
-	if m.reg.actuationAllowed(adapter.Devin(), eligibleMatch) {
+	if m.reg.actuationAllowed(adapter.Devin(), eligibleMatch, adapter.PinUnknown) {
 		t.Fatal("unknown live pin status must not be actionable")
 	}
 }

@@ -168,3 +168,18 @@ func TestVerifyProcessPinProbeFailureDeniesWithoutEternalCache(t *testing.T) {
 		t.Fatal("dead process verified — impossible measurement")
 	}
 }
+
+func TestVerifyProcessPinHonorsTargetProbeCardinality(t *testing.T) {
+	_, pid := spawnSleepTool(t)
+	m := procPinTestManager(t)
+	m.cfg.TargetPinProbeMaxInFlight = 1
+	sem := m.targetPinSemaphore()
+	sem <- struct{}{}
+	if m.verifyProcessPin(adapter.AdapterPin{Tool: "sleeptool", Constraint: ">=1.0"}, pid) {
+		t.Fatal("probe verified while the catalogued target-pin cardinality was full")
+	}
+	<-sem
+	if !m.verifyProcessPin(adapter.AdapterPin{Tool: "sleeptool", Constraint: ">=1.0"}, pid) {
+		t.Fatal("probe did not run after the cardinality slot released")
+	}
+}

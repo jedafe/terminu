@@ -27,7 +27,10 @@
 
 	// Permission answers are the destructive class — first tap arms the
 	// exact option, the second inside the window commits (ADR-014).
+	// The arm is object-identity scoped: session switches and replacement
+	// prompt frames never inherit it even when their text is identical.
 	let armedLabel = $state('');
+	let armedPrompt: import('$lib/ws').PromptFrame | null = null;
 	let toastMsg = $state('');
 	let toastTimer: ReturnType<typeof setTimeout> | undefined;
 	function toast(m: string) {
@@ -37,21 +40,23 @@
 	}
 	let armedTimer: ReturnType<typeof setTimeout> | null = null;
 	function arm(o: PromptOption): boolean {
-		// Scoped to the prompt instance — repeated labels across different
-		// questions must never inherit an arm (see TerminalSurface).
-		const k = armKey(o);
-		if (armedLabel === k) {
+		if (armedPrompt === prm && armedLabel === o.label) {
 			armedLabel = '';
+			armedPrompt = null;
 			if (armedTimer) clearTimeout(armedTimer);
 			return true;
 		}
-		armedLabel = k;
+		armedLabel = o.label;
+		armedPrompt = prm ?? null;
 		if (armedTimer) clearTimeout(armedTimer);
-		armedTimer = setTimeout(() => (armedLabel = ''), 3000);
+		armedTimer = setTimeout(() => {
+			armedLabel = '';
+			armedPrompt = null;
+		}, 3000);
 		return false;
 	}
-	function armKey(o: PromptOption): string {
-		return (prm?.title ?? '') + '\u001f' + o.label;
+	function isArmed(o: PromptOption): boolean {
+		return armedPrompt === prm && armedLabel === o.label;
 	}
 
 	function answerPrompt(o: PromptOption) {
@@ -66,7 +71,7 @@
 			// No pane means no input path — the answer went nowhere. The
 			// card stays up and the operator hears why; anything less is
 			// a silent lie about a permission they never granted.
-			toast('open the session’s terminal to answer — input needs the live connection');
+			toast('answer not delivered — the session terminal input path is not connected');
 			return;
 		}
 		// Answered is answered — the card's job is done. Clearing the
@@ -200,7 +205,7 @@
 								<button
 									class="popt"
 									class:def={o.default}
-									class:armed={armedLabel !== '' && armedLabel === armKey(o)}
+									class:armed={isArmed(o)}
 									disabled={!o.input}
 									title={o.input
 										? o.hint
@@ -210,7 +215,7 @@
 											? 'prompt actions are off (operator setting)'
 											: 'no verified input sequence for this prompt'}
 									onclick={() => answerPrompt(o)}
-									>{o.label}{#if o.hint}<kbd class="phint">{o.hint}</kbd>{/if}{#if armedLabel === o.label}<span class="armtag">sure?</span>{/if}</button
+									>{o.label}{#if o.hint}<kbd class="phint">{o.hint}</kbd>{/if}{#if isArmed(o)}<span class="armtag">sure?</span>{/if}</button
 								>
 							{/each}
 						</div>

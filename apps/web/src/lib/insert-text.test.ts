@@ -14,6 +14,8 @@ const WIRE_REASONS = [
 	'foreground_not_shell',
 	'immediate_key_context',
 	'evidence_unavailable',
+	'classification_busy',
+	'composer_opt_in_off',
 	'payload_empty',
 	'payload_too_large',
 	'payload_control_bytes',

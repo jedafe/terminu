@@ -158,13 +158,18 @@ func run() error {
 		errCh <- hs.ListenAndServe()
 	}()
 
-	// §09's retention carve-out: successful ssh.ps_scrape rows are the
-	// one retention-managed audit class; the prune writes its own
-	// evidence row each pass. Zero retention days is strict append-only.
+	// §09's retention carve-out: successful high-frequency system probe
+	// rows are retention-managed; each prune writes its own evidence row.
+	// ssh.pin_identity_scrape is the per-scrape endpoint inode stat class;
+	// invocation-time pin measurements keep their separate forensic rows.
+	// Zero retention days is strict append-only.
 	janitorCtx, stopJanitor := context.WithCancel(context.Background())
 	defer stopJanitor()
+	retentionLog := func(f string, a ...any) { slog.Info(fmt.Sprintf(f, a...)) }
 	broker.StartProbeRetention(janitorCtx, q, br, "ssh.ps_scrape",
-		cfg.AuditProbeRetentionDays, func(f string, a ...any) { slog.Info(fmt.Sprintf(f, a...)) })
+		cfg.AuditProbeRetentionDays, retentionLog)
+	broker.StartProbeRetention(janitorCtx, q, br, "ssh.pin_identity_scrape",
+		cfg.AuditProbeRetentionDays, retentionLog)
 
 	sig := make(chan os.Signal, 2)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)

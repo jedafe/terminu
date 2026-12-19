@@ -263,8 +263,49 @@ func TestFixtureDevinLoginOptions300016(t *testing.T) {
 	}
 }
 
+func TestFixtureDevinLoginOptions300017(t *testing.T) {
+	s := replay(t, "fixtures/devin/3000.17.20/login-options.cast")
+	m := Devin().Detect(s, ctx())
+	if m == nil {
+		t.Fatal("no match")
+	}
+	if m.Kind != domain.WaitOption || m.Confidence != domain.ConfidenceHigh {
+		t.Fatalf("match = %+v", m)
+	}
+	if m.Prompt.Title != "How would you like to log in?" {
+		t.Fatalf("title = %q", m.Prompt.Title)
+	}
+	if len(m.Prompt.Options) != 3 {
+		t.Fatalf("options = %+v", m.Prompt.Options)
+	}
+	assertOptionInputs(t, m.Prompt.Options, []string{"1\r", "2\r", "3\r"})
+	if !m.Prompt.Options[0].Default {
+		t.Fatalf("selected first row should be default: %+v", m.Prompt.Options)
+	}
+	if m.Evidence == "" {
+		t.Fatal("evidence mandatory")
+	}
+}
+
 func TestFixtureDevinTokenEntry300016(t *testing.T) {
 	s := replay(t, "fixtures/devin/3000.16.16/token-entry.cast")
+	m := Devin().Detect(s, ctx())
+	if m == nil {
+		t.Fatal("no match")
+	}
+	if m.Kind != domain.WaitFreetext || m.Confidence != domain.ConfidenceHigh {
+		t.Fatalf("match = %+v", m)
+	}
+	if m.Prompt.Title != "Code:" {
+		t.Fatalf("title = %q", m.Prompt.Title)
+	}
+	if m.Evidence == "" {
+		t.Fatal("evidence mandatory")
+	}
+}
+
+func TestFixtureDevinTokenEntry300017(t *testing.T) {
+	s := replay(t, "fixtures/devin/3000.17.20/token-entry.cast")
 	m := Devin().Detect(s, ctx())
 	if m == nil {
 		t.Fatal("no match")
@@ -285,7 +326,7 @@ func TestDevinPinCoversCapturedVersion(t *testing.T) {
 	if pin.VerifiedAt == "" {
 		t.Fatal("captured devin fixture set must carry VerifiedAt")
 	}
-	for _, version := range []string{"3000.15.14", "3000.16.16"} {
+	for _, version := range []string{"3000.15.14", "3000.16.16", "3000.17.20"} {
 		if !Satisfies(pin.Constraint, version) {
 			t.Fatalf("pin constraint %q does not cover captured version %s", pin.Constraint, version)
 		}

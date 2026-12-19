@@ -89,8 +89,9 @@ func (c *Control) adoptOne(conn net.Conn) {
 			"instance", hello.Instance)
 		return
 	}
-	overlap := hcontrol.ProtoMax // maximum-overlap; v1 overlaps trivially
-	if hello.ProtoMax < hcontrol.ProtoMin || hello.ProtoMin > hcontrol.ProtoMax {
+	overlap := min(hello.ProtoMax, hcontrol.ProtoMax)
+	floor := max(hello.ProtoMin, hcontrol.ProtoMin)
+	if overlap < floor {
 		c.log.Warn("host protocol incompatible")
 		return
 	}
@@ -115,6 +116,7 @@ func (c *Control) adoptOne(conn net.Conn) {
 		conn:       hc,
 		generation: hello.Generation,
 		instance:   hello.Instance,
+		protocol:   overlap,
 		inventory:  inv,
 		sessions:   map[string]*hcontrol.InventorySession{},
 		exits:      map[string]*hcontrol.Exit{},

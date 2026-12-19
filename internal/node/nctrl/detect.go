@@ -346,7 +346,7 @@ func (c *Control) evaluateSession(sid string, pg *pendingGate, wireTrigger strin
 		toolKey = sd.bound.Pin().Tool
 		pinKey = c.pinStatusFor(sd.bound.Pin(), fg.PID)
 	}
-	key := state + "|" + kind + "|" + confidence + "|" + evidence + "|" + pinKey + "|" + fgKey + "|" + toolKey
+	key := state + "|" + kind + "|" + confidence + "|" + evidence + "|" + pinKey + "|" + fgKey + "|" + toolKey + "|" + adapter.SemanticFingerprint(match)
 	c.det.mu.Lock()
 	changed := key != sd.lastKey
 	if changed {

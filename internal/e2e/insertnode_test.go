@@ -116,3 +116,39 @@ func TestInsertNodeRawReaderDenies(t *testing.T) {
 		t.Fatalf("reason = %v, want foreground_not_shell", m["reason"])
 	}
 }
+
+// Node shell-line-editing matrix proof: zsh ZLE on the node-local PTY
+// presents ICANON-off/ECHO-off, control classifies it through the real
+// host round trip, and the inserted partial command remains editable —
+// the suffix completes one contiguous printf command rather than a second
+// input line.
+func TestInsertNodeShellLineEditing(t *testing.T) {
+	central, sessID := spawnNodeInsertRig(t, "/bin/zsh")
+	ws, err := central.attachSession(sessID, 0, "")
+	if err != nil {
+		t.Fatalf("attach: %v", err)
+	}
+	defer ws.CloseNow()
+	col := startCollector(ws)
+
+	// ZLE startup is real process scheduling; the classify round trip is
+	// the proof, so give the shell a moment to reach its line editor.
+	time.Sleep(1200 * time.Millisecond)
+	sendCtlFrame(t, ws, map[string]any{"type": "insert_text", "payload": "printf NODE"})
+	waitFor(t, "insert result", 8*time.Second, func() bool {
+		return col.ctlOfType("insert_result") != nil
+	})
+	grant := col.ctlOfType("insert_result")
+	if grant["outcome"] != "applied" {
+		t.Fatalf("outcome = %v reason %v, want applied/shell_line_editing", grant["outcome"], grant["reason"])
+	}
+	if grant["context"] != "shell_line_editing" {
+		t.Fatalf("context = %v, want shell_line_editing", grant["context"])
+	}
+
+	writeInput(t, ws, "printf NODE")
+	writeInput(t, ws, "MARK\n")
+	waitFor(t, "edited-then-committed zsh line", 10*time.Second, func() bool {
+		return col.contains("NODEMARK")
+	})
+}

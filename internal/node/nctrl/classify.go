@@ -57,6 +57,13 @@ func (c *Control) onClassifyRequest(f *ncontrol.ClassifyRequest) {
 		c.emitClassifyResult(f.OpID, f.SessionID, "", string(inserttext.DenyUnknownSession))
 		return
 	}
+	if host.protocol < 2 {
+		// Draining v1 generations are valid session owners, but their wire
+		// contract predates classification. Deny without sending the
+		// additive frame — strict codecs correctly treat it as fatal.
+		c.emitClassifyResult(f.OpID, f.SessionID, "", string(inserttext.DenyUnsupportedTarget))
+		return
+	}
 	c.cls.mu.Lock()
 	swept := c.sweepClassifyLocked()
 	c.cls.pendings[f.OpID] = &pendingClassify{opID: f.OpID, sessionID: f.SessionID, at: time.Now()}
@@ -125,9 +132,9 @@ func (c *Control) onClassifyEvidence(f *hcontrol.ClassifyEvidence) {
 	if p, ok = c.cls.pendings[f.OpID]; ok {
 		p.escalating = true
 		p.baseDenial = denial
-	}
-	c.cls.mu.Unlock()
-	if !p.escalating {
+		c.cls.mu.Unlock()
+	} else {
+		c.cls.mu.Unlock()
 		return // superseded/settled while unlocking
 	}
 	c.forwardToHost(&hcontrol.ScanRequest{

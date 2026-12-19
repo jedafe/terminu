@@ -496,3 +496,26 @@ describe('SessionClient insert-no-enter dance', () => {
 		c.detach();
 	});
 });
+
+
+describe('SessionClient disconnected input honesty', () => {
+	beforeEach(install);
+	afterEach(restore);
+
+	it('reports undelivered input instead of silently succeeding', () => {
+		const got: { payload: Uint8Array; live: boolean }[] = [];
+		const c = client(got);
+		c.connect();
+		const ws = FakeWS.instances[0];
+		ws.readyState = 0; // connecting/reconnecting — no input path exists yet
+		expect(c.send('x')).toBe(false);
+		expect(c.promptAnswer('option', '1 yes', 'send')).toBe(false);
+		expect(ws.sent.length).toBe(0);
+
+		ws.readyState = FakeWS.OPEN;
+		expect(c.send('x')).toBe(true);
+		expect(c.promptAnswer('option', '1 yes', 'send')).toBe(true);
+		expect(ws.sent.length).toBe(2);
+		c.detach();
+	});
+});

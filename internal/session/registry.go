@@ -43,6 +43,7 @@ const slashDetectInterval = 3 * time.Second
 // only by the session's consume goroutine; Bound() reads under b.mu.
 type binding struct {
 	mu       sync.Mutex
+	target   domain.Target   // owning session target — target-correct pin evidence keys here
 	ad       adapter.Adapter // nil → unadapted (generic tiers run)
 	prebound adapter.Adapter // launch-profile fallback before the first curated process appears
 	fg       proc.Info
@@ -84,8 +85,21 @@ func (r *registry) watch(s *ptySession) {
 
 func (r *registry) unwatch(id string) {
 	r.mu.Lock()
+	b := r.bound[id]
 	delete(r.bound, id)
 	r.mu.Unlock()
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	target, fg, ad := b.target, b.fg, b.ad
+	b.mu.Unlock()
+	// SSH pin evidence is process-scoped rather than inode-eternal; when
+	// its owning session dies the evidence has no consumer and must not
+	// accumulate as an unbounded daemon-lifetime process table.
+	if ad != nil {
+		r.m.dropSSHTargetPin(target, ad.Pin().Tool, fg)
+	}
 }
 
 // consume runs Detect on each authorized gate event — this loop is the
@@ -135,7 +149,7 @@ func (r *registry) prebind(id, tool string) {
 //     are permanently display-only whatever the opt-in says;
 //  3. the pin carries InputVerifiedAt — output-fixture replay is not proof
 //     of keystroke semantics (ADR-009);
-//  4. the live probed tool version satisfies the pin constraint;
+//  4. target-correct evidence proves the foreground binary satisfies the pin constraint;
 //  5. the match confidence is high — medium/low matches display with their
 //     honesty badge but never actuate;
 //  6. the prompt kind is permission, confirm, or option — freetext has no
@@ -143,7 +157,7 @@ func (r *registry) prebind(id, tool string) {
 //
 // Stripping is the default shape and enrichment the exception: an
 // unevaluated or ineligible match carries no machine bytes at all.
-func (r *registry) actuationAllowed(ad adapter.Adapter, m *adapter.StateMatch) bool {
+func (r *registry) actuationAllowed(ad adapter.Adapter, m *adapter.StateMatch, pinStatus string) bool {
 	if !r.m.cfg.PromptActionsOn() {
 		return false
 	}
@@ -159,15 +173,15 @@ func (r *registry) actuationAllowed(ad adapter.Adapter, m *adapter.StateMatch) b
 		return false
 	}
 	pin := ad.Pin()
-	return pin.InputVerifiedAt != "" && r.m.pins.Status(pin.Tool) == adapter.PinVerified
+	return pin.InputVerifiedAt != "" && pinStatus == adapter.PinVerified
 }
 
 // emissionShape applies the ADR-014 strip freshly for one emission —
 // the only shape clients ever see. Stored matches keep their inputs as
 // internal truth so pin upgrades can enrich them; nothing unstripped
 // crosses the registry boundary.
-func (r *registry) emissionShape(ad adapter.Adapter, m *adapter.StateMatch) *adapter.StateMatch {
-	if !r.actuationAllowed(ad, m) {
+func (r *registry) emissionShape(ad adapter.Adapter, m *adapter.StateMatch, pinStatus string) *adapter.StateMatch {
+	if !r.actuationAllowed(ad, m, pinStatus) {
 		return stripPromptInputs(m)
 	}
 	return m
@@ -178,7 +192,7 @@ func (r *registry) emissionShape(ad adapter.Adapter, m *adapter.StateMatch) *ada
 // exactly when proof completes and vanish if a refresh degrades, so a
 // card already on screen upgrades in place instead of waiting for prompt
 // content to change — which for an idle waiting menu is effectively never.
-func (r *registry) pinEdge(tool, st string) {
+func (r *registry) pinEdge(tool string) {
 	r.mu.Lock()
 	candidates := make([]*binding, 0, 2)
 	ids := make(map[*binding]string)
@@ -196,11 +210,18 @@ func (r *registry) pinEdge(tool, st string) {
 	for _, b := range candidates {
 		id := ids[b]
 		b.mu.Lock()
-		changed := st != b.lastPin
-		if changed {
-			b.lastPin = st
+		target, fg, fgName := b.target, b.fg, b.lastFG
+		ad := b.ad
+		b.mu.Unlock()
+		pinStatus := adapter.PinUnknown
+		if ad != nil {
+			pinStatus = r.m.targetPinStatus(target, ad.Pin(), fg, false, nil)
 		}
-		fgName := b.lastFG
+		b.mu.Lock()
+		changed := pinStatus != b.lastPin
+		if changed {
+			b.lastPin = pinStatus
+		}
 		b.mu.Unlock()
 		if !changed {
 			continue
@@ -220,7 +241,7 @@ func (r *registry) pinEdge(tool, st string) {
 		ev := Event{
 			Type: "agent.state", SessionID: id,
 			Process: fgName, Tool: tool,
-			State: string(u.State), PinStatus: st,
+			State: string(u.State), PinStatus: pinStatus,
 		}
 		if u.Match != nil {
 			ev.Kind = string(u.Match.Kind)
@@ -259,8 +280,13 @@ func (r *registry) handle(s *ptySession, e gate.Event, ctx *adapter.SessionCtx) 
 	ctx.FG = fg
 	ctx.Trigger = e.Reason.String()
 
+	var replacedTool string
+	var replacedFG proc.Info
 	b.mu.Lock()
 	if fg.PID != 0 && !sameBindingImage(fg, b.fg) {
+		if b.ad != nil {
+			replacedTool, replacedFG = b.ad.Pin().Tool, b.fg
+		}
 		b.fg = fg
 		matched := r.match(fg) // process change → rebind adapter slot
 		if matched != nil {
@@ -290,6 +316,9 @@ func (r *registry) handle(s *ptySession, e gate.Event, ctx *adapter.SessionCtx) 
 	}
 	ad := b.ad
 	b.mu.Unlock()
+	if replacedTool != "" {
+		r.m.dropSSHTargetPin(s.rec.Target, replacedTool, replacedFG)
+	}
 	// Bound adapter → lazy version probe: once per tool per run, async —
 	// the result feeds /api/adapters + pin_status on agent.state. Emit
 	// only on a status edge (unknown → verified|unverified) — the
@@ -304,7 +333,7 @@ func (r *registry) handle(s *ptySession, e gate.Event, ctx *adapter.SessionCtx) 
 		// out to every session bound to the tool; each binding applies its
 		// own changed-check, so scans cost an iteration but emissions stay
 		// edge-only.
-		r.m.pins.Probe(tool, func(st string) { r.pinEdge(tool, st) })
+		r.m.pins.Probe(tool, func(string) { r.pinEdge(tool) })
 	}
 
 	// Slash detection rides the gate (§04): a rendered /-menu dirties
@@ -350,13 +379,14 @@ func (r *registry) handle(s *ptySession, e gate.Event, ctx *adapter.SessionCtx) 
 	// (inputs stripped or not), so it must not dedup away.
 	pinDim := ""
 	if ad != nil {
-		pinDim = r.m.pins.Status(ad.Pin().Tool)
+		pinDim = r.m.targetPinStatus(s.rec.Target, ad.Pin(), fg, true, func() { r.pinEdge(ad.Pin().Tool) })
 	}
-	key := string(st) + "|" + string(kind) + "|" + string(confidence) + "|" + evidence + "|" + pinDim
+	key := string(st) + "|" + string(kind) + "|" + string(confidence) + "|" + evidence + "|" + pinDim + "|" + adapter.SemanticFingerprint(m)
 	b.mu.Lock()
 	prev := b.lastUp.State
 	stateChanged := key != b.lastKey
 	fgChanged := fg.Name() != b.lastFG
+	b.lastPin = pinDim
 	if !stateChanged && !fgChanged {
 		b.mu.Unlock()
 		return // nothing changed — no write, no emit
@@ -376,7 +406,7 @@ func (r *registry) handle(s *ptySession, e gate.Event, ctx *adapter.SessionCtx) 
 			return
 		}
 		s.setRecState(st)
-		s.notifyState(StateUpdate{State: st, Match: r.emissionShape(ad, m), At: time.Now()})
+		s.notifyState(StateUpdate{State: st, Match: r.emissionShape(ad, m, pinDim), At: time.Now()})
 	}
 
 	// agent.state carries the fg name + detected state — emit whenever
@@ -387,7 +417,7 @@ func (r *registry) handle(s *ptySession, e gate.Event, ctx *adapter.SessionCtx) 
 	var tool, pinStatus string
 	if ad != nil {
 		tool = ad.Pin().Tool
-		pinStatus = r.m.pins.Status(tool)
+		pinStatus = pinDim
 	}
 	r.m.events.Pub(Event{
 		Type:       "agent.state",
@@ -506,7 +536,7 @@ func (r *registry) bindingFor(s *ptySession) *binding {
 	defer r.mu.Unlock()
 	b, ok := r.bound[s.rec.ID]
 	if !ok {
-		b = &binding{}
+		b = &binding{target: s.rec.Target}
 		r.bound[s.rec.ID] = b
 	}
 	return b
@@ -568,6 +598,26 @@ func (r *registry) maybeSlashDetect(s *ptySession, ad adapter.Adapter, fg proc.I
 
 // fgName is the last foreground process bound — read before unwatch on
 // exit so agent.state still carries the process name.
+// targetPinStatus exposes the session-scoped pin truth for operator
+// surfaces. The PATH-global pin store remains boot/catalog freshness
+// evidence only; a session row must describe the binary its foreground
+// process is actually running.
+func (r *registry) targetPinStatus(id string) string {
+	r.mu.Lock()
+	b, ok := r.bound[id]
+	r.mu.Unlock()
+	if !ok {
+		return ""
+	}
+	b.mu.Lock()
+	target, fg, ad := b.target, b.fg, b.ad
+	b.mu.Unlock()
+	if ad == nil {
+		return ""
+	}
+	return r.m.targetPinStatus(target, ad.Pin(), fg, false, nil)
+}
+
 func (r *registry) fgName(id string) string {
 	r.mu.Lock()
 	b, ok := r.bound[id]
@@ -604,8 +654,12 @@ func (r *registry) current(id string) StateUpdate {
 		return StateUpdate{}
 	}
 	b.mu.Lock()
-	ad, u := b.ad, b.lastUp
+	ad, u, target, fg := b.ad, b.lastUp, b.target, b.fg
 	b.mu.Unlock()
-	u.Match = r.emissionShape(ad, u.Match)
+	pinStatus := adapter.PinUnknown
+	if ad != nil {
+		pinStatus = r.m.targetPinStatus(target, ad.Pin(), fg, false, nil)
+	}
+	u.Match = r.emissionShape(ad, u.Match, pinStatus)
 	return u
 }

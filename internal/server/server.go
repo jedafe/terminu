@@ -76,6 +76,15 @@ type Server struct {
 	probeMu sync.Mutex
 	probeAt map[string]time.Time
 
+	// insert admission control — lazy for struct-literal test servers.
+	insertOnce sync.Once
+	insertMu   sync.Mutex
+	insertGate *insertGateState
+
+	// promptTruthHook is a test seam only; production leaves it nil and
+	// corroborates against the live local/node projection.
+	promptTruthHook func(sessionID string) (promptAuditTruth, bool)
+
 	// trustOnce/trust lazily parse TU_TRUSTED_PROXY — tests construct
 	// Server as a struct literal, so parsing can't live only in New.
 	trustOnce sync.Once
@@ -574,7 +583,8 @@ func (s *Server) me(w http.ResponseWriter, r *http.Request) {
 		// opt-in is fixed at boot, and the client renders the honest
 		// availability of the insert affordance rather than a button
 		// whose every click denies.
-		"insert_text": s.cfg.InsertTextOn(),
+		"insert_text":           s.cfg.InsertTextOn(),
+		"insert_agent_composer": s.cfg.InsertAgentComposerOn(),
 	})
 }
 
@@ -795,9 +805,10 @@ func (s *Server) patchSession(w http.ResponseWriter, r *http.Request) {
 // prompt-action declaration. The frame is evidence only — never a control
 // boundary: input bytes are ordinary terminal input and are never gated on
 // this write, so an audit failure is logged loudly rather than killing the
-// session (the operator's terminal must keep working). Fields are bounded:
-// audit argv is forever, and client-declared text is evidence metadata, not
-// a payload channel. Rows are written only while the operator opt-in is on —
+// session (the operator's terminal must keep working). Fields are bounded,
+// closed-vocabulary where structural, and corroborated against the server's
+// own prompt projection; the tool is server-derived rather than client
+// claimed. Rows are written only while the operator opt-in is on —
 // the frame cannot legitimately exist otherwise (the client never saw machine
 // input bytes), so an off deployment treats it as the protocol anomaly it is.
 func (s *Server) auditPromptAnswer(ctx context.Context, actor *auth.Principal, sessionID string, m ctl) {
@@ -805,8 +816,12 @@ func (s *Server) auditPromptAnswer(ctx context.Context, actor *auth.Principal, s
 		return
 	}
 	kind, label, mode := strings.TrimSpace(m.Kind), strings.TrimSpace(m.Label), strings.TrimSpace(m.Mode)
-	if kind == "" || label == "" || (mode != "send" && mode != "insert") {
+	if !validPromptAnswerKind(kind) || label == "" || (mode != "send" && mode != "insert") {
 		return // malformed evidence is not evidence — the row would lie
+	}
+	truth, ok := s.promptTruthFor(sessionID)
+	if !ok || !corroboratedPromptAnswer(truth.match, kind, label) {
+		return // uncorroborated client claims are protocol anomalies, never audit truth
 	}
 	if len(label) > 200 {
 		label = label[:200]
@@ -815,7 +830,7 @@ func (s *Server) auditPromptAnswer(ctx context.Context, actor *auth.Principal, s
 		Actor:  actor,
 		Action: "session.prompt_answer",
 		Target: sessionID,
-		Argv:   []string{kind, label, mode},
+		Argv:   []string{truth.tool, kind, label, mode},
 		Risk:   broker.RiskControlled,
 	}
 	// Survive client disconnect — the declaration was received, and its
@@ -854,13 +869,27 @@ func (s *Server) handleInsertText(ctx context.Context, c *websocket.Conn, actor 
 	}
 	// Evidence gathering is invocation-priced — microseconds for a local
 	// master read, two remote round trips for SSH — and must never stall
-	// the socket's read loop: the operator's keystrokes share it. The
-	// invocation completes asynchronously; the catalog ordering contract
-	// is unaffected because declaration, audit, and grant sequence inside
-	// this one invocation and the client serializes its own invocations.
-	go s.completeInsertText(ctx, c, actor, sessionID, len(m.Payload), m.OpID, deny, func() (inserttext.Class, inserttext.Denial) {
-		return sess.InputContext(ctx)
-	})
+	// the socket's read loop: the operator's keystrokes share it. Admission
+	// is server-enforced because the client queue is not a trust boundary.
+	release, ok := s.acquireInsert(sessionID)
+	if !ok {
+		deny(string(inserttext.DenyClassificationBusy))
+		return
+	}
+	go func() {
+		defer release()
+		s.completeInsertText(ctx, c, actor, sessionID, len(m.Payload), m.OpID, deny, func() (inserttext.Class, inserttext.Denial) {
+			return sess.InputContext(ctx)
+		})
+	}()
+}
+
+// insertClassPermitted applies the second, class-specific operator gate.
+// Canonical input and shell line editing ride TU_INSERT_TEXT; the composer
+// class has a different immediate-key-adjacent risk profile and therefore
+// requires its own explicit opt-in even when general insertion is on.
+func (s *Server) insertClassPermitted(class inserttext.Class) bool {
+	return class != inserttext.ClassAgentComposer || s.cfg.InsertAgentComposerOn()
 }
 
 // completeInsertText is the async second half of one insert invocation:
@@ -870,7 +899,21 @@ func (s *Server) handleInsertText(ctx context.Context, c *websocket.Conn, actor 
 func (s *Server) completeInsertText(ctx context.Context, c *websocket.Conn, actor *auth.Principal, sessionID string, payloadBytes int, opID string, deny func(string), classify func() (inserttext.Class, inserttext.Denial)) {
 	class, d := classify()
 	if d != "" {
+		if !inserttext.ValidDenial(d) {
+			d = inserttext.DenyEvidenceUnavailable
+		}
 		deny(string(d))
+		return
+	}
+	if !inserttext.ValidClass(class) {
+		// A positive grant needs exactly one registered positive class. An
+		// empty or unknown class is evidence failure even when produced by
+		// an internal path — never an audit row with an invented shape.
+		deny(string(inserttext.DenyEvidenceUnavailable))
+		return
+	}
+	if !s.insertClassPermitted(class) {
+		deny(string(inserttext.DenyComposerOptInOff))
 		return
 	}
 	op := broker.Op{

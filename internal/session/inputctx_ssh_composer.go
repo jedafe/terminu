@@ -3,16 +3,15 @@
 // tool version, but the version must be the ENDPOINT's own — a binary
 // probed anywhere else is no evidence about what runs remotely. The
 // standard is therefore the same invocation-time zero-staleness shape
-// as the base probes: readlink the running process's exe, execute the
-// licensed --version shape against exactly that binary, evaluate the
+// as the base probes: execute the running process's own proc-exe inode
+// inside before/after endpoint stat identity revalidation, evaluate the
 // pin constraint, then re-detect over the central screen mirror's
-// frozen frame. Four probes worst case, invocation-priced, rare by
+// frozen frame. Five probes worst case, invocation-priced, rare by
 // construction — and every failure is absence, never a positive.
 package session
 
 import (
 	"context"
-	"strconv"
 
 	"github.com/jedafe/terminu/internal/adapter"
 	"github.com/jedafe/terminu/internal/domain"
@@ -61,18 +60,14 @@ func (s *ptySession) sshComposerEvidence(ctx context.Context, fg proc.Info, prob
 	m := s.mgr
 
 	// Links 2+3: target-correct version proof against the kernel's own
-	// inode. One round trip, zero path substitution windows: a replaced
-	// or deleted binary path cannot substitute a successor version for
-	// the running process's truth, because no path resolution ever
-	// happens — execution is by proc-exe inode reference.
-	procExe := "/proc/" + strconv.Itoa(fg.PID) + "/exe"
-	out, err := m.probeSSH(ctx, probes.conn, probes.profileID,
-		[]string{procExe, "--version"}, probes.timeout)
-	if err != nil {
-		return false
-	}
-	version := adapter.ExtractVersion(string(out), ad.Pin().VersionPattern)
-	if version == "" || !adapter.Satisfies(ad.Pin().Constraint, version) {
+	// inode, valid only across a before/after endpoint stat identity
+	// revalidation. /proc/<pid>/exe is a live kernel reference, not a
+	// frozen one: a process can die and its pid can recycle inside the
+	// measurement window, so the version execution counts only when the
+	// same executable inode is present on both sides of it.
+	status, _, _, measured := m.measureSSHPinOnConn(ctx, probes.conn, probes.profileID,
+		"ssh.insert_evidence", ad.Pin(), fg.PID, probes.timeout, m.pinProbeOutputCap())
+	if !measured || status != adapter.PinVerified {
 		return false
 	}
 

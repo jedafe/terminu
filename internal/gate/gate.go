@@ -32,6 +32,11 @@ const (
 	ReasonOnDemand
 	// ReasonProcessChange — foreground process changed between ticks.
 	ReasonProcessChange
+	// ReasonProcessEvidence — the remote process-table evidence refresh
+	// observed a binding edge. SSH foreground truth is scrape-derived, so
+	// waiting for output to notice the edge would strand exactly the idle
+	// prompt the evidence plane exists to detect.
+	ReasonProcessEvidence
 )
 
 func (r Reason) String() string {
@@ -46,6 +51,8 @@ func (r Reason) String() string {
 		return "on_demand"
 	case ReasonProcessChange:
 		return "process_change"
+	case ReasonProcessEvidence:
+		return "process_evidence"
 	}
 	return "unknown"
 }
@@ -76,8 +83,9 @@ type Gate struct {
 	tick       time.Duration
 	bottomRows int
 
-	frames   atomic.Uint64
-	requests chan struct{}
+	frames           atomic.Uint64
+	requests         chan struct{}
+	evidenceRequests chan struct{}
 
 	// Events coalesces: buffer of 1 means "a scan is already queued" —
 	// extra reasons dropped lose nothing, Detect reads current state.
@@ -107,11 +115,12 @@ func New(quiescence time.Duration, bottomRows int) *Gate {
 		tick = 250 * time.Millisecond
 	}
 	return &Gate{
-		quiescence: quiescence,
-		tick:       tick,
-		bottomRows: bottomRows,
-		requests:   make(chan struct{}, 1),
-		Events:     make(chan Event, 1),
+		quiescence:       quiescence,
+		tick:             tick,
+		bottomRows:       bottomRows,
+		requests:         make(chan struct{}, 1),
+		evidenceRequests: make(chan struct{}, 1),
+		Events:           make(chan Event, 1),
 	}
 }
 
@@ -127,6 +136,17 @@ func (g *Gate) Request() {
 	}
 }
 
+// RequestProcessEvidence fires after a remote process-table refresh whose
+// binding edge is already known. This is not a periodic procfs poll: the
+// scrape cadence owns the expensive remote evidence collection, and this
+// request only admits its changed result into the detection pipeline.
+func (g *Gate) RequestProcessEvidence() {
+	select {
+	case g.evidenceRequests <- struct{}{}:
+	default:
+	}
+}
+
 // Run is the gate loop — one goroutine per session, stopped by stop
 // (the session's done channel). All Source reads happen here.
 func (g *Gate) Run(stop <-chan struct{}, src Source) {
@@ -138,6 +158,8 @@ func (g *Gate) Run(stop <-chan struct{}, src Source) {
 			return
 		case <-g.requests:
 			g.emit(Event{Reason: ReasonOnDemand, FG: g.fg(src)})
+		case <-g.evidenceRequests:
+			g.emit(Event{Reason: ReasonProcessEvidence, FG: g.fg(src)})
 		case now := <-tk.C:
 			g.tickOnce(now, src)
 		}

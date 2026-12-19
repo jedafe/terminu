@@ -113,16 +113,15 @@ export class SessionClient {
 	private live = false;
 	private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 	private helloAt = 0;
-	// at most one insert invocation is EVER in flight. The wire protocol
-	// carries no invocation correlation — a result is attributable only
-	// because exactly one invocation is outstanding — so invocations
-	// serialize through insertTail: a second request queues behind the
-	// first's settlement rather than replacing it, because a replaced
-	// invocation's grant would otherwise arrive and release the wrong
-	// payload's bytes (the association defect this queue exists to
-	// close). The ordering contract lives entirely inside the one
-	// in-flight invocation: bytes flow only after that invocation's own
-	// applied grant, on this same connection, never before.
+	// At most one insert invocation is ever in flight even though op_id
+	// now carries exact attribution: serialization keeps the operator's
+	// ordering honest and prevents a second payload from queueing behind
+	// evidence gathered for a different terminal moment. The token still
+	// matters because a client can abandon an invocation while its
+	// connection lives; a late answer must never release the successor's
+	// bytes merely because it arrives in the successor's slot. Bytes flow
+	// only after the pending invocation's own applied grant, on this same
+	// connection, never before.
 	private pendingInsert: {
 		payload: string;
 		opID: string;
@@ -253,10 +252,10 @@ export class SessionClient {
 		};
 	}
 
-	send(bytes: Uint8Array | string) {
-		if (this.ws?.readyState === WebSocket.OPEN) {
-			this.ws.send(typeof bytes === 'string' ? new TextEncoder().encode(bytes) : bytes);
-		}
+	send(bytes: Uint8Array | string): boolean {
+		if (this.ws?.readyState !== WebSocket.OPEN) return false;
+		this.ws.send(typeof bytes === 'string' ? new TextEncoder().encode(bytes) : bytes);
+		return true;
 	}
 
 	resize(cols: number, rows: number) {
@@ -269,10 +268,10 @@ export class SessionClient {
 	// the catalog ordering contract: the server writes the brokered audit
 	// evidence, and ordering is guaranteed because declaration and bytes
 	// share this one connection. The audit is evidence, never a gate.
-	promptAnswer(kind: string, label: string, mode: 'send' | 'insert') {
-		if (this.ws?.readyState === WebSocket.OPEN) {
-			this.ws.send(JSON.stringify({ type: 'prompt_answer', kind, label, mode }));
-		}
+	promptAnswer(kind: string, label: string, mode: 'send' | 'insert'): boolean {
+		if (this.ws?.readyState !== WebSocket.OPEN) return false;
+		this.ws.send(JSON.stringify({ type: 'prompt_answer', kind, label, mode }));
+		return true;
 	}
 
 	// requestInsert carries one insert-no-enter invocation through the
