@@ -1,0 +1,464 @@
+// Ref: .teos/sections/07-file-manager.md — local provider, declared-roots
+// confinement. The entire security model is root confinement enforced
+// server-side on every operation:
+//
+//   - Resolution is lexical cleaning PLUS symlink evaluation of the
+//     deepest existing ancestor chain, re-checked against the evaluated
+//     root prefix. Lexical cleaning alone is defeated by symlinks;
+//     symlink evaluation alone cannot answer for not-yet-existing write
+//     targets. Both halves are required.
+//   - Escape is rejection, never correction — no clamping, ever.
+//   - Evaluation is a confinement CHECK only; operations run against the
+//     LEXICAL path. Acting on the evaluated path would invert symlink
+//     semantics: deleting /root/link must remove the link, never the
+//     target tree it points at.
+//   - Operations act on the lexically CLEANED path, never the raw one.
+//     This is what makes confinement sound in the presence of ".." after
+//     symlink components: kernel resolution of x/.. when x is a symlink
+//     pops inside the target, which lexical cleaning cannot model — but
+//     since the cleaned path is what reaches the OS, resolution and
+//     evaluation describe the same path-shape. The residual is semantic,
+//     not security: x/.. through an inside-root symlink serves the root
+//     instead of the symlink target's parent — inside-confined either
+//     way, and priced with the TOCTOU note below.
+//   - Operations that FOLLOW the terminal symlink (read/write/list/
+//     mkdir) evaluate the full chain; operations ON the object as an
+//     object (delete/rename/stat) evaluate the parent chain only — the
+//     terminal link itself is root-internal truth, and an escaping
+//     symlink must remain deletable or it becomes permanent litter.
+//
+// TOCTOU is priced, not pretended away: evaluation and use are separate
+// instants, and a hostile local actor racing symlink swaps inside a
+// declared root can theoretically win the gap. The mitigation is
+// operator posture — declare roots over directories hostile actors do
+// not control.
+package files
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"syscall"
+)
+
+var aliasShape = regexp.MustCompile(`^[a-z0-9-]+$`)
+
+// ParseLocalRoots validates the TU_FILE_LOCAL_ROOTS declaration shape:
+// comma-separated alias=/absolute/path pairs. Invalid aliases,
+// non-absolute paths, empty values, and duplicate aliases are boot-time
+// configuration failures — honest errors, never silent drops.
+func ParseLocalRoots(decl string) (map[string]string, error) {
+	roots := map[string]string{}
+	decl = strings.TrimSpace(decl)
+	if decl == "" {
+		return roots, nil
+	}
+	for _, pair := range strings.Split(decl, ",") {
+		alias, path, ok := strings.Cut(strings.TrimSpace(pair), "=")
+		if !ok || alias == "" || path == "" {
+			return nil, fmt.Errorf("local root %q is not alias=/absolute/path", pair)
+		}
+		if !aliasShape.MatchString(alias) {
+			return nil, fmt.Errorf("local root alias %q must match [a-z0-9-]", alias)
+		}
+		if !filepath.IsAbs(path) {
+			return nil, fmt.Errorf("local root %q path %q is not absolute", alias, path)
+		}
+		if _, dup := roots[alias]; dup {
+			return nil, fmt.Errorf("duplicate local root alias %q", alias)
+		}
+		roots[alias] = filepath.Clean(path)
+	}
+	return roots, nil
+}
+
+// Local serves the `local` instance confined to declared roots. roots is
+// alias → absolute path as declared; construction evaluates each root
+// once so prefix comparison is meaningful, and a missing/non-directory
+// root is a boot-time failure, not a runtime surprise.
+type Local struct {
+	roots map[string]string // alias → evaluated absolute root
+}
+
+func NewLocal(declared map[string]string) (*Local, error) {
+	roots := make(map[string]string, len(declared))
+	for alias, path := range declared {
+		evaluated, err := filepath.EvalSymlinks(path)
+		if err != nil {
+			return nil, fmt.Errorf("local root %q: %w", alias, err)
+		}
+		st, err := os.Stat(evaluated)
+		if err != nil {
+			return nil, fmt.Errorf("local root %q: %w", alias, err)
+		}
+		if !st.IsDir() {
+			return nil, fmt.Errorf("local root %q is not a directory", alias)
+		}
+		roots[alias] = evaluated
+	}
+	return &Local{roots: roots}, nil
+}
+
+// evalDeepest resolves symlinks as far down the path as existence
+// allows: the deepest existing ancestor chain is fully evaluated, and
+// the non-existent remainder is re-joined lexically. This is the only
+// honest answer for write targets that do not exist yet — evaluation
+// alone cannot speak for them, and lexical cleaning alone cannot speak
+// for symlinks in the chain.
+func evalDeepest(path string) (string, error) {
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		return resolved, nil
+	}
+	var tail []string
+	cur := path
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", fmt.Errorf("no existing ancestor for %q", path)
+		}
+		tail = append([]string{filepath.Base(cur)}, tail...)
+		cur = parent
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			parts := append([]string{resolved}, tail...)
+			return filepath.Join(parts...), nil
+		}
+	}
+}
+
+// resolve maps an instance-relative path to its confined lexical form.
+// followTerminal selects object-level (false: delete/rename/stat) versus
+// chain-level (true: read/write/list/mkdir) confinement per the rules
+// above. The returned path is the LEXICAL form — operations must use it,
+// because the operating system's own resolution is what the check
+// validated.
+func (p *Local) resolve(path string, followTerminal bool) (string, error) {
+	if !strings.HasPrefix(path, "/") {
+		return "", fmt.Errorf("path %q is not rooted", path)
+	}
+	rest := strings.TrimPrefix(path, "/")
+	alias, rel, _ := strings.Cut(rest, "/")
+	root, ok := p.roots[alias]
+	if !ok {
+		return "", fmt.Errorf("%w: no such root %q", ErrNotExist, alias)
+	}
+	// Lexical traversal is rejection, never correction: a ".." pop above
+	// the declared root is an escape ATTEMPT, and cleaning it away would
+	// silently serve a different path than the caller named — exactly
+	// the clamping lie the contract forbids. Pops that stay inside the
+	// root are ordinary posix normalization and remain legal.
+	depth := 0
+	for _, seg := range strings.Split(rel, "/") {
+		switch seg {
+		case "", ".":
+		case "..":
+			depth--
+			if depth < 0 {
+				return "", fmt.Errorf("%w: %s", ErrEscapesRoot, path)
+			}
+		default:
+			depth++
+		}
+	}
+	lexical := filepath.Join(root, filepath.Clean("/"+rel))
+	atRoot := rel == "" || filepath.Clean(rel) == "."
+	if atRoot && !followTerminal {
+		// The object-level operation names the root boundary itself; the
+		// root is trivially inside itself, and evaluating its parent
+		// would reject the boundary by construction.
+		return lexical, nil
+	}
+	checkTarget := lexical
+	if !followTerminal {
+		checkTarget = filepath.Dir(lexical)
+	}
+	evaluated, err := evalDeepest(checkTarget)
+	if err != nil {
+		return "", fmt.Errorf("%w: %v", ErrNotExist, err)
+	}
+	if evaluated != root && !strings.HasPrefix(evaluated, root+string(os.PathSeparator)) {
+		return "", fmt.Errorf("%w: %s", ErrEscapesRoot, path)
+	}
+	return lexical, nil
+}
+
+// atInstanceRoot reports whether the path names a declared root's
+// boundary itself (/alias). Mutating the confinement boundary is not a
+// file operation — delete/rename/write of the root are rejected
+// unconditionally, whatever the operator's host permissions are.
+func (p *Local) atInstanceRoot(path string) bool {
+	if splitInstancePath(path) {
+		return false
+	}
+	rest := strings.TrimPrefix(path, "/")
+	_, rel, _ := strings.Cut(rest, "/")
+	return rel == "" || filepath.Clean(rel) == "."
+}
+
+// splitInstancePath separates the synthetic-root shape (bare "/") from
+// aliased paths; only List may operate on the synthetic root.
+func splitInstancePath(path string) (isRoot bool) {
+	return path == "" || path == "/"
+}
+
+func kindOf(mode os.FileMode) string {
+	switch {
+	case mode.IsRegular():
+		return KindFile
+	case mode.IsDir():
+		return KindDir
+	case mode&os.ModeSymlink != 0:
+		return KindSymlink
+	default:
+		return KindOther
+	}
+}
+
+func mapErr(err error) error {
+	switch {
+	case err == nil:
+		return nil
+	case os.IsNotExist(err):
+		return fmt.Errorf("%w: %v", ErrNotExist, err)
+	case errors.Is(err, syscall.ENOTEMPTY):
+		// Ordered before IsExist deliberately: Go's os.IsExist matches
+		// ENOTEMPTY (a non-empty directory exists), but the contract's
+		// honest answer for a non-recursive delete is ErrNotEmpty.
+		return fmt.Errorf("%w: %v", ErrNotEmpty, err)
+	case os.IsExist(err):
+		return fmt.Errorf("%w: %v", ErrExist, err)
+	case errors.Is(err, syscall.EISDIR):
+		return fmt.Errorf("%w: directory is not a byte stream", ErrUnsupported)
+	case errors.Is(err, syscall.EXDEV):
+		return fmt.Errorf("%w: cross-device rename", ErrUnsupported)
+	default:
+		return err
+	}
+}
+
+func entryOf(name string, info os.FileInfo, dir string) FileEntry {
+	kind := kindOf(info.Mode())
+	e := FileEntry{
+		Name:    name,
+		Kind:    kind,
+		Size:    info.Size(),
+		ModTime: info.ModTime(),
+	}
+	if kind == KindSymlink {
+		if target, err := os.Readlink(filepath.Join(dir, name)); err == nil {
+			e.Target = target
+		}
+	}
+	return e
+}
+
+func (p *Local) List(ctx context.Context, path string) ([]FileEntry, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	// The synthetic instance root lists the declared roots themselves —
+	// the only coherent browsing shape, and the same one s3 bucket
+	// listing takes. These entries are namespace truth, not filesystem
+	// objects.
+	if splitInstancePath(path) {
+		var out []FileEntry
+		for alias := range p.roots {
+			out = append(out, FileEntry{Name: alias, Kind: KindDir, Size: -1})
+		}
+		return out, nil
+	}
+	lexical, err := p.resolve(path, true)
+	if err != nil {
+		return nil, err
+	}
+	dirents, err := os.ReadDir(lexical)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	var out []FileEntry
+	for _, de := range dirents {
+		info, err := de.Info()
+		if err != nil {
+			// A child racing deletion mid-listing is honest absence, not
+			// a failed listing.
+			continue
+		}
+		out = append(out, entryOf(de.Name(), info, lexical))
+	}
+	return out, nil
+}
+
+// Stat is object truth — lstat semantics. A symlink is described as a
+// symlink with its target exactly as listings report it; visibility of
+// filesystem truth is not a confinement escape. Parent-chain confinement
+// still applies: an object whose parent chain exits the root is outside,
+// whatever its own terminal component is.
+func (p *Local) Stat(ctx context.Context, path string) (FileMeta, error) {
+	if err := ctx.Err(); err != nil {
+		return FileMeta{}, err
+	}
+	if splitInstancePath(path) {
+		return FileMeta{}, fmt.Errorf("%w: synthetic root has no metadata", ErrUnsupported)
+	}
+	lexical, err := p.resolve(path, false)
+	if err != nil {
+		return FileMeta{}, err
+	}
+	info, err := os.Lstat(lexical)
+	if err != nil {
+		return FileMeta{}, mapErr(err)
+	}
+	e := entryOf(filepath.Base(lexical), info, filepath.Dir(lexical))
+	return FileMeta{Kind: e.Kind, Size: e.Size, ModTime: e.ModTime, Target: e.Target}, nil
+}
+
+func (p *Local) Read(ctx context.Context, path string, off int64) (io.ReadCloser, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if splitInstancePath(path) {
+		return nil, fmt.Errorf("%w: synthetic root is not a byte stream", ErrUnsupported)
+	}
+	if off < 0 {
+		return nil, fmt.Errorf("negative offset %d", off)
+	}
+	lexical, err := p.resolve(path, true)
+	if err != nil {
+		return nil, err
+	}
+	st, err := os.Stat(lexical)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	if st.IsDir() {
+		return nil, fmt.Errorf("%w: directory is not a byte stream", ErrUnsupported)
+	}
+	f, err := os.Open(lexical)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	if _, err := f.Seek(off, io.SeekStart); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+// Write is positional. A write at offset 0 replaces content (O_TRUNC
+// first) — every in-system writer at offset 0 is a content replacement:
+// fresh upload staging, transfer restart, buffer-save. Writes at nonzero
+// offsets never truncate — they are transfer-resume chunk truth. The
+// contract's no-silent-partial rule binds: a short write is an error,
+// never a quiet success.
+func (p *Local) Write(ctx context.Context, path string, off int64, r io.Reader) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if splitInstancePath(path) {
+		return fmt.Errorf("%w: synthetic root is not writable", ErrUnsupported)
+	}
+	if off < 0 {
+		return fmt.Errorf("negative offset %d", off)
+	}
+	if p.atInstanceRoot(path) {
+		return fmt.Errorf("%w: the confinement boundary is not writable", ErrUnsupported)
+	}
+	lexical, err := p.resolve(path, true)
+	if err != nil {
+		return err
+	}
+	flags := os.O_WRONLY | os.O_CREATE
+	if off == 0 {
+		flags |= os.O_TRUNC
+	}
+	f, err := os.OpenFile(lexical, flags, 0644)
+	if err != nil {
+		return mapErr(err)
+	}
+	defer f.Close()
+	if off > 0 {
+		if _, err := f.Seek(off, io.SeekStart); err != nil {
+			return err
+		}
+	}
+	_, err = io.Copy(f, r)
+	return err
+}
+
+func (p *Local) Mkdir(ctx context.Context, path string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if splitInstancePath(path) {
+		return fmt.Errorf("%w: synthetic root is not creatable", ErrUnsupported)
+	}
+	lexical, err := p.resolve(path, true)
+	if err != nil {
+		return err
+	}
+	return mapErr(os.Mkdir(lexical, 0755))
+}
+
+func (p *Local) Rename(ctx context.Context, from, to string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if splitInstancePath(from) || splitInstancePath(to) {
+		return fmt.Errorf("%w: synthetic root is not renamable", ErrUnsupported)
+	}
+	if p.atInstanceRoot(from) || p.atInstanceRoot(to) {
+		return fmt.Errorf("%w: the confinement boundary is not renamable", ErrUnsupported)
+	}
+	lexFrom, err := p.resolve(from, false)
+	if err != nil {
+		return err
+	}
+	lexTo, err := p.resolve(to, false)
+	if err != nil {
+		return err
+	}
+	// Contract rename never replaces: a target collision is ErrExist,
+	// checked before the kernel's silently-replacing rename semantics
+	// can run. The check/act gap is operator-facing honesty, not a
+	// security boundary — confinement is already proven for both halves.
+	if _, err := os.Lstat(lexTo); err == nil {
+		return fmt.Errorf("%w: rename target exists", ErrExist)
+	} else if !os.IsNotExist(err) {
+		return mapErr(err)
+	}
+	if _, err := os.Lstat(lexFrom); err != nil {
+		return mapErr(err)
+	}
+	return mapErr(os.Rename(lexFrom, lexTo))
+}
+
+// Delete removes the object AT the path, never what it points at —
+// os.Remove/RemoveAll do not follow terminal symlinks, which is exactly
+// the object-level semantics the confinement check established. An
+// escaping symlink is deletable litter, not a protected escape.
+func (p *Local) Delete(ctx context.Context, path string, recursive bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if splitInstancePath(path) {
+		return fmt.Errorf("%w: synthetic root is not deletable", ErrUnsupported)
+	}
+	if p.atInstanceRoot(path) {
+		return fmt.Errorf("%w: the confinement boundary is not deletable", ErrUnsupported)
+	}
+	lexical, err := p.resolve(path, false)
+	if err != nil {
+		return err
+	}
+	if _, err := os.Lstat(lexical); err != nil {
+		return mapErr(err)
+	}
+	if recursive {
+		return mapErr(os.RemoveAll(lexical))
+	}
+	return mapErr(os.Remove(lexical))
+}
