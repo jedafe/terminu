@@ -134,7 +134,17 @@ func (s *Server) handleNodeDetection(nodeID string, det *ncontrol.Detection) {
 }
 
 func nodeDetectionKey(det *ncontrol.Detection, state, pinStatus, promptFP string) string {
-	return state + "|" + det.Kind + "|" + det.Confidence + "|" + det.Evidence + "|" + pinStatus + "|" + promptFP
+	// Process/tool identity participate exactly as they do in the node's
+	// own dedup key: a foreground rebind is a detection-relevant transition
+	// even when every prompt dimension is byte-identical — two different
+	// programs can present the same generic prompt shape, and the projected
+	// process truth must follow the binding rather than stranding the
+	// predecessor's name in agent.state until unrelated output arrives.
+	fgName := ""
+	if det.Process != nil {
+		fgName = det.Process.Name
+	}
+	return state + "|" + det.Kind + "|" + det.Confidence + "|" + det.Evidence + "|" + pinStatus + "|" + fgName + "|" + det.Tool + "|" + promptFP
 }
 
 func pinStatusOf(det *ncontrol.Detection) string {
