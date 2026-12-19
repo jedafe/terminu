@@ -192,7 +192,52 @@ export const api = {
 				key_type: d.key_type,
 				host_port: d.host_port
 			})
-		})
+		}),
+	// §07 file manager — instance-scoped browse/mutation plus the
+	// transfer queue. Byte routes (read/download) bypass the JSON
+	// envelope entirely; they are fetched raw by the panel.
+	fileInstances: () =>
+		req<{ instances: FileInstance[] }>('/api/files/instances'),
+	fileList: (instance: string, path: string) =>
+		req<{ entries: FileEntryView[] }>(
+			`/api/files/instances/${encodeURIComponent(instance)}/list?path=${encodeURIComponent(path)}`
+		),
+	fileStat: (instance: string, path: string) =>
+		req<FileEntryView>(
+			`/api/files/instances/${encodeURIComponent(instance)}/stat?path=${encodeURIComponent(path)}`
+		),
+	fileWrite: (instance: string, path: string, content: string) =>
+		req<{ written: number }>(
+			`/api/files/instances/${encodeURIComponent(instance)}/write?path=${encodeURIComponent(path)}`,
+			{ method: 'PUT', body: content, headers: { 'Content-Type': 'text/plain' } }
+		),
+	fileMkdir: (instance: string, path: string) =>
+		req(`/api/files/instances/${encodeURIComponent(instance)}/mkdir`, {
+			method: 'POST',
+			body: JSON.stringify({ path })
+		}),
+	fileRename: (instance: string, from: string, to: string) =>
+		req(`/api/files/instances/${encodeURIComponent(instance)}/rename`, {
+			method: 'POST',
+			body: JSON.stringify({ from, to })
+		}),
+	fileDelete: (instance: string, path: string, recursive: boolean) =>
+		req(
+			`/api/files/instances/${encodeURIComponent(instance)}?path=${encodeURIComponent(path)}&recursive=${recursive}`,
+			{ method: 'DELETE' }
+		),
+	fileBookmarks: () => req<{ bookmarks: FileBookmark[] }>('/api/files/bookmarks'),
+	fileBookmarkCreate: (instance: string, path: string, label: string) =>
+		req<FileBookmark>('/api/files/bookmarks', {
+			method: 'POST',
+			body: JSON.stringify({ instance, path, label })
+		}),
+	fileBookmarkDelete: (id: string) => req(`/api/files/bookmarks/${id}`, { method: 'DELETE' }),
+	fileTransfers: () => req<{ transfers: FileTransfer[] }>('/api/files/transfers'),
+	fileTransferCreate: (t: { instance: string; direction: string; path: string; total?: number }) =>
+		req<FileTransfer>('/api/files/transfers', { method: 'POST', body: JSON.stringify(t) }),
+	fileTransferCancel: (id: string) => req(`/api/files/transfers/${id}/cancel`, { method: 'POST' }),
+	fileTransferRetry: (id: string) => req(`/api/files/transfers/${id}/retry`, { method: 'POST' })
 };
 
 export interface Session {
@@ -664,4 +709,87 @@ export interface NodeOperation {
 	node_id?: string;
 	failure_class?: string;
 	endpoint?: { host: string; user: string; port: number };
+}
+
+// §07 file manager shapes — entries are name-only (the caller knows the
+// directory it listed); kind is the closed vocabulary.
+export interface FileInstance {
+	id: string;
+	kind: string;
+	label: string;
+}
+
+export interface FileEntryView {
+	name: string;
+	kind: string; // file | dir | symlink | other
+	size: number;
+	mod_time?: string;
+	target?: string;
+}
+
+export interface FileBookmark {
+	id: string;
+	instance: string;
+	path: string;
+	label: string;
+}
+
+export interface FileTransfer {
+	id: string;
+	instance: string;
+	direction: string;
+	path: string;
+	state: string; // queued | active | done | error | cancelled
+	total_bytes?: number | null;
+	completed_bytes: number;
+	error?: string;
+	generation: number;
+	created_at?: string;
+	updated_at?: string;
+}
+
+// fileReadBytes fetches the preview/read surface raw — the byte routes
+// are octet-stream, never envelope JSON. truncated is honest through the
+// server header.
+export async function fileReadBytes(
+	instance: string,
+	path: string,
+	off = 0
+): Promise<{ bytes: Uint8Array; truncated: boolean }> {
+	const res = await fetch(
+		`/api/files/instances/${encodeURIComponent(instance)}/read?path=${encodeURIComponent(path)}&off=${off}`,
+		{ credentials: 'same-origin' }
+	);
+	if (!res.ok) {
+		const body = await res.json().catch(() => ({}));
+		const e = body?.error ?? {};
+		throw new ApiError(e.code ?? 'internal', res.status, e.message ?? res.statusText);
+	}
+	return {
+		bytes: new Uint8Array(await res.arrayBuffer()),
+		truncated: res.headers.get('X-Truncated') === 'true'
+	};
+}
+
+// fileTransferDownloadURL is the transfer-scoped byte stream — opened
+// directly as a navigation/anchor target so the browser streams without
+// a memory copy.
+export function fileTransferDownloadURL(id: string, off = 0): string {
+	return `/api/files/transfers/${id}/download?off=${off}`;
+}
+
+// fileAdmitChunk pushes one offset-addressed chunk — pure binary body,
+// offset in the catalogued header.
+export async function fileAdmitChunk(id: string, off: number, chunk: Blob): Promise<void> {
+	const res = await fetch(`/api/files/transfers/${id}/chunk`, {
+		method: 'PUT',
+		credentials: 'same-origin',
+		headers: { 'X-Chunk-Offset': String(off) },
+		body: chunk
+	});
+	if (!res.ok) {
+		const body = await res.json().catch(() => ({}));
+		const e = body?.error ?? {};
+		throw new ApiError(e.code ?? 'internal', res.status, e.message ?? res.statusText);
+	}
 }

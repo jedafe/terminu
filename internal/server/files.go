@@ -1,0 +1,611 @@
+// Ref: .teos/sections/07-file-manager.md — the file-manager HTTP surface.
+// Every byte and every mutation flows through these routes; the feature
+// is default-off (TU_FILES_ENABLED) and honest-empty when disabled.
+// Broker/risk gating of mutations lands in 10.08 — this task wires the
+// surface and the transfer engine; the master switch stays the boundary.
+package server
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"path/filepath"
+	"strconv"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jedafe/terminu/internal/conn"
+	"github.com/jedafe/terminu/internal/db/gen"
+	"github.com/jedafe/terminu/internal/files"
+	"github.com/jedafe/terminu/internal/session"
+)
+
+// fileSurface is the server-side file-manager wiring: providers for the
+// static instances, resolution machinery for sftp, the transfer engine.
+type fileSurface struct {
+	engine *files.Engine
+	local  *files.Local // nil when no roots declared — never implicit /
+	s3     *files.S3    // nil when no endpoint configured
+	ssh    *conn.Manager
+	q      *gen.Queries
+
+	previewMax int64
+	writeMax   int64
+}
+
+// SetFiles wires the surface's providers. The engine is NOT a parameter:
+// it needs the surface's resolver while the surface needs the engine —
+// the circularity resolves through EnableFileEngine below.
+func (s *Server) SetFiles(local *files.Local, s3p *files.S3, previewMaxKB, writeMaxKB int) {
+	s.files = &fileSurface{
+		local: local, s3: s3p, ssh: s.sshConn, q: s.q,
+		previewMax: int64(previewMaxKB) * 1024, writeMax: int64(writeMaxKB) * 1024,
+	}
+}
+
+// EnableFileEngine assembles the transfer engine against the wired
+// surface, publishes progress through the events bus, and runs boot
+// recovery — rows live across the restart become honest interrupted
+// truth before the first request lands.
+func (s *Server) EnableFileEngine(bus *session.EventBus, chunkKB, maxInFlight int) error {
+	if s.files == nil {
+		return errors.New("file surface not wired")
+	}
+	emit := func(f files.ProgressFrame) {
+		if bus == nil {
+			return
+		}
+		bus.Pub(session.Event{
+			Type: "files.progress", TransferID: f.TransferID, Instance: f.Instance,
+			Direction: f.Direction, Done: f.Done, Total: f.Total, State: f.State,
+		})
+	}
+	eng := files.NewEngine(s.q, s.files.resolveProvider, emit, files.EngineConfig{
+		ChunkBytes:  int64(chunkKB) * 1024,
+		MaxInFlight: maxInFlight,
+		StagingDir:  filepath.Join(s.cfg.DataDir, "file-staging"),
+	})
+	s.files.engine = eng
+	n, err := eng.RecoverAtBoot(context.Background())
+	if err != nil {
+		return fmt.Errorf("boot recovery: %w", err)
+	}
+	if n > 0 {
+		fmt.Printf("file transfers: %d live row(s) interrupted by restart — honest error state, retry carries cursors forward\n", n)
+	}
+	return nil
+}
+
+// resolveProvider implements the engine's ProviderResolver shape against
+// the instance vocabulary: local / s3 / sftp:<profile_id>.
+func (fs *fileSurface) resolveProvider(ctx context.Context, instance string) (files.StorageProvider, error) {
+	switch {
+	case instance == "local":
+		if fs.local == nil {
+			return nil, errInstanceUnknown
+		}
+		return fs.local, nil
+	case instance == "s3":
+		if fs.s3 == nil {
+			return nil, errInstanceUnknown
+		}
+		return fs.s3, nil
+	default:
+		profileID, ok := files.ParseSFTPInstance(instance)
+		if !ok {
+			return nil, errInstanceUnknown
+		}
+		if fs.ssh == nil {
+			return nil, errInstanceUnknown
+		}
+		resolve := func(ctx context.Context, id string) (conn.Profile, error) {
+			numeric, err := strconv.ParseInt(id, 10, 64)
+			if err != nil {
+				return conn.Profile{}, fmt.Errorf("profile id %q is not numeric", id)
+			}
+			row, err := fs.q.GetSSHProfile(ctx, numeric)
+			if err != nil {
+				return conn.Profile{}, err
+			}
+			return conn.Profile{
+				ID:        fmt.Sprintf("%d", row.ID),
+				Host:      row.Host,
+				Port:      int(row.Port),
+				User:      row.User,
+				AuthKind:  row.AuthKind,
+				SecretRef: row.SecretRef.String,
+			}, nil
+		}
+		dial := files.SFTPDialerForProfile(fs.ssh, resolve, profileID)
+		return files.NewSFTP(dial), nil
+	}
+}
+
+var errInstanceUnknown = errors.New("instance unknown")
+
+// requireFiles gates every file route on the master switch — off means
+// honest not-found, per the env catalog contract.
+func (s *Server) requireFiles(w http.ResponseWriter) bool {
+	if s.files == nil || s.files.engine == nil {
+		writeErr(w, http.StatusNotFound, "not_found", "file manager is not enabled")
+		return false
+	}
+	return true
+}
+
+// providerError maps the closed sentinel vocabulary onto the registered
+// API error codes exactly — never a sentence-shaped leak.
+func providerError(w http.ResponseWriter, err error) bool {
+	switch {
+	case errors.Is(err, errInstanceUnknown):
+		writeErr(w, http.StatusNotFound, "not_found", "unknown file instance")
+	case errors.Is(err, files.ErrNotExist):
+		writeErr(w, http.StatusNotFound, "file_not_found", "path does not exist in the provider")
+	case errors.Is(err, files.ErrExist):
+		writeErr(w, http.StatusConflict, "file_exists", "target exists")
+	case errors.Is(err, files.ErrNotEmpty):
+		writeErr(w, http.StatusConflict, "file_not_empty", "directory is not empty")
+	case errors.Is(err, files.ErrEscapesRoot):
+		writeErr(w, http.StatusForbidden, "path_escapes_root", "path escapes the declared root")
+	case errors.Is(err, files.ErrTooLarge):
+		writeErr(w, http.StatusRequestEntityTooLarge, "file_too_large", "payload exceeds the catalogued cap")
+	case errors.Is(err, files.ErrUnsupported):
+		writeErr(w, http.StatusConflict, "provider_unsupported_op", "operation unsupported by provider")
+	case errors.Is(err, files.ErrTransferConflict):
+		writeErr(w, http.StatusConflict, "transfer_conflict", err.Error())
+	default:
+		return false
+	}
+	return true
+}
+
+// fileEntryJSON is the wire shape — entries are name-only (the caller
+// knows the directory it listed), kind is the closed vocabulary string,
+// target carries symlink truth.
+type fileEntryJSON struct {
+	Name    string `json:"name"`
+	Kind    string `json:"kind"`
+	Size    int64  `json:"size"`
+	ModTime string `json:"mod_time,omitempty"`
+	Target  string `json:"target,omitempty"`
+}
+
+func entryJSON(e files.FileEntry) fileEntryJSON {
+	j := fileEntryJSON{Name: e.Name, Kind: e.Kind, Size: e.Size, Target: e.Target}
+	if !e.ModTime.IsZero() {
+		j.ModTime = e.ModTime.UTC().Format(time.RFC3339)
+	}
+	return j
+}
+
+func (s *Server) filesProvider(w http.ResponseWriter, r *http.Request) (files.StorageProvider, string, bool) {
+	instance := r.PathValue("instance")
+	prov, err := s.files.resolveProvider(r.Context(), instance)
+	if err != nil {
+		providerError(w, err)
+		return nil, "", false
+	}
+	return prov, instance, true
+}
+
+// --- instances -------------------------------------------------------
+
+func (s *Server) listFileInstances(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFiles(w) {
+		return
+	}
+	type instanceJSON struct {
+		ID    string `json:"id"`
+		Kind  string `json:"kind"`
+		Label string `json:"label"`
+	}
+	out := []instanceJSON{}
+	if s.files.local != nil {
+		out = append(out, instanceJSON{ID: "local", Kind: "local", Label: "Local filesystem"})
+	}
+	if s.files.s3 != nil {
+		out = append(out, instanceJSON{ID: "s3", Kind: "s3", Label: "S3 object storage"})
+	}
+	if s.files.ssh != nil {
+		profiles, err := s.q.ListSSHProfiles(r.Context())
+		if err == nil {
+			for _, p := range profiles {
+				out = append(out, instanceJSON{
+					ID:    files.SFTPInstanceID(fmt.Sprintf("%d", p.ID)),
+					Kind:  "sftp",
+					Label: fmt.Sprintf("%s@%s:%d", p.User, p.Host, p.Port),
+				})
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"instances": out})
+}
+
+// --- browse / read ---------------------------------------------------
+
+func (s *Server) listFiles(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFiles(w) {
+		return
+	}
+	prov, _, ok := s.filesProvider(w, r)
+	if !ok {
+		return
+	}
+	ents, err := prov.List(r.Context(), r.URL.Query().Get("path"))
+	if err != nil {
+		if providerError(w, err) {
+			return
+		}
+		writeErr(w, http.StatusBadGateway, "provider_unavailable", err.Error())
+		return
+	}
+	out := []fileEntryJSON{}
+	for _, e := range ents {
+		out = append(out, entryJSON(e))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"entries": out})
+}
+
+func (s *Server) statFile(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFiles(w) {
+		return
+	}
+	prov, _, ok := s.filesProvider(w, r)
+	if !ok {
+		return
+	}
+	meta, err := prov.Stat(r.Context(), r.URL.Query().Get("path"))
+	if err != nil {
+		if providerError(w, err) {
+			return
+		}
+		writeErr(w, http.StatusBadGateway, "provider_unavailable", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, entryJSON(files.FileEntry{
+		Name: pathBase(r.URL.Query().Get("path")),
+		Kind: meta.Kind, Size: meta.Size, ModTime: meta.ModTime, Target: meta.Target,
+	}))
+}
+
+// readFile is the preview/read surface — bounded by the catalogued cap.
+// Full-file download is transfer work by contract; this shape is the
+// quick-look primitive.
+func (s *Server) readFile(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFiles(w) {
+		return
+	}
+	prov, _, ok := s.filesProvider(w, r)
+	if !ok {
+		return
+	}
+	path := r.URL.Query().Get("path")
+	off, _ := strconv.ParseInt(r.URL.Query().Get("off"), 10, 64)
+	rc, err := prov.Read(r.Context(), path, off)
+	if err != nil {
+		if providerError(w, err) {
+			return
+		}
+		writeErr(w, http.StatusBadGateway, "provider_unavailable", err.Error())
+		return
+	}
+	defer rc.Close()
+	// Cap plus one byte of truth: the truncated flag must be honest.
+	buf, err := io.ReadAll(io.LimitReader(rc, s.files.previewMax+1))
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, "provider_unavailable", err.Error())
+		return
+	}
+	truncated := int64(len(buf)) > s.files.previewMax
+	if truncated {
+		buf = buf[:s.files.previewMax]
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	if truncated {
+		w.Header().Set("X-Truncated", "true")
+	}
+	w.WriteHeader(http.StatusOK)
+	w.Write(buf)
+}
+
+// --- mutations (broker gating lands in 10.08) -------------------------
+
+func (s *Server) writeFile(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFiles(w) {
+		return
+	}
+	prov, _, ok := s.filesProvider(w, r)
+	if !ok {
+		return
+	}
+	path := r.URL.Query().Get("path")
+	// Bounded direct write — larger payloads are transfers by contract.
+	body, err := io.ReadAll(io.LimitReader(r.Body, s.files.writeMax+1))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "bad_request", "unreadable body")
+		return
+	}
+	if int64(len(body)) > s.files.writeMax {
+		writeErr(w, http.StatusRequestEntityTooLarge, "file_too_large", "payload exceeds the direct-write cap — use a transfer")
+		return
+	}
+	// Replace semantics: write-at-zero is replacement across every provider.
+	if err := prov.Write(r.Context(), path, 0, bytes.NewReader(body)); err != nil {
+		if providerError(w, err) {
+			return
+		}
+		writeErr(w, http.StatusBadGateway, "provider_unavailable", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"written": len(body)})
+}
+
+func (s *Server) mkdirFile(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFiles(w) {
+		return
+	}
+	prov, _, ok := s.filesProvider(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		Path string `json:"path"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Path == "" {
+		writeErr(w, http.StatusBadRequest, "bad_request", "path required")
+		return
+	}
+	if err := prov.Mkdir(r.Context(), req.Path); err != nil {
+		if providerError(w, err) {
+			return
+		}
+		writeErr(w, http.StatusBadGateway, "provider_unavailable", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) renameFile(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFiles(w) {
+		return
+	}
+	prov, _, ok := s.filesProvider(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		From string `json:"from"`
+		To   string `json:"to"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.From == "" || req.To == "" {
+		writeErr(w, http.StatusBadRequest, "bad_request", "from and to required")
+		return
+	}
+	if err := prov.Rename(r.Context(), req.From, req.To); err != nil {
+		if providerError(w, err) {
+			return
+		}
+		writeErr(w, http.StatusBadGateway, "provider_unavailable", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) deleteFile(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFiles(w) {
+		return
+	}
+	prov, _, ok := s.filesProvider(w, r)
+	if !ok {
+		return
+	}
+	path := r.URL.Query().Get("path")
+	if path == "" {
+		writeErr(w, http.StatusBadRequest, "bad_request", "path required")
+		return
+	}
+	recursive := r.URL.Query().Get("recursive") == "true"
+	if err := prov.Delete(r.Context(), path, recursive); err != nil {
+		if providerError(w, err) {
+			return
+		}
+		writeErr(w, http.StatusBadGateway, "provider_unavailable", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// --- bookmarks ---------------------------------------------------------
+
+func (s *Server) listFileBookmarks(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFiles(w) {
+		return
+	}
+	rows, err := s.q.ListFileBookmarks(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "internal", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"bookmarks": rows})
+}
+
+func (s *Server) createFileBookmark(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFiles(w) {
+		return
+	}
+	var req struct {
+		Instance string `json:"instance"`
+		Path     string `json:"path"`
+		Label    string `json:"label"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Instance == "" || req.Path == "" {
+		writeErr(w, http.StatusBadRequest, "bad_request", "instance and path required")
+		return
+	}
+	// Bookmarking a path in an unknown instance would be a lie the UI
+	// cannot ever resolve — validate the instance exists.
+	if _, err := s.files.resolveProvider(r.Context(), req.Instance); err != nil {
+		providerError(w, err)
+		return
+	}
+	row, err := s.q.CreateFileBookmark(r.Context(), gen.CreateFileBookmarkParams{
+		ID: uuid.NewString(), Instance: req.Instance, Path: req.Path, Label: req.Label,
+	})
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "internal", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, row)
+}
+
+func (s *Server) deleteFileBookmark(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFiles(w) {
+		return
+	}
+	n, err := s.q.DeleteFileBookmark(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "internal", err.Error())
+		return
+	}
+	if n == 0 {
+		writeErr(w, http.StatusNotFound, "not_found", "unknown bookmark")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// --- transfers ---------------------------------------------------------
+
+func (s *Server) listFileTransfers(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFiles(w) {
+		return
+	}
+	rows, err := s.q.ListFileTransfers(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "internal", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"transfers": rows})
+}
+
+func (s *Server) createFileTransfer(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFiles(w) {
+		return
+	}
+	var req struct {
+		Instance  string `json:"instance"`
+		Direction string `json:"direction"`
+		Path      string `json:"path"`
+		Total     *int64 `json:"total,omitempty"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Instance == "" || req.Path == "" {
+		writeErr(w, http.StatusBadRequest, "bad_request", "instance and path required")
+		return
+	}
+	id := uuid.NewString()
+	var row gen.FileTransfer
+	var err error
+	switch req.Direction {
+	case "upload":
+		if req.Total == nil {
+			writeErr(w, http.StatusBadRequest, "bad_request", "uploads require declared total — the client's own file truth")
+			return
+		}
+		row, err = s.files.engine.CreateUpload(r.Context(), id, req.Instance, req.Path, *req.Total)
+	case "download":
+		row, err = s.files.engine.CreateDownload(r.Context(), id, req.Instance, req.Path)
+	default:
+		writeErr(w, http.StatusBadRequest, "bad_request", "direction must be upload or download")
+		return
+	}
+	if err != nil {
+		if providerError(w, err) {
+			return
+		}
+		writeErr(w, http.StatusConflict, "transfer_conflict", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, row)
+}
+
+func (s *Server) getFileTransfer(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFiles(w) {
+		return
+	}
+	row, err := s.q.GetFileTransfer(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "transfer_not_found", "unknown transfer")
+		return
+	}
+	writeJSON(w, http.StatusOK, row)
+}
+
+func (s *Server) admitFileChunk(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFiles(w) {
+		return
+	}
+	// The catalogued shape: offset in the X-Chunk-Offset header, body is
+	// pure binary — no envelope parsing cost on the byte path.
+	off, err := strconv.ParseInt(r.Header.Get("X-Chunk-Offset"), 10, 64)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "bad_request", "X-Chunk-Offset header required")
+		return
+	}
+	out, err := s.files.engine.AdmitChunk(r.Context(), r.PathValue("id"), off, r.Body)
+	if err != nil {
+		if providerError(w, err) {
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, "internal", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) downloadFileTransfer(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFiles(w) {
+		return
+	}
+	off, _ := strconv.ParseInt(r.URL.Query().Get("off"), 10, 64)
+	w.Header().Set("Content-Type", "application/octet-stream")
+	if err := s.files.engine.StreamDownload(r.Context(), r.PathValue("id"), off, w); err != nil {
+		// Bytes may already have flowed — only honest pre-byte errors can
+		// become error responses; mid-stream failures are truncated truth
+		// the client detects through its own byte count.
+		if providerError(w, err) {
+			return
+		}
+	}
+}
+
+func (s *Server) cancelFileTransfer(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFiles(w) {
+		return
+	}
+	if err := s.files.engine.Cancel(r.Context(), r.PathValue("id")); err != nil {
+		if providerError(w, err) {
+			return
+		}
+		writeErr(w, http.StatusNotFound, "transfer_not_found", "unknown transfer")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) retryFileTransfer(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFiles(w) {
+		return
+	}
+	if err := s.files.engine.Retry(r.Context(), r.PathValue("id")); err != nil {
+		if providerError(w, err) {
+			return
+		}
+		writeErr(w, http.StatusNotFound, "transfer_not_found", "unknown transfer")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}

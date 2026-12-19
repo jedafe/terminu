@@ -62,6 +62,18 @@ type Event struct {
 	// value belongs to. Reason is the failure class (never secret-shaped).
 	ProfileID string `json:"profile_id,omitempty"`
 	Reason    string `json:"reason,omitempty"`
+
+	// files.progress frame (catalog): {transfer_id, instance, direction,
+	// done, total, state}. Total is a pointer because null-until-honestly-
+	// known is the wire contract; Done omits at zero — the zero value IS
+	// the truth at activation, so absent reads correctly as zero bytes.
+	// State rides the shared State field; the type tag disambiguates the
+	// registry exactly as it does for ssh.connection.
+	TransferID string `json:"transfer_id,omitempty"`
+	Instance   string `json:"instance,omitempty"`
+	Direction  string `json:"direction,omitempty"`
+	Done       int64  `json:"done,omitempty"`
+	Total      *int64 `json:"total,omitempty"`
 }
 
 // EventBus fans events to every subscriber — read-only broadcast socket.

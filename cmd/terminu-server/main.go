@@ -23,6 +23,7 @@ import (
 	"github.com/jedafe/terminu/internal/conn"
 	"github.com/jedafe/terminu/internal/db"
 	"github.com/jedafe/terminu/internal/db/gen"
+	"github.com/jedafe/terminu/internal/files"
 	"github.com/jedafe/terminu/internal/nodecentral"
 	"github.com/jedafe/terminu/internal/registry"
 	"github.com/jedafe/terminu/internal/secrets"
@@ -139,6 +140,37 @@ func run() error {
 	srv := server.New(cfg, q, authSvc, br, mgr, bus, reg)
 	srv.SetSSH(sshMgr)
 	srv.SetSecrets(secretStore)
+
+	// §07 file manager — default-off master switch. Providers build only
+	// when their configuration exists; the engine wires regardless of
+	// which instances exist because transfers key to instance ids, not
+	// provider kinds.
+	if cfg.FilesEnabled {
+		var localProv *files.Local
+		if strings.TrimSpace(cfg.FileLocalRoots) != "" {
+			roots, err := files.ParseLocalRoots(cfg.FileLocalRoots)
+			if err != nil {
+				return fmt.Errorf("file local roots: %w", err)
+			}
+			localProv, err = files.NewLocal(roots)
+			if err != nil {
+				return fmt.Errorf("file local provider: %w", err)
+			}
+		}
+		var s3Prov *files.S3
+		if strings.TrimSpace(cfg.FileS3Endpoint) != "" {
+			var err error
+			s3Prov, err = files.NewS3(cfg.FileS3Endpoint, cfg.FileS3Region,
+				cfg.FileS3AccessKey, cfg.FileS3SecretKey, cfg.FileS3PathStyle)
+			if err != nil {
+				return fmt.Errorf("file s3 provider: %w", err)
+			}
+		}
+		srv.SetFiles(localProv, s3Prov, cfg.FilePreviewMaxKB, cfg.FileWriteMaxKB)
+		if err := srv.EnableFileEngine(bus, cfg.FileTransferChunkKB, cfg.FileTransferMaxInFlight); err != nil {
+			return fmt.Errorf("file engine: %w", err)
+		}
+	}
 
 	// §15: the central node-control plane — machine channels, enrollment,
 	// reconciliation. Node events ride the same bus as ssh.connection.

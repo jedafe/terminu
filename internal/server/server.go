@@ -56,6 +56,10 @@ type Server struct {
 	// startedAt anchors the node boot-grace reachability window
 	startedAt time.Time
 
+	// files is the §07 surface — wired by SetFiles; nil disables the
+	// feature and routes answer honest not-found.
+	files *fileSurface
+
 	// secretStore is the §09 store in its own right — wired by SetSecrets.
 	// It is NOT reached through the SSH manager: secrets serve SSH today
 	// but are infrastructure for S3 creds and API keys tomorrow, so the
@@ -418,6 +422,27 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/ssh/profiles/{id}/trust", s.requireAuth(s.trustSSHProfile))
 	s.mux.HandleFunc("GET /api/ssh/trust", s.requireAuth(s.listSSHTrust))
 	s.mux.HandleFunc("DELETE /api/ssh/trust/{hostPort}", s.requireAuth(s.revokeSSHTrust))
+	// §07 file manager — the routes exist unconditionally but answer
+	// honest not-found while the master switch is off.
+	s.mux.HandleFunc("GET /api/files/instances", s.requireAuth(s.listFileInstances))
+	s.mux.HandleFunc("GET /api/files/bookmarks", s.requireAuth(s.listFileBookmarks))
+	s.mux.HandleFunc("POST /api/files/bookmarks", s.requireAuth(s.createFileBookmark))
+	s.mux.HandleFunc("DELETE /api/files/bookmarks/{id}", s.requireAuth(s.deleteFileBookmark))
+	s.mux.HandleFunc("GET /api/files/transfers", s.requireAuth(s.listFileTransfers))
+	s.mux.HandleFunc("POST /api/files/transfers", s.requireAuth(s.createFileTransfer))
+	s.mux.HandleFunc("GET /api/files/transfers/{id}", s.requireAuth(s.getFileTransfer))
+	s.mux.HandleFunc("PUT /api/files/transfers/{id}/chunk", s.requireAuth(s.admitFileChunk))
+	s.mux.HandleFunc("GET /api/files/transfers/{id}/download", s.requireAuth(s.downloadFileTransfer))
+	s.mux.HandleFunc("POST /api/files/transfers/{id}/cancel", s.requireAuth(s.cancelFileTransfer))
+	s.mux.HandleFunc("POST /api/files/transfers/{id}/retry", s.requireAuth(s.retryFileTransfer))
+	s.mux.HandleFunc("GET /api/files/instances/{instance}/list", s.requireAuth(s.listFiles))
+	s.mux.HandleFunc("GET /api/files/instances/{instance}/stat", s.requireAuth(s.statFile))
+	s.mux.HandleFunc("GET /api/files/instances/{instance}/read", s.requireAuth(s.readFile))
+	s.mux.HandleFunc("PUT /api/files/instances/{instance}/write", s.requireAuth(s.writeFile))
+	s.mux.HandleFunc("POST /api/files/instances/{instance}/mkdir", s.requireAuth(s.mkdirFile))
+	s.mux.HandleFunc("POST /api/files/instances/{instance}/rename", s.requireAuth(s.renameFile))
+	s.mux.HandleFunc("DELETE /api/files/instances/{instance}", s.requireAuth(s.deleteFile))
+
 	s.mux.HandleFunc("GET /api/secrets", s.requireAuth(s.listSecrets))
 	s.mux.HandleFunc("DELETE /api/secrets/{ref}", s.requireAuth(s.deleteSecret))
 	s.mux.HandleFunc("GET /api/alerts", s.requireAuth(s.listAlerts))

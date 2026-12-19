@@ -47,6 +47,17 @@ type Config struct {
 	DockerSocket                string
 	SFTPEnabled                 bool
 	SFTPPort                    int
+	FilesEnabled                bool
+	FileLocalRoots              string // comma-separated alias=/absolute/path — the local confinement model
+	FileS3Endpoint              string
+	FileS3Region                string
+	FileS3AccessKey             string
+	FileS3SecretKey             string
+	FileS3PathStyle             bool
+	FileTransferChunkKB         int
+	FileTransferMaxInFlight     int
+	FilePreviewMaxKB            int
+	FileWriteMaxKB              int
 	LocalTargetMode             string // host | nsenter | container
 	HostUser                    string // user spawned sessions switch to (host/nsenter modes)
 	HostHome                    string // optional explicit home for that user (needed for nonstandard nsenter homes)
@@ -202,6 +213,12 @@ func Load() (*Config, error) {
 		ScreenScrollback:            1000,
 		DockerSocket:                "/var/run/docker.sock",
 		SFTPPort:                    2022,
+		FileS3Region:                "us-east-1",
+		FileS3PathStyle:             true,
+		FileTransferChunkKB:         1024,
+		FileTransferMaxInFlight:     2,
+		FilePreviewMaxKB:            512,
+		FileWriteMaxKB:              1024,
 		LocalTargetMode:             "container",
 		LogLevel:                    "info",
 		WSMaxFrameKB:                64,
@@ -280,6 +297,17 @@ func Load() (*Config, error) {
 	c.DockerSocket = getenv("TU_DOCKER_SOCKET", c.DockerSocket)
 	c.SFTPEnabled = getbool("TU_SFTP_ENABLED", c.SFTPEnabled)
 	c.SFTPPort = getint("TU_SFTP_PORT", c.SFTPPort)
+	c.FilesEnabled = getbool("TU_FILES_ENABLED", c.FilesEnabled)
+	c.FileLocalRoots = getenv("TU_FILE_LOCAL_ROOTS", c.FileLocalRoots)
+	c.FileS3Endpoint = getenv("TU_FILE_S3_ENDPOINT", c.FileS3Endpoint)
+	c.FileS3Region = getenv("TU_FILE_S3_REGION", c.FileS3Region)
+	c.FileS3AccessKey = getenv("TU_FILE_S3_ACCESS_KEY", c.FileS3AccessKey)
+	c.FileS3SecretKey = getenv("TU_FILE_S3_SECRET_KEY", c.FileS3SecretKey)
+	c.FileS3PathStyle = getbool("TU_FILE_S3_PATH_STYLE", c.FileS3PathStyle)
+	c.FileTransferChunkKB = getint("TU_FILE_TRANSFER_CHUNK_KB", c.FileTransferChunkKB)
+	c.FileTransferMaxInFlight = getint("TU_FILE_TRANSFER_MAX_IN_FLIGHT", c.FileTransferMaxInFlight)
+	c.FilePreviewMaxKB = getint("TU_FILE_PREVIEW_MAX_KB", c.FilePreviewMaxKB)
+	c.FileWriteMaxKB = getint("TU_FILE_WRITE_MAX_KB", c.FileWriteMaxKB)
 	c.LocalTargetMode = getenv("TU_LOCAL_TARGET_MODE", c.LocalTargetMode)
 	c.HostUser = getenv("TU_HOST_USER", c.HostUser)
 	c.HostHome = getenv("TU_HOST_HOME", c.HostHome)

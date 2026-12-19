@@ -252,7 +252,13 @@ export async function refreshNodeOperations() {
 	}
 }
 
-export const leftView = writable<'sessions' | 'profiles' | 'ssh' | 'nodes'>('sessions');
+export const leftView = writable<'sessions' | 'profiles' | 'ssh' | 'nodes' | 'files'>('sessions');
+
+// §07 file manager — live transfer deltas keyed by transfer id, merged
+// over the REST queue snapshot; files.progress frames are the authority
+// for in-flight movement, the REST read is the authority on reload.
+import type { FileTransfer } from '$lib/api';
+export const fileTransfersLive = writable<Record<string, Partial<FileTransfer>>>({});
 // The commands view's content mode: 'session' = live-context
 // cheat-sheet for the armed session (§04); an app name = that app's
 // manifest list from the ⌘ apps modal (session-free browsing).
@@ -659,6 +665,33 @@ export function wireEvents() {
 			void refreshNodeOperations().catch(() => {});
 			void refreshNodes().catch(() => {});
 			return;
+		}
+		if (e.type === 'files.progress') {
+			// Transfer deltas update the queue snapshot in place — the row
+			// truth rides every frame; total may be absent (null-honest).
+			const ev = e as {
+				transfer_id?: string;
+				instance?: string;
+				direction?: string;
+				done?: number;
+				total?: number;
+				state?: string;
+			};
+			if (ev.transfer_id) {
+				fileTransfersLive.update((m) => ({
+					...m,
+					[ev.transfer_id as string]: {
+						...(m[ev.transfer_id as string] ?? {}),
+						id: ev.transfer_id as string,
+						instance: ev.instance ?? m[ev.transfer_id as string]?.instance ?? '',
+						direction: ev.direction ?? m[ev.transfer_id as string]?.direction ?? '',
+						state: ev.state ?? m[ev.transfer_id as string]?.state ?? '',
+						completed_bytes: ev.done ?? m[ev.transfer_id as string]?.completed_bytes ?? 0,
+						total_bytes: ev.total ?? m[ev.transfer_id as string]?.total_bytes ?? null
+					}
+				}));
+			}
+			return; // progress deltas never need a session refetch
 		}
 		if (e.type === 'commands.changed' && e.session_id) {
 			const ev = e as { session_id: string };
