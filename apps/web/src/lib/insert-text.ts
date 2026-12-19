@@ -24,6 +24,7 @@ export function insertDenialText(reason: string): string {
 		case 'payload_too_large': return 'the text is too long to insert';
 		case 'payload_control_bytes': return 'the text contains control bytes';
 		case 'payload_invalid_utf8': return 'the text is not valid UTF-8';
+		case 'payload_too_large_for_context': return 'the text is longer than the terminal line-input buffer can hold';
 		case 'unknown_session': return 'the node no longer owns this session — retry in a moment';
 		default: return 'insertion denied';
 	}

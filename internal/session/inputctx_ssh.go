@@ -40,6 +40,7 @@ var errSttyShape = errors.New("stty -g output shape not the Linux hex form")
 // without a live endpoint.
 type execCapturer interface {
 	ExecCapture(ctx context.Context, argv []string, maxBytes int) ([]byte, error)
+	ExecCapturePartial(ctx context.Context, argv []string, maxBytes int) ([]byte, error)
 }
 
 // inputContextSSH gathers invocation-time evidence through two brokered

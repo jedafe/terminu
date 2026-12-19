@@ -83,68 +83,89 @@ func (m *Manager) verifyProcessPin(pin adapter.AdapterPin, pid int) bool {
 	}
 	defer release()
 
-	version, measured := m.executeProcPinProbe(procExe, ident, pid, pin)
+	version, outcome := m.executeProcPinProbe(procExe, ident, pid, pin)
 	st := adapter.PinUnknown
-	eternal := false
-	if measured {
+	if outcome == procPinMeasured {
 		st = adapter.PinStatus(pin.Constraint, version)
-		eternal = true // constraint-evaluated truth is eternal per inode
 	}
-	m.procPins.mu.Lock()
-	m.procPins.entries[key] = procPinEntry{status: st, version: version, eternal: eternal, at: time.Now()}
-	m.procPins.mu.Unlock()
+	if outcome != procPinInvalid {
+		// Measured truth is eternal per inode; executed-but-unversionable
+		// is an inode-level fact cached for the retry window. Only a
+		// measurement that never happened — the process died or its pid
+		// was recycled under the probe — caches nothing: nothing was
+		// learned about the inode, and a negative entry would poison the
+		// shared inode cache against every other session running the same
+		// binary for the whole retry window.
+		m.procPins.mu.Lock()
+		m.procPins.entries[key] = procPinEntry{status: st, version: version, eternal: outcome == procPinMeasured, at: time.Now()}
+		m.procPins.mu.Unlock()
+	}
 	return st == adapter.PinVerified
 }
+
+// procPinOutcome is the three-valued result of one pin measurement
+// attempt. The distinction that matters for caching: invalid means the
+// measurement never happened (process instability — nothing was learned
+// about the inode), while unprobeable means execution completed against
+// identity-verified binary truth but yielded no version (an inode-level
+// fact other sessions running the same binary share).
+type procPinOutcome int
+
+const (
+	procPinInvalid     procPinOutcome = iota // no measurement — process died or pid recycled under the probe
+	procPinUnprobeable                       // measured the right inode, but it yields no version truth
+	procPinMeasured                          // constraint-evaluated — eternal per inode
+)
 
 // executeProcPinProbe runs the brokered version measurement against the
 // process inode. The measurement is guarded against the pid-reuse race:
 // the inode identity is re-resolved after execution and the result is
 // discarded unless it is exactly the identity the evidence keys to — a
 // mismatched probe is no measurement, never a measurement of the wrong
-// binary. measured=false means no constraint evaluation happened at all.
-func (m *Manager) executeProcPinProbe(procExe, ident string, pid int, pin adapter.AdapterPin) (version string, measured bool) {
+// binary. Only procPinMeasured means a constraint evaluation happened.
+func (m *Manager) executeProcPinProbe(procExe, ident string, pid int, pin adapter.AdapterPin) (version string, outcome procPinOutcome) {
 	argv := []string{procExe, "--version"}
-	run := func() (string, error) {
+	// run separates the two negative shapes exactly: identity instability
+	// means nothing was learned (invalid), while a completed execution
+	// against the intact identity without version output is a fact about
+	// this inode (unprobeable).
+	run := func() (string, procPinOutcome) {
 		ver := probeVersionArgvPattern(argv, pin.VersionPattern, m.cfg.PinProbeOutputMaxKB*1024)
 		// the re-verification is part of the measurement, inside the same
 		// audited operation: execution occupied a window in which the
 		// process may have exited and its pid been recycled
 		if _, identAfter, ok := proc.ExeIdentity(pid); !ok || identAfter != ident {
-			return "", errPinNoVersion
+			return "", procPinInvalid
 		}
 		if ver == "" {
-			return "", errPinNoVersion
+			return "", procPinUnprobeable
 		}
-		return ver, nil
+		return ver, procPinMeasured
 	}
 	if m.br == nil {
 		// unbrokered test rigs execute the mechanics directly — the
 		// production path never reaches here because SetBroker is wired
 		// before serving
-		ver, err := run()
-		if err != nil {
-			return "", false
-		}
-		return ver, true
+		return run()
 	}
 	op := broker.Op{
 		Actor: auth.SystemPrincipal, Action: "adapter.pin_probe", Target: "local",
 		Argv: argv, Risk: broker.RiskInformational,
 	}
 	ver := ""
-	measuredErr := error(nil)
+	outcome = procPinInvalid
 	err := m.br.Execute(context.Background(), op, func() error {
-		var rerr error
-		ver, rerr = run()
-		measuredErr = rerr
-		return rerr
+		var o procPinOutcome
+		ver, o = run()
+		outcome = o
+		if o != procPinMeasured {
+			return errPinNoVersion
+		}
+		return nil
 	})
 	if broker.IsAuditError(err) {
 		slog.Warn("proc pin probe audit write failed", "tool", pin.Tool, "err", err)
-		return "", false
+		return "", procPinInvalid
 	}
-	if measuredErr != nil || ver == "" {
-		return "", false
-	}
-	return ver, true
+	return ver, outcome
 }

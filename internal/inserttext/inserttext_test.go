@@ -173,3 +173,46 @@ func TestSanitizePolicy(t *testing.T) {
 		t.Errorf("over-cap payload: got %q, want payload_too_large", got)
 	}
 }
+
+func TestPayloadContextDenial(t *testing.T) {
+	at := CanonicalLineCapacityBytes
+	for _, tc := range []struct {
+		name  string
+		class Class
+		bytes int
+		want  Denial
+	}{
+		{"canonical at capacity", ClassCanonicalInput, at, ""},
+		{"canonical one over capacity", ClassCanonicalInput, at + 1, DenyPayloadTooLargeForContext},
+		{"canonical small", ClassCanonicalInput, 100, ""},
+		{"shell line editing over canonical capacity", ClassShellLineEditing, at + 1, ""},
+		{"composer over canonical capacity", ClassAgentComposer, at + 1, ""},
+		{"shell line editing at general cap", ClassShellLineEditing, MaxPayloadBytes, ""},
+	} {
+		if got := PayloadContextDenial(tc.class, tc.bytes); got != tc.want {
+			t.Errorf("%s: got %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestCanonicalLineCapacityIsBelowTheGeneralCap(t *testing.T) {
+	// The general byte cap admits payloads the canonical line discipline
+	// cannot carry even in the best case — the context denial is the only
+	// thing standing between such a payload and silently-lossy delivery,
+	// so the capacity must sit strictly inside the general cap's reach.
+	if CanonicalLineCapacityBytes >= MaxPayloadBytes {
+		t.Fatal("canonical capacity outside the general cap — the context denial would be dead code")
+	}
+	if CanonicalLineCapacityBytes != 4095 {
+		// The kernel fact this constant encodes is measured, not chosen:
+		// 4095 payload bytes accepted whole, the 4096th discarded. If the
+		// constant drifts from the measurement the denial boundary lies.
+		t.Fatal("canonical capacity drifted from the measured kernel line-discipline value")
+	}
+}
+
+func TestTooLargeForContextIsRegisteredDenial(t *testing.T) {
+	if !ValidDenial(DenyPayloadTooLargeForContext) {
+		t.Fatal("payload_too_large_for_context must be in the closed wire vocabulary")
+	}
+}

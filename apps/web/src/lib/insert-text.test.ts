@@ -20,6 +20,7 @@ const WIRE_REASONS = [
 	'payload_too_large',
 	'payload_control_bytes',
 	'payload_invalid_utf8',
+	'payload_too_large_for_context',
 	'unknown_session'
 ];
 

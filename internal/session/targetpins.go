@@ -13,6 +13,7 @@ package session
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -24,6 +25,7 @@ import (
 	"github.com/jedafe/terminu/internal/broker"
 	"github.com/jedafe/terminu/internal/domain"
 	"github.com/jedafe/terminu/internal/proc"
+	"golang.org/x/crypto/ssh"
 )
 
 type sshTargetPinProcess struct {
@@ -135,16 +137,20 @@ func (m *Manager) localTargetPinStatus(pin adapter.AdapterPin, pid int, ensure b
 
 	go func() {
 		defer release()
-		version, measured := m.executeProcPinProbe(procExe, ident, pid, pin)
+		version, outcome := m.executeProcPinProbe(procExe, ident, pid, pin)
 		st := adapter.PinUnknown
-		eternal := false
-		if measured {
+		if outcome == procPinMeasured {
 			st = adapter.PinStatus(pin.Constraint, version)
-			eternal = true
 		}
-		m.procPins.mu.Lock()
-		m.procPins.entries[key] = procPinEntry{status: st, version: version, eternal: eternal, at: time.Now()}
-		m.procPins.mu.Unlock()
+		if outcome != procPinInvalid {
+			// Same cache discipline as the synchronous composer path: an
+			// invalid measurement learned nothing about the inode, and
+			// caching a negative would suppress sibling sessions' probes
+			// against the same binary for the retry window.
+			m.procPins.mu.Lock()
+			m.procPins.entries[key] = procPinEntry{status: st, version: version, eternal: outcome == procPinMeasured, at: time.Now()}
+			m.procPins.mu.Unlock()
+		}
 		m.targetPins.mu.Lock()
 		delete(m.targetPins.localBusy, key)
 		m.targetPins.mu.Unlock()
@@ -376,6 +382,48 @@ func (m *Manager) probeSSHAction(ctx context.Context, conn execCapturer, profile
 	err := m.br.Execute(probeCtx, op, func() error {
 		var cerr error
 		out, cerr = conn.ExecCapture(probeCtx, argv, maxBytes)
+		return cerr
+	})
+	return out, err
+}
+
+// probeSSHPartialAction is probeSSHAction over the partial-tolerant
+// capture primitive: multi-operand probes whose per-operand failures are
+// expressed in output absence must not discard every successful operand's
+// line because one operand exited the process table mid-probe. The
+// audited operation is the identity capture, not stat's exit algebra: a
+// scrape where one agent process exited mid-cycle is routine operation,
+// not a probe failure — an "error" outcome row per ordinary process exit
+// would cry wolf over the exact event the probe exists to track. The
+// row's outcome is therefore the capture's truth — output faithfully
+// collected is "ok" — while the exact structured argv remains the row's
+// evidence and per-operand absence stays visible in the output shape.
+func (m *Manager) probeSSHPartialAction(ctx context.Context, conn execCapturer, profileID int64, action string, argv []string, timeout time.Duration, maxBytes int) ([]byte, error) {
+	probeCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	op := broker.Op{
+		Actor:  auth.SystemPrincipal,
+		Action: action,
+		Target: "ssh:" + strconv.FormatInt(profileID, 10),
+		Argv:   append([]string(nil), argv...),
+		Risk:   broker.RiskInformational,
+	}
+	var out []byte
+	err := m.br.Execute(probeCtx, op, func() error {
+		var cerr error
+		out, cerr = conn.ExecCapturePartial(probeCtx, argv, maxBytes)
+		// Operand-level failure is not a probe failure for a self-
+		// attributing batch: absence already carries the per-operand
+		// negative, so a nonzero remote exit with captured stdout leaves
+		// the audited operation honest-success — the executed command ran
+		// and its output was captured faithfully. The tolerance extends
+		// exactly to exit-status failures and no further: a transport
+		// failure, a timeout, or a cancelled probe is a real probe failure
+		// and must audit as one, whatever partial output preceded it.
+		var exitErr *ssh.ExitError
+		if cerr != nil && len(out) > 0 && errors.As(cerr, &exitErr) {
+			return nil
+		}
 		return cerr
 	})
 	return out, err

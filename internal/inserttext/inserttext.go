@@ -18,6 +18,19 @@ import (
 // deliberate policy fact rather than an accident of framing.
 const MaxPayloadBytes = 4096
 
+// CanonicalLineCapacityBytes is the Linux kernel line discipline's
+// guaranteed per-line input capacity — 4095 payload bytes, verified
+// numerically against live canonical PTYs: a 4095-byte line is accepted
+// whole on an empty buffer, a 4096th byte is silently discarded. The cap
+// applies to the whole line including anything the operator already
+// typed, so payloads within it can still truncate on a partially-filled
+// line — that residual is exact parity-with-typing, and the class's
+// structural ECHO means the screen shows honestly what landed. What the
+// feature must never do is invoke an operation whose best case is
+// corruption: a payload beyond the guaranteed capacity truncates even on
+// an empty line, so it denies instead of delivering silently-lossy input.
+const CanonicalLineCapacityBytes = 4095
+
 // Class is the positive evidence class of an input context — the audit
 // row's evidence vocabulary (§09 session.insert_text).
 type Class string
@@ -60,6 +73,12 @@ const (
 	DenyPayloadTooLarge     Denial = "payload_too_large"
 	DenyPayloadControlBytes Denial = "payload_control_bytes"
 	DenyPayloadInvalidUTF8  Denial = "payload_invalid_utf8"
+	// DenyPayloadTooLargeForContext is the canonical-input kernel line
+	// capacity denial: the payload passed the general byte policy but
+	// cannot fit the line discipline's guaranteed per-line capacity even
+	// on an empty line — delivering it would be silently-lossy input,
+	// the exact dishonesty the feature exists to avoid.
+	DenyPayloadTooLargeForContext Denial = "payload_too_large_for_context"
 	// DenyUnknownSession is a routing fact, not a context verdict: the
 	// node answering a classify round trip owns no such session — the
 	// client's mirror and the node's ownership have diverged (transient
@@ -91,11 +110,25 @@ func ValidDenial(denial Denial) bool {
 		DenyForegroundNotShell, DenyImmediateKey, DenyEvidenceUnavailable,
 		DenyClassificationBusy, DenyComposerOptInOff, DenyPayloadEmpty,
 		DenyPayloadTooLarge, DenyPayloadControlBytes, DenyPayloadInvalidUTF8,
-		DenyUnknownSession:
+		DenyPayloadTooLargeForContext, DenyUnknownSession:
 		return true
 	default:
 		return false
 	}
+}
+
+// PayloadContextDenial applies the per-class capacity policy after
+// classification: classes whose bytes pass through the kernel canonical
+// line buffer deny payloads beyond the guaranteed line capacity, because
+// delivery would truncate even in the best case. Raw-mode classes —
+// readline/ZLE line editing and agent composers — carry no kernel line
+// buffer at all, so only the general byte policy bounds them. Returns ""
+// when the payload fits its context.
+func PayloadContextDenial(class Class, payloadBytes int) Denial {
+	if class == ClassCanonicalInput && payloadBytes > CanonicalLineCapacityBytes {
+		return DenyPayloadTooLargeForContext
+	}
+	return ""
 }
 
 // Evidence is the gathered live state of one session's input context.

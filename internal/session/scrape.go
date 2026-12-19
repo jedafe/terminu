@@ -265,9 +265,18 @@ func scrapeBindingEdges(old, next map[string]proc.Info) []string {
 
 // scrapePinIdentities refreshes executable-inode identity only for
 // foreground processes a curated adapter can bind. Shells and ordinary
-// readers do not need pin evidence, so the added endpoint round trips are
-// bounded by live agent sessions rather than by every remote process.
-// Missing/failed identity is deliberate: prompt actuation fails closed.
+// readers do not need pin evidence, so the added endpoint work is bounded
+// by live agent sessions rather than by every remote process.
+//
+// The probes are one batched stat invocation per scrape — never one round
+// trip per session. Per-session sequential probing multiplied the endpoint
+// RTT by the agent count: on high-latency endpoints the cycle could not
+// complete inside its own interval, chronically starving pin identity and
+// flapping actuation availability. One structured-argv stat carries every
+// operand in a single round trip; per-operand failure (a process exiting
+// mid-scrape) is expressed by absence in the output, exactly the granular
+// failure shape sequential probing had. Missing/failed identity remains
+// deliberate: prompt actuation fails closed.
 func (s *scraper) scrapePinIdentities(ctx context.Context, conn execCapturer, profileID int64, bound map[string]proc.Info) (map[string]string, map[string]string) {
 	idents, owners := map[string]string{}, map[string]string{}
 	if len(bound) == 0 {
@@ -277,26 +286,118 @@ func (s *scraper) scrapePinIdentities(ctx context.Context, conn execCapturer, pr
 	if timeout <= 0 {
 		timeout = 3 * time.Second
 	}
+	// pid → owning (key, session) pairs. Distinct sessions foregrounding
+	// the same process share one operand; distinct processes never share
+	// a pid, so the operand list is the deduplicated pid set.
+	type pinTarget struct {
+		key       string
+		sessionID string
+	}
+	byPID := map[int][]pinTarget{}
+	pids := []int{}
 	for sessionID, info := range bound {
 		pin := curatedPinForProcess(info)
 		if pin == nil {
 			continue
 		}
-		key := sshPinProcessKey(profileID, pin.Tool, info)
-		procExe := "/proc/" + strconv.Itoa(info.PID) + "/exe"
-		argv := []string{"stat", "-Lc", "%d:%i:%s:%y", procExe}
-		buf, err := s.mgr.probeSSHAction(ctx, conn, profileID, "ssh.pin_identity_scrape", argv, timeout, s.mgr.pinProbeOutputCap())
-		if err != nil {
-			continue
+		if _, ok := byPID[info.PID]; !ok {
+			pids = append(pids, info.PID)
 		}
-		ident := strings.TrimSpace(string(buf))
-		if ident == "" || strings.Contains(ident, "\n") {
-			continue
+		byPID[info.PID] = append(byPID[info.PID], pinTarget{
+			key:       sshPinProcessKey(profileID, pin.Tool, info),
+			sessionID: sessionID,
+		})
+	}
+	if len(pids) == 0 {
+		return idents, owners
+	}
+	slices.Sort(pids)
+	// The format prefixes each line with the operand path so output lines
+	// self-attribute regardless of which operands failed — stat reports
+	// missing operands on stderr (uncaptured) and continues. The identity
+	// fields after the prefix are byte-exactly the invocation-measurement
+	// format (%d:%i:%s:%y on the same path), so scrape anchors and
+	// measurement anchors compare as plain strings.
+	argv := []string{"stat", "-Lc", "%n %d:%i:%s:%y"}
+	for _, pid := range pids {
+		argv = append(argv, "/proc/"+strconv.Itoa(pid)+"/exe")
+	}
+	// The capture cap scales with operand count: each line is bounded by
+	// the fixed format (path + numeric tuple + human mtime), far inside
+	// 128 bytes.
+	capBytes := len(pids) * 128
+	if floor := s.mgr.pinProbeOutputCap(); capBytes < floor {
+		capBytes = floor
+	}
+	// The capture's truth is output-shaped: hard failure and empty success
+	// are the same honest negative — no endpoint identity this cycle, and
+	// actuation fails closed until a scrape collects one.
+	buf, _ := s.mgr.probeSSHPartialAction(ctx, conn, profileID, "ssh.pin_identity_scrape", argv, timeout, capBytes)
+	if len(buf) == 0 {
+		return idents, owners
+	}
+	for pid, ident := range parseBatchedStatIdents(string(buf)) {
+		for _, tgt := range byPID[pid] {
+			idents[tgt.key] = ident
+			owners[tgt.key] = tgt.sessionID
 		}
-		idents[key] = ident
-		owners[key] = sessionID
 	}
 	return idents, owners
+}
+
+// parseBatchedStatIdents decodes the batched pin-identity capture. Every
+// line must self-attribute as `/proc/<pid>/exe <identity>`; anything else
+// — a truncated final line, stderr debris a foreign stat interleaves, a
+// hostile endpoint's noise — is skipped rather than guessed. The identity
+// itself is validated for exactly the tuple shape the invocation-time
+// measurement produces so the two anchors never compare across formats.
+func parseBatchedStatIdents(out string) map[int]string {
+	idents := map[int]string{}
+	for line := range strings.Lines(out) {
+		// strings.Lines keeps the line terminator; the anchor comparison
+		// is byte-exact against the invocation measurement, so neither a
+		// trailing \n nor a CRLF endpoint's \r may survive into it.
+		line = strings.TrimRight(line, "\r\n")
+		rest, ok := strings.CutPrefix(line, "/proc/")
+		if !ok {
+			continue
+		}
+		pidStr, ident, ok := strings.Cut(rest, "/exe ")
+		if !ok {
+			continue
+		}
+		pid, err := strconv.Atoi(pidStr)
+		if err != nil || pid <= 0 {
+			continue
+		}
+		if !validStatIdentityShape(ident) {
+			continue
+		}
+		idents[pid] = ident
+	}
+	return idents
+}
+
+// validStatIdentityShape pins the `%d:%i:%s:%y` tuple: numeric device,
+// inode, size fields, then the human mtime. The shape check is what makes
+// cross-format comparison impossible — a foreign or truncated line can
+// never validate as an anchor.
+func validStatIdentityShape(ident string) bool {
+	fields := strings.SplitN(ident, ":", 4)
+	if len(fields) != 4 || fields[3] == "" {
+		return false
+	}
+	for _, f := range fields[:3] {
+		if f == "" {
+			return false
+		}
+		for _, r := range f {
+			if r < '0' || r > '9' {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // scrapePinIdentityEdges translates executable-identity transitions back

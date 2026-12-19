@@ -213,15 +213,24 @@ func (c *Conn) alive() bool {
 }
 
 // close is the explicit teardown path — operator disconnect or profile
-// deletion. It shares the death machinery so the state transition is
-// identical however the end comes.
+// deletion. Death is marked synchronously, exactly like the watcher-
+// observed path: callers tearing down for endpoint mutation hold the
+// invalidation guarantee the moment close returns, not whenever the
+// watcher goroutine next schedules. The transition bookkeeping is a
+// no-op either way — every caller evicts the registry entry before
+// closing — and the watcher's later die() early-returns on the dead
+// flag, so the two paths cannot double-report.
 func (c *Conn) close() {
 	c.mu.Lock()
 	already := c.dead
+	if !already {
+		c.dead = true
+		c.reason = "closed"
+		close(c.done)
+	}
 	c.mu.Unlock()
 	if !already {
 		c.client.Close()
-		// The watcher observes the close and completes the transition.
 	}
 }
 
@@ -283,6 +292,25 @@ func (c *Conn) OpenShell(cwd, shell string, cols, rows int) (*Channel, error) {
 // user channel. Output is byte-bounded — a hostile or broken remote
 // command can't turn a bounded scrape into a memory problem.
 func (c *Conn) ExecCapture(ctx context.Context, argv []string, maxBytes int) ([]byte, error) {
+	out, err := c.execCapture(ctx, argv, maxBytes)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// ExecCapturePartial is ExecCapture with operand-level failure tolerance
+// for multi-target probes (the batched pin-identity stat): stdout captured
+// before a nonzero remote exit is returned alongside the exit error rather
+// than discarded, because per-operand failure is already expressed by
+// absence in the output — the exit status carries no information the
+// output does not. Transport, channel, and read failures remain hard
+// errors with no output; callers distinguish by unwrapping *ssh.ExitError.
+func (c *Conn) ExecCapturePartial(ctx context.Context, argv []string, maxBytes int) ([]byte, error) {
+	return c.execCapture(ctx, argv, maxBytes)
+}
+
+func (c *Conn) execCapture(ctx context.Context, argv []string, maxBytes int) ([]byte, error) {
 	if len(argv) == 0 {
 		return nil, fmt.Errorf("capture needs argv")
 	}
@@ -323,7 +351,7 @@ func (c *Conn) ExecCapture(ctx context.Context, argv []string, maxBytes int) ([]
 		return nil, rerr
 	}
 	if err := sess.Wait(); err != nil {
-		return nil, fmt.Errorf("probe exit: %w", err)
+		return limited, fmt.Errorf("probe exit: %w", err)
 	}
 	return limited, nil
 }

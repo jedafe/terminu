@@ -916,6 +916,16 @@ func (s *Server) completeInsertText(ctx context.Context, c *websocket.Conn, acto
 		deny(string(inserttext.DenyComposerOptInOff))
 		return
 	}
+	// Per-class capacity policy: a canonical-input payload beyond the
+	// kernel line discipline's guaranteed capacity truncates even on an
+	// empty line — silently-lossy input is exactly the dishonesty the
+	// feature exists to avoid, so the invocation denies rather than
+	// delivering corruption. Central enforcement covers every target
+	// kind uniformly, node-classified sessions included.
+	if d := inserttext.PayloadContextDenial(class, payloadBytes); d != "" {
+		deny(string(d))
+		return
+	}
 	op := broker.Op{
 		Actor:  actor,
 		Action: "session.insert_text",

@@ -103,3 +103,18 @@ func TestCompleteInsertRejectsMalformedClassifierAnswers(t *testing.T) {
 		})
 	}
 }
+
+func TestCompleteInsertDeniesCanonicalPayloadBeyondLineCapacity(t *testing.T) {
+	s := &Server{cfg: &config.Config{InsertAgentComposer: "on"}}
+	var reason string
+	denied := false
+	s.completeInsertText(context.Background(), nil, &auth.Principal{}, "sess", inserttext.CanonicalLineCapacityBytes+1, "op", func(r string) {
+		reason = r
+		denied = true
+	}, func() (inserttext.Class, inserttext.Denial) {
+		return inserttext.ClassCanonicalInput, ""
+	})
+	if !denied || reason != string(inserttext.DenyPayloadTooLargeForContext) {
+		t.Fatalf("denial = %q (denied=%v), want payload_too_large_for_context", reason, denied)
+	}
+}
