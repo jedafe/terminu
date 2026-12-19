@@ -25,4 +25,8 @@ var (
 	// ErrUnsupported — operation the backend cannot honor honestly
 	// (e.g. offset write on object storage) → provider_unsupported_op (409).
 	ErrUnsupported = errors.New("operation unsupported by provider")
+	// ErrTransferConflict — transfer state/cursor conflict: stale
+	// generation, terminal state, or a chunk that does not continue the
+	// cursor → transfer_conflict (409).
+	ErrTransferConflict = errors.New("transfer conflict")
 )

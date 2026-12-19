@@ -250,6 +250,11 @@ func (s *S3) prefixExists(ctx context.Context, bucket, prefix string) (bool, err
 	return len(result.Contents) > 0 || len(result.CommonPrefixes) > 0, nil
 }
 
+// RequiresUploadStaging declares the object-atomic truth: chunks cannot
+// append in place, so the transfer engine spools server-side and writes
+// the object once at completion.
+func (s *S3) RequiresUploadStaging() bool { return true }
+
 func (s *S3) List(ctx context.Context, path string) ([]FileEntry, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
