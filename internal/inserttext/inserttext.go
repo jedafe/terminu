@@ -99,6 +99,21 @@ type Evidence struct {
 	Composer bool
 }
 
+// shellValueFlags are the per-shell invocation options that consume the
+// next argv element as their value — the shell stays interactive across
+// them, but the value must not be misread as a script path. The tables
+// are per-shell because the same letter means different things across
+// them, verified against the installed shells: fish's -C is
+// --init-command (consumes, interactive afterwards) while bash's -C is
+// noclobber and zsh's is --no-checkjobs — bare flags that consume
+// NOTHING, so `bash -C script.sh` runs the script as a program runner
+// and must never classify as line editing.
+var shellValueFlags = map[string]map[string]bool{
+	"zsh":  {"-o": true},
+	"bash": {"--rcfile": true, "--init-file": true, "-O": true},
+	"fish": {"-C": true, "--init-command": true},
+}
+
 // interactiveShell reports whether the foreground process is one of the
 // managed line-editing shells invoked as an interactive shell — bare or
 // login/flag forms only. A script argument or -c makes the shell a
@@ -115,10 +130,9 @@ func interactiveShell(name string, argv []string) bool {
 		return false
 	}
 	// argv inspection: reject -c and any non-option argument, except
-	// values consumed by the known managed-spawn options. The spawn
-	// shapes are small and enumerable: shell [-l] [-i], bash --rcfile f,
-	// fish -l -C cmd — anything outside them plus bare/flag forms is a
-	// script invocation.
+	// values consumed by the shell's own value-taking invocation options
+	// (the per-shell tables above). Anything outside bare/flag forms is
+	// a script invocation.
 	for i := 1; i < len(argv); i++ {
 		a := argv[i]
 		switch {
@@ -131,10 +145,10 @@ func interactiveShell(name string, argv []string) bool {
 			// -c does — `-fc`-style invocations are program runners,
 			// never line-editing shells
 			return false
-		case a == "--rcfile" || a == "-C":
+		case shellValueFlags[base][a]:
 			i++ // the option's value is not a script argument
 		case len(a) > 0 && a[0] == '-':
-			// a flag — interactive invocation shapes only
+			// a bare flag — interactive invocation shapes only
 		default:
 			return false // a bare word is a script path
 		}

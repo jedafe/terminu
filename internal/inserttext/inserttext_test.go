@@ -33,8 +33,12 @@ func TestClassifyShellLineEditing(t *testing.T) {
 		{"zsh", []string{"/bin/zsh", "-l"}},
 		{"zsh", []string{"zsh"}}, // nested bare shell
 		{"bash", []string{"bash", "--rcfile", "/x"}},
-		{"-bash", []string{"-bash"}}, // login-dash argv0
+		{"bash", []string{"bash", "-O", "nullglob"}}, // -O consumes its shopt name
+		{"bash", []string{"bash", "--init-file", "/x"}},
+		{"zsh", []string{"zsh", "-o", "nobanghist"}}, // -o consumes its option name
+		{"-bash", []string{"-bash"}},                 // login-dash argv0
 		{"fish", []string{"fish", "-l", "-C", "source /x"}},
+		{"fish", []string{"fish", "--init-command", "source /x"}},
 	} {
 		ev := Evidence{ICANON: false, ECHO: false, FgName: tc.name, FgArgv: tc.argv}
 		if cls, deny := Classify(ev); cls != ClassShellLineEditing || deny != "" {
@@ -65,6 +69,13 @@ func TestClassifyScriptShellsAreNotLineEditing(t *testing.T) {
 		{"zsh", "-fc", "-x"},
 		{"bash", "-lc", "echo hi"},
 		{"zsh", "-ic", "cmd"},
+		// bash/zsh -C are BARE flags (noclobber / --no-checkjobs —
+		// verified against the installed shells), never value-consuming:
+		// the next element is the script the shell runs, and only fish's
+		// -C is --init-command. Treating bash/zsh -C as consuming was the
+		// exact hole that let program runners pass as line-editing shells
+		{"bash", "-C", "script.sh"},
+		{"zsh", "-C", "script.sh"},
 	} {
 		ev := Evidence{ICANON: false, ECHO: false, FgName: argv[0], FgArgv: argv}
 		if cls, deny := Classify(ev); deny != DenyForegroundNotShell {
