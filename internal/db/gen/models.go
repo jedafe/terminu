@@ -109,6 +109,29 @@ type CommandManifest struct {
 	UpdatedAt    string         `json:"updated_at"`
 }
 
+type FileBookmark struct {
+	ID        string `json:"id"`
+	Instance  string `json:"instance"`
+	Path      string `json:"path"`
+	Label     string `json:"label"`
+	Position  int64  `json:"position"`
+	CreatedAt string `json:"created_at"`
+}
+
+type FileTransfer struct {
+	ID             string        `json:"id"`
+	Instance       string        `json:"instance"`
+	Direction      string        `json:"direction"`
+	Path           string        `json:"path"`
+	TotalBytes     sql.NullInt64 `json:"total_bytes"`
+	CompletedBytes int64         `json:"completed_bytes"`
+	State          string        `json:"state"`
+	Generation     int64         `json:"generation"`
+	Error          string        `json:"error"`
+	CreatedAt      string        `json:"created_at"`
+	UpdatedAt      string        `json:"updated_at"`
+}
+
 type Fixture struct {
 	ID         int64          `json:"id"`
 	Tool       string         `json:"tool"`
