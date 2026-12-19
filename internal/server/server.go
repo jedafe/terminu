@@ -200,7 +200,62 @@ func (s *Server) nodesEmitEvent(event, nodeID string) {
 	s.bus.Pub(session.Event{Type: event, NodeID: nodeID})
 }
 
-func (s *Server) Handler() http.Handler { return s.rateLimitMiddleware(s.originMiddleware(s.mux)) }
+func (s *Server) Handler() http.Handler {
+	return s.corsMiddleware(s.rateLimitMiddleware(s.originMiddleware(s.mux)))
+}
+
+// corsMiddleware implements the §10 cross-origin browser embedding
+// contract. TU_ALLOWED_ORIGINS is one allowlist driving three gates —
+// WS upgrade origin check, mutating-request origin check, and this one:
+// credentialed-CORS emission for first-party console embedding on a
+// sibling origin. With no allowlist configured no CORS headers are ever
+// emitted (same-origin-only default). Exact-match origins are echoed;
+// a `*` entry echoes the request origin because credentialed CORS
+// forbids a literal wildcard. Preflight OPTIONS are answered here —
+// before rate limiting or auth — since they carry no credentials.
+// Ref: .teos/sections/10-api-ws-contracts.md (Cross-origin browser embedding)
+func (s *Server) corsMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		origin := r.Header.Get("Origin")
+		if origin == "" || len(s.cfg.AllowedOrigins) == 0 {
+			next.ServeHTTP(w, r)
+			return
+		}
+		matched := false
+		wildcard := false
+		for _, a := range s.cfg.AllowedOrigins {
+			if a == origin {
+				matched = true
+				break
+			}
+			if a == "*" {
+				wildcard = true
+			}
+		}
+		if !matched && !wildcard {
+			next.ServeHTTP(w, r)
+			return
+		}
+		h := w.Header()
+		h.Set("Access-Control-Allow-Origin", origin)
+		h.Set("Access-Control-Allow-Credentials", "true")
+		h.Add("Vary", "Origin")
+		if r.Method == http.MethodOptions && r.Header.Get("Access-Control-Request-Method") != "" {
+			h.Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+			if rh := r.Header.Get("Access-Control-Request-Headers"); rh != "" && len(rh) <= 1024 {
+				h.Set("Access-Control-Allow-Headers", rh)
+				h.Add("Vary", "Access-Control-Request-Headers")
+			} else {
+				h.Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
+			}
+			h.Add("Vary", "Access-Control-Request-Method")
+			h.Set("Access-Control-Max-Age", "7200")
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
 
 // originMiddleware enforces the TU_ALLOWED_ORIGINS contract on mutating
 // HTTP methods — the catalog scopes the allowlist to "WS/HTTP" but only
