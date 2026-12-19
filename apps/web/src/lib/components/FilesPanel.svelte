@@ -189,8 +189,15 @@
 	}
 	async function deleteEntry(entry: FileEntryView) {
 		const recursive = entry.kind === 'dir';
-		const what = recursive ? 'directory and everything inside it' : 'file';
-		if (!confirm(`delete ${entry.name}? this removes the ${what} — there is no undo`)) return;
+		// Confirmed-risk surface: exact instance/path and what recursive
+		// means — the audit row is the confirmed intent record.
+		const full = joinPath(cwd, entry.name);
+		const what = recursive
+			? `the directory ${full} on ${instance} and everything inside it, recursively`
+			: `the file ${full} on ${instance}`;
+		if (!confirm(`delete ${what}?
+
+there is no undo`)) return;
 		try {
 			await api.fileDelete(instance, joinPath(cwd, entry.name), recursive);
 			await browse(cwd);

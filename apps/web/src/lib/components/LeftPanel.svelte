@@ -15,7 +15,8 @@
 		profiles,
 		refreshProfiles,
 		leftView,
-		grid
+		grid,
+		me
 	,
 	refreshSSHProfiles,
 	sshProfiles
@@ -257,7 +258,9 @@
 		<div class="dhead">
 			<span>sessions</span>
 			<span class="dnav">
-				<button class="tb" onclick={() => leftView.set('files')}>files</button>
+				{#if $me?.files_enabled}
+					<button class="tb" onclick={() => leftView.set('files')}>files</button>
+				{/if}
 				<button class="tb" onclick={() => leftView.set('nodes')}>nodes</button>
 				<button class="tb" onclick={() => leftView.set('ssh')}>ssh</button>
 				<button class="tb" onclick={() => leftView.set('profiles')}>profiles</button>

@@ -384,3 +384,204 @@ func TestFilesProgressFramesFlow(t *testing.T) {
 		}
 	}
 }
+
+// ---- 10.08: broker/risk wiring evidence ----------------------------------
+
+func auditRowsFor(t *testing.T, q *gen.Queries, action string) []gen.AuditLog {
+	t.Helper()
+	rows, err := q.ListAudit(context.Background(), 500)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []gen.AuditLog
+	for _, r := range rows {
+		if r.Action == action {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+func TestMutationsWriteAuditPairs(t *testing.T) {
+	rig := newFileRig(t, true)
+	// write
+	rig.do(t, "PUT", "/api/files/instances/local/write?path=/proj/a.txt", strings.NewReader("some secret content"), nil).Body.Close()
+	rows := auditRowsFor(t, rig.q, "file.write")
+	if len(rows) != 2 {
+		t.Fatalf("write pair: %d rows", len(rows))
+	}
+	var started, outcome bool
+	for _, r := range rows {
+		if r.Result == "started" {
+			started = true
+		}
+		if r.Result == "ok" {
+			outcome = true
+		}
+		// argv carries byte count, never content — the spec's hard rule.
+		if strings.Contains(r.Argv, "secret content") {
+			t.Fatalf("content leaked into audit argv: %s", r.Argv)
+		}
+		if !strings.Contains(r.Argv, "proj") || !strings.Contains(r.Argv, "a.txt") {
+			t.Fatalf("argv shape: %s", r.Argv)
+		}
+		if r.Actor != "operator" {
+			t.Fatalf("actor: %s", r.Actor)
+		}
+	}
+	if !started || !outcome {
+		t.Fatalf("pair incomplete: started=%v outcome=%v", started, outcome)
+	}
+	// byte count present: "some secret content" is 19 bytes
+	found19 := false
+	for _, r := range rows {
+		if strings.Contains(r.Argv, "19") {
+			found19 = true
+		}
+	}
+	if !found19 {
+		t.Fatalf("byte count missing from argv: %+v", rows)
+	}
+
+	// mkdir / rename / delete actions exist with their shapes
+	rig.postJSON(t, "/api/files/instances/local/mkdir", `{"path":"/proj/d"}`)
+	if len(auditRowsFor(t, rig.q, "file.mkdir")) != 2 {
+		t.Fatal("mkdir pair missing")
+	}
+	rig.postJSON(t, "/api/files/instances/local/rename", `{"from":"/proj/a.txt","to":"/proj/b.txt"}`)
+	renRows := auditRowsFor(t, rig.q, "file.rename")
+	if len(renRows) != 2 {
+		t.Fatal("rename pair missing")
+	}
+	if !strings.Contains(renRows[0].Argv, "a.txt") || !strings.Contains(renRows[0].Argv, "b.txt") {
+		t.Fatalf("rename argv carries from+to: %s", renRows[0].Argv)
+	}
+	rig.do(t, "DELETE", "/api/files/instances/local?path=/proj/b.txt", nil, nil).Body.Close()
+	delRows := auditRowsFor(t, rig.q, "file.delete")
+	if len(delRows) != 2 {
+		t.Fatal("delete pair missing")
+	}
+	if !strings.Contains(delRows[0].Argv, "false") {
+		t.Fatalf("delete argv carries recursive truth: %s", delRows[0].Argv)
+	}
+}
+
+func TestViewerMutationsRefused(t *testing.T) {
+	rig := newFileRig(t, true)
+	// add a viewer user and log in as them
+	rig.q.CreateUser(context.Background(), gen.CreateUserParams{
+		Username: "watcher", PasswordHash: auth.HashPassword("watcher-pass"), Role: "viewer",
+	})
+	res, err := http.Post(rig.srv.URL+"/api/auth/login", "application/json",
+		strings.NewReader(`{"username":"watcher","password":"watcher-pass"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var viewerCookie string
+	for _, c := range res.Cookies() {
+		if c.Name == "terminu_session" {
+			viewerCookie = c.Value
+		}
+	}
+	res.Body.Close()
+	asViewer := func(method, path string, body io.Reader) *http.Response {
+		req, _ := http.NewRequest(method, rig.srv.URL+path, body)
+		req.AddCookie(&http.Cookie{Name: "terminu_session", Value: viewerCookie})
+		r, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	// controlled write refuses
+	r := asViewer("PUT", "/api/files/instances/local/write?path=/proj/x", strings.NewReader("x"))
+	if r.StatusCode != 403 {
+		t.Fatalf("viewer write: %d", r.StatusCode)
+	}
+	r.Body.Close()
+	// confirmed delete refuses
+	r = asViewer("DELETE", "/api/files/instances/local?path=/proj/x", nil)
+	if r.StatusCode != 403 {
+		t.Fatalf("viewer delete: %d", r.StatusCode)
+	}
+	r.Body.Close()
+	// upload transfer creation refuses (controlled file.write)
+	r = asViewer("POST", "/api/files/transfers", strings.NewReader(`{"instance":"local","direction":"upload","path":"/proj/x","total":1}`))
+	if r.StatusCode != 403 {
+		t.Fatalf("viewer upload transfer: %d", r.StatusCode)
+	}
+	r.Body.Close()
+	// the refusal happened BEFORE creation — no row exists
+	_, body := rig.getJSON(t, "/api/files/transfers")
+	transfers, _ := body["transfers"].([]any)
+	if len(transfers) != 0 {
+		t.Fatalf("refused transfer must not exist: %v", transfers)
+	}
+	// reads still work for the viewer — observation is not mutation
+	r = asViewer("GET", "/api/files/instances/local/list?path=/proj", nil)
+	if r.StatusCode != 200 {
+		t.Fatalf("viewer read-tier list: %d", r.StatusCode)
+	}
+	r.Body.Close()
+}
+
+func TestTransferAuditPairSpansLifecycle(t *testing.T) {
+	rig := newFileRig(t, true)
+	// upload transfer: intent at creation, outcome at terminal
+	code, body := rig.postJSON(t, "/api/files/transfers", `{"instance":"local","direction":"upload","path":"/proj/sp.bin","total":4}`)
+	if code != 200 {
+		t.Fatalf("create: %d", code)
+	}
+	id, _ := body["id"].(string)
+	rows := auditRowsFor(t, rig.q, "file.write")
+	var intentFound bool
+	for _, r := range rows {
+		if strings.Contains(r.Argv, id) && r.Result == "started" {
+			intentFound = true
+			if r.Actor != "operator" {
+				t.Fatalf("intent actor: %s", r.Actor)
+			}
+		}
+	}
+	if !intentFound {
+		t.Fatalf("no intent row correlated by transfer id %s", id)
+	}
+	// complete the transfer
+	rig.do(t, "PUT", "/api/files/transfers/"+id+"/chunk", strings.NewReader("abcd"),
+		map[string]string{"X-Chunk-Offset": "0"}).Body.Close()
+	// outcome row: system actor, final byte count, same id correlation
+	var outcomeFound bool
+	for _, r := range auditRowsFor(t, rig.q, "file.write") {
+		if strings.Contains(r.Argv, id) && r.Result == "ok" {
+			outcomeFound = true
+			if r.Actor != "system" {
+				t.Fatalf("outcome actor must be system evidence: %s", r.Actor)
+			}
+			if !strings.Contains(r.Argv, "sp.bin") {
+				t.Fatalf("outcome argv carries path: %s", r.Argv)
+			}
+		}
+	}
+	if !outcomeFound {
+		t.Fatal("no terminal outcome row — the pair does not span")
+	}
+}
+
+func TestTransferCancelAuditsHonestly(t *testing.T) {
+	rig := newFileRig(t, true)
+	rig.postJSON(t, "/api/files/transfers", `{"instance":"local","direction":"upload","path":"/proj/c.bin","total":4000}`)
+	_, body := rig.getJSON(t, "/api/files/transfers")
+	transfers, _ := body["transfers"].([]any)
+	row, _ := transfers[0].(map[string]any)
+	id, _ := row["id"].(string)
+	rig.postJSON(t, "/api/files/transfers/"+id+"/cancel", `{}`)
+	var cancelFound bool
+	for _, r := range auditRowsFor(t, rig.q, "file.write") {
+		if strings.Contains(r.Argv, id) && r.Result == "cancelled" {
+			cancelFound = true
+		}
+	}
+	if !cancelFound {
+		t.Fatal("cancellation must close the generation's outcome honestly")
+	}
+}

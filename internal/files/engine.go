@@ -407,12 +407,19 @@ func (e *Engine) finalizeUpload(ctx context.Context, row *gen.FileTransfer, stag
 	return nil
 }
 
-// failTransfer moves the row to terminal error honestly.
+// failTransfer moves the row to terminal error honestly. The emission is
+// guarded on the transition actually happening: the finish query no-ops
+// when a concurrent terminal state won the generation, and emitting
+// anyway would write false progress truth — and with the brokered
+// lifecycle, false audit evidence for an outcome that never occurred.
 func (e *Engine) failTransfer(ctx context.Context, row *gen.FileTransfer, msg string) {
-	e.q.FinishFileTransfer(ctx, gen.FinishFileTransferParams{
+	n, err := e.q.FinishFileTransfer(ctx, gen.FinishFileTransferParams{
 		State: "error", Error: msg, CompletedBytes: row.CompletedBytes,
 		TotalBytes: row.TotalBytes, ID: row.ID, Generation: row.Generation,
 	})
+	if err != nil || n == 0 {
+		return // superseded honestly — the winner's terminal truth stands
+	}
 	row.State = "error"
 	row.Error = msg
 	e.emit(frameFor(*row))

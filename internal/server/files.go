@@ -18,6 +18,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jedafe/terminu/internal/auth"
+	"github.com/jedafe/terminu/internal/broker"
 	"github.com/jedafe/terminu/internal/conn"
 	"github.com/jedafe/terminu/internal/db/gen"
 	"github.com/jedafe/terminu/internal/files"
@@ -56,6 +58,34 @@ func (s *Server) EnableFileEngine(bus *session.EventBus, chunkKB, maxInFlight in
 		return errors.New("file surface not wired")
 	}
 	emit := func(f files.ProgressFrame) {
+		// Terminal transitions close the spanning audit pair: the outcome
+		// row writes with the system principal (this is daemon evidence of
+		// a terminal state, not a user action) and correlates to the
+		// creator's intent row through the transfer id in argv. Row truth
+		// comes from the row itself, never the frame. Retry generations
+		// each earn their own outcome — one per terminal transition, an
+		// honest chain rather than a overwritten lie.
+		if f.State == "done" || f.State == "error" || f.State == "cancelled" {
+			ctx := context.WithoutCancel(context.Background())
+			if row, err := s.q.GetFileTransfer(ctx, f.TransferID); err == nil {
+				action := "file.download"
+				if row.Direction == "upload" {
+					action = "file.write"
+				}
+				result := "ok"
+				if row.State == "error" {
+					result = "error"
+				} else if row.State == "cancelled" {
+					result = "cancelled"
+				}
+				s.br.Audit(ctx, broker.Op{
+					Actor: auth.SystemPrincipal, Action: action, Target: row.Instance,
+					Argv: []string{row.Instance, row.Direction, row.Path,
+						strconv.FormatInt(row.CompletedBytes, 10), row.ID},
+					Risk: broker.RiskInformational, // outcome rows are evidence — the gate decided at intent
+				}, result)
+			}
+		}
 		if bus == nil {
 			return
 		}
@@ -334,11 +364,25 @@ func (s *Server) writeFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Replace semantics: write-at-zero is replacement across every provider.
-	if err := prov.Write(r.Context(), path, 0, bytes.NewReader(body)); err != nil {
-		if providerError(w, err) {
+	// Brokered controlled — argv carries the byte count, never content.
+	instance := r.PathValue("instance")
+	op := broker.Op{
+		Actor: principal(r), Action: "file.write", Target: instance,
+		Argv: []string{instance, path, strconv.Itoa(len(body))},
+		Risk: broker.RiskControlled,
+	}
+	execErr := s.br.Execute(r.Context(), op, func() error {
+		return prov.Write(r.Context(), path, 0, bytes.NewReader(body))
+	})
+	if execErr != nil {
+		if errors.Is(execErr, broker.ErrRestricted) {
+			writeErr(w, http.StatusForbidden, "action_restricted", "file writes require operator role")
 			return
 		}
-		writeErr(w, http.StatusBadGateway, "provider_unavailable", err.Error())
+		if providerError(w, execErr) {
+			return
+		}
+		writeErr(w, http.StatusBadGateway, "provider_unavailable", execErr.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"written": len(body)})
@@ -359,11 +403,24 @@ func (s *Server) mkdirFile(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "bad_request", "path required")
 		return
 	}
-	if err := prov.Mkdir(r.Context(), req.Path); err != nil {
-		if providerError(w, err) {
+	instance := r.PathValue("instance")
+	op := broker.Op{
+		Actor: principal(r), Action: "file.mkdir", Target: instance,
+		Argv: []string{instance, req.Path},
+		Risk: broker.RiskControlled,
+	}
+	execErr := s.br.Execute(r.Context(), op, func() error {
+		return prov.Mkdir(r.Context(), req.Path)
+	})
+	if execErr != nil {
+		if errors.Is(execErr, broker.ErrRestricted) {
+			writeErr(w, http.StatusForbidden, "action_restricted", "mkdir requires operator role")
 			return
 		}
-		writeErr(w, http.StatusBadGateway, "provider_unavailable", err.Error())
+		if providerError(w, execErr) {
+			return
+		}
+		writeErr(w, http.StatusBadGateway, "provider_unavailable", execErr.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -385,11 +442,24 @@ func (s *Server) renameFile(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "bad_request", "from and to required")
 		return
 	}
-	if err := prov.Rename(r.Context(), req.From, req.To); err != nil {
-		if providerError(w, err) {
+	instance := r.PathValue("instance")
+	op := broker.Op{
+		Actor: principal(r), Action: "file.rename", Target: instance,
+		Argv: []string{instance, req.From, req.To},
+		Risk: broker.RiskControlled,
+	}
+	execErr := s.br.Execute(r.Context(), op, func() error {
+		return prov.Rename(r.Context(), req.From, req.To)
+	})
+	if execErr != nil {
+		if errors.Is(execErr, broker.ErrRestricted) {
+			writeErr(w, http.StatusForbidden, "action_restricted", "rename requires operator role")
 			return
 		}
-		writeErr(w, http.StatusBadGateway, "provider_unavailable", err.Error())
+		if providerError(w, execErr) {
+			return
+		}
+		writeErr(w, http.StatusBadGateway, "provider_unavailable", execErr.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -409,11 +479,27 @@ func (s *Server) deleteFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	recursive := r.URL.Query().Get("recursive") == "true"
-	if err := prov.Delete(r.Context(), path, recursive); err != nil {
-		if providerError(w, err) {
+	// Confirmed risk: the browser renders the confirmation surface before
+	// posting; this audit row is the confirmed intent record — the same
+	// shape as node revocation.
+	instance := r.PathValue("instance")
+	op := broker.Op{
+		Actor: principal(r), Action: "file.delete", Target: instance,
+		Argv: []string{instance, path, strconv.FormatBool(recursive)},
+		Risk: broker.RiskConfirmed,
+	}
+	execErr := s.br.Execute(r.Context(), op, func() error {
+		return prov.Delete(r.Context(), path, recursive)
+	})
+	if execErr != nil {
+		if errors.Is(execErr, broker.ErrRestricted) {
+			writeErr(w, http.StatusForbidden, "action_restricted", "delete requires operator role")
 			return
 		}
-		writeErr(w, http.StatusBadGateway, "provider_unavailable", err.Error())
+		if providerError(w, execErr) {
+			return
+		}
+		writeErr(w, http.StatusBadGateway, "provider_unavailable", execErr.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -507,22 +593,64 @@ func (s *Server) createFileTransfer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := uuid.NewString()
-	var row gen.FileTransfer
-	var err error
+	// Every transfer is one brokered logical operation whose audit pair
+	// spans its lifecycle: intent here at creation, outcome at terminal
+	// transition (written by the engine-emission seam in EnableFileEngine,
+	// correlated through the transfer id in argv). Uploads broker as the
+	// spec'd file.write controlled op; downloads as file.download
+	// informational — read-tier observation with forensic evidence, the
+	// broker gates mutation not observation. Byte counts ride argv,
+	// content never does.
+	var action string
+	var risk broker.Risk
 	switch req.Direction {
 	case "upload":
-		if req.Total == nil {
-			writeErr(w, http.StatusBadRequest, "bad_request", "uploads require declared total — the client's own file truth")
-			return
-		}
-		row, err = s.files.engine.CreateUpload(r.Context(), id, req.Instance, req.Path, *req.Total)
+		action = "file.write"
+		risk = broker.RiskControlled
 	case "download":
-		row, err = s.files.engine.CreateDownload(r.Context(), id, req.Instance, req.Path)
+		action = "file.download"
+		risk = broker.RiskInformational
 	default:
 		writeErr(w, http.StatusBadRequest, "bad_request", "direction must be upload or download")
 		return
 	}
+	if req.Direction == "upload" && req.Total == nil {
+		writeErr(w, http.StatusBadRequest, "bad_request", "uploads require declared total — the client's own file truth")
+		return
+	}
+	totalHint := int64(0)
+	if req.Total != nil {
+		totalHint = *req.Total
+	}
+	op := broker.Op{
+		Actor: principal(r), Action: action, Target: req.Instance,
+		Argv: []string{req.Instance, req.Direction, req.Path, strconv.FormatInt(totalHint, 10), id},
+		Risk: risk,
+	}
+	if err := s.br.Check(op); err != nil {
+		writeErr(w, http.StatusForbidden, "action_restricted", "transfers require operator role")
+		return
+	}
+	// Intent before mechanics — the broker's integrity rule applied to the
+	// spanning shape: if the intent row cannot be written, no transfer
+	// ever exists. Audit uses the detached context internally.
+	if err := s.br.Audit(context.WithoutCancel(r.Context()), op, "started"); err != nil {
+		writeErr(w, http.StatusInternalServerError, "internal", "audit write failed — transfer not created")
+		return
+	}
+
+	var row gen.FileTransfer
+	var err error
+	if req.Direction == "upload" {
+		row, err = s.files.engine.CreateUpload(r.Context(), id, req.Instance, req.Path, totalHint)
+	} else {
+		row, err = s.files.engine.CreateDownload(r.Context(), id, req.Instance, req.Path)
+	}
 	if err != nil {
+		// Creation failed after intent: the outcome writes NOW rather than
+		// never — a started row without outcome must mean in-flight, never
+		// died-at-birth.
+		s.br.Audit(context.WithoutCancel(r.Context()), op, "error")
 		if providerError(w, err) {
 			return
 		}

@@ -33,9 +33,14 @@ export const api = {
 		}),
 	logout: () => req('/api/auth/logout', { method: 'POST' }),
 	me: () =>
-		req<{ user_id: number; username: string; role: string; agents_enabled?: boolean; prompt_builder_enabled?: boolean }>(
-			'/api/auth/me'
-		),
+		req<{
+			user_id: number;
+			username: string;
+			role: string;
+			agents_enabled?: boolean;
+			prompt_builder_enabled?: boolean;
+			files_enabled?: boolean;
+		}>('/api/auth/me'),
 	sessions: () => req<Session[]>('/api/sessions'),
 	spawn: (s: SpawnRequest) => req<Session>('/api/sessions', { method: 'POST', body: JSON.stringify(s) }),
 	kill: (id: string) => req(`/api/sessions/${id}`, { method: 'DELETE' }),

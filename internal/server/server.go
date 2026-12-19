@@ -610,6 +610,9 @@ func (s *Server) me(w http.ResponseWriter, r *http.Request) {
 		// whose every click denies.
 		"insert_text":           s.cfg.InsertTextOn(),
 		"insert_agent_composer": s.cfg.InsertAgentComposerOn(),
+		// §07 — same bootstrapping disclosure: the file manager is
+		// default-off and the client never renders the affordance blind.
+		"files_enabled": s.files != nil && s.files.engine != nil,
 	})
 }
 
