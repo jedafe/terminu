@@ -17,6 +17,8 @@ import (
 	"net"
 	"os"
 	"os/exec"
+
+	"github.com/pkg/sftp"
 	"sync"
 	"testing"
 	"time"
@@ -277,6 +279,37 @@ func (s *Server) handleSession(newCh ssh.NewChannel) {
 					req.Reply(true, nil)
 				}
 			case "env":
+				if req.WantReply {
+					req.Reply(false, nil)
+				}
+			case "subsystem":
+				// RFC 4254 subsystem: length-prefixed string, "sftp" is
+				// the only one this fixture speaks. Serving it makes the
+				// fixture a real file-transfer peer rather than an exec-
+				// only shell — the file-manager soak depends on wire-true
+				// subsystem behavior.
+				if len(req.Payload) >= 4 {
+					n := int(req.Payload[0])<<24 | int(req.Payload[1])<<16 | int(req.Payload[2])<<8 | int(req.Payload[3])
+					if len(req.Payload) >= 4+n && string(req.Payload[4:4+n]) == "sftp" {
+						if req.WantReply {
+							req.Reply(true, nil)
+						}
+						s.mu.Lock()
+						wd := s.workDir
+						s.mu.Unlock()
+						var srv *sftp.Server
+						var err error
+						if wd != "" {
+							srv, err = sftp.NewServer(ch, sftp.WithServerWorkingDirectory(wd))
+						} else {
+							srv, err = sftp.NewServer(ch)
+						}
+						if err == nil {
+							srv.Serve()
+						}
+						return // the subsystem owns the channel now
+					}
+				}
 				if req.WantReply {
 					req.Reply(false, nil)
 				}
