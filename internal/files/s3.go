@@ -1,0 +1,723 @@
+// Ref: .teos/sections/07-file-manager.md — the s3 provider. Object-store
+// honesty rules bind throughout:
+//
+//   - Directories are a prefix ILLUSION — listed synthetically from key
+//     prefixes with Size=-1. mkdir writes the conventional zero-byte
+//     slash-terminated marker key, honestly implemented.
+//   - Offset write is impossible: object storage writes are object-atomic.
+//     Write at nonzero offset is ErrUnsupported, never emulated.
+//   - Write is two-pass by necessity: SigV4 commits to the payload hash
+//     before transmission, so the stream spools to a temp file (bounded
+//     memory, honest length) and PUTs with the real hash.
+//   - Rename is copy+delete as a pair — failure reports the halfway
+//     state honestly. Directory rename walks the prefix.
+//   - Listings are complete: pagination is followed to exhaustion —
+//     a truncated listing is a lie about what the bucket holds.
+package files
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/xml"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"strings"
+	"time"
+)
+
+// S3 serves the `s3` instance against one configured endpoint.
+type S3 struct {
+	endpoint  string // scheme://host[:port], no trailing slash
+	creds     sigv4Credentials
+	pathStyle bool
+	http      *http.Client
+}
+
+func NewS3(endpoint, region, accessKey, secretKey string, pathStyle bool) (*S3, error) {
+	if endpoint == "" {
+		return nil, fmt.Errorf("s3 endpoint is empty")
+	}
+	u, err := url.Parse(endpoint)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return nil, fmt.Errorf("s3 endpoint %q is not a valid URL", endpoint)
+	}
+	if accessKey == "" || secretKey == "" {
+		return nil, fmt.Errorf("s3 credentials are incomplete")
+	}
+	return &S3{
+		endpoint:  strings.TrimSuffix(endpoint, "/"),
+		creds:     sigv4Credentials{accessKey: accessKey, secretKey: secretKey, region: region},
+		pathStyle: pathStyle,
+		http:      &http.Client{Timeout: 5 * time.Minute},
+	}, nil
+}
+
+// splitKey maps an instance-relative path to bucket + key. Object keys
+// use '/' separators natively; the mapping is mechanical.
+func splitKey(path string) (bucket, key string, err error) {
+	if !strings.HasPrefix(path, "/") {
+		return "", "", fmt.Errorf("path %q is not rooted", path)
+	}
+	rest := strings.TrimPrefix(path, "/")
+	bucket, key, _ = strings.Cut(rest, "/")
+	if bucket == "" {
+		return "", "", fmt.Errorf("%w: no bucket in path", ErrNotExist)
+	}
+	return bucket, key, nil
+}
+
+func splitInstanceRootish(path string) (isRoot bool) { return path == "" || path == "/" }
+
+// request builds and signs one call. bodyHash commits the signature to
+// the exact payload; bodyLen sets Content-Length explicitly because the
+// services reject chunked unknown-length PUTs outside the streaming
+// signature shapes v1 does not implement.
+func (s *S3) request(ctx context.Context, method, bucket, key string, query url.Values, headers http.Header, body io.Reader, bodyLen int64, bodyHash string) (*http.Response, error) {
+	var u url.URL
+	u.Scheme = strings.SplitN(s.endpoint, "://", 2)[0]
+	u.Host = strings.SplitN(s.endpoint, "://", 2)[1]
+	if s.pathStyle {
+		u.Path = "/" + bucket
+		if key != "" {
+			u.Path += "/" + key
+		}
+	} else if bucket != "" {
+		u.Host = bucket + "." + u.Host
+		u.Path = "/" + key
+	} else {
+		u.Path = "/"
+	}
+	u.RawQuery = query.Encode()
+
+	req, err := http.NewRequestWithContext(ctx, method, u.String(), body)
+	if err != nil {
+		return nil, err
+	}
+	for k, vs := range headers {
+		for _, v := range vs {
+			req.Header.Add(k, v)
+		}
+	}
+	if bodyLen >= 0 {
+		req.ContentLength = bodyLen
+	}
+	s.creds.sign(req, bodyHash, time.Now())
+	return s.http.Do(req)
+}
+
+var emptyHash = sha256Hex(nil)
+
+// s3Error maps the response status into the closed vocabulary. Detail
+// bodies are consumed for transport hygiene but never surface — they
+// can carry endpoint internals.
+func s3Error(resp *http.Response) error {
+	io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	resp.Body.Close()
+	switch resp.StatusCode {
+	case 404:
+		return fmt.Errorf("%w: object not found", ErrNotExist)
+	case 409:
+		return fmt.Errorf("%w: conflict", ErrExist)
+	default:
+		return fmt.Errorf("s3 status %d", resp.StatusCode)
+	}
+}
+
+type listBucketResult struct {
+	XMLName  xml.Name `xml:"ListBucketResult"`
+	Contents []struct {
+		Key          string `xml:"Key"`
+		LastModified string `xml:"LastModified"`
+		Size         int64  `xml:"Size"`
+	} `xml:"Contents"`
+	CommonPrefixes []struct {
+		Prefix string `xml:"Prefix"`
+	} `xml:"CommonPrefixes"`
+	IsTruncated           bool   `xml:"IsTruncated"`
+	NextContinuationToken string `xml:"NextContinuationToken"`
+}
+
+type listBucketsResult struct {
+	Buckets struct {
+		Bucket []struct {
+			Name         string `xml:"Name"`
+			CreationDate string `xml:"CreationDate"`
+		} `xml:"Bucket"`
+	} `xml:"Buckets"`
+}
+
+func parseS3Time(s string) time.Time {
+	if t, err := time.Parse(time.RFC3339, s); err == nil {
+		return t
+	}
+	return time.Time{}
+}
+
+func (s *S3) listBuckets(ctx context.Context) ([]FileEntry, error) {
+	resp, err := s.request(ctx, "GET", "", "", nil, nil, nil, 0, emptyHash)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return nil, s3Error(resp)
+	}
+	var result listBucketsResult
+	if err := xml.NewDecoder(resp.Body).Decode(&result); err != nil {
+		return nil, fmt.Errorf("bucket list decode: %w", err)
+	}
+	var out []FileEntry
+	for _, b := range result.Buckets.Bucket {
+		out = append(out, FileEntry{Name: b.Name, Kind: KindDir, Size: -1, ModTime: parseS3Time(b.CreationDate)})
+	}
+	return out, nil
+}
+
+// listPage is one delimiter-collapsed page; callers loop continuation
+// tokens so listings are always complete. delimiter is "/" for browsing
+// and "" for recursive walks — a collapsed prefix listing literally
+// cannot see the keys a recursive copy/delete must move.
+func (s *S3) listPage(ctx context.Context, bucket, prefix, token, delimiter string) (*listBucketResult, error) {
+	q := url.Values{}
+	q.Set("list-type", "2")
+	if delimiter != "" {
+		q.Set("delimiter", delimiter)
+	}
+	if prefix != "" {
+		q.Set("prefix", prefix)
+	}
+	if token != "" {
+		q.Set("continuation-token", token)
+	}
+	resp, err := s.request(ctx, "GET", bucket, "", q, nil, nil, 0, emptyHash)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return nil, s3Error(resp)
+	}
+	var result listBucketResult
+	if err := xml.NewDecoder(resp.Body).Decode(&result); err != nil {
+		return nil, fmt.Errorf("list decode: %w", err)
+	}
+	return &result, nil
+}
+
+func (s *S3) headObject(ctx context.Context, bucket, key string) (size int64, mod time.Time, err error) {
+	resp, err := s.request(ctx, "HEAD", bucket, key, nil, nil, nil, 0, emptyHash)
+	if err != nil {
+		return 0, time.Time{}, err
+	}
+	if resp.StatusCode != 200 {
+		return 0, time.Time{}, s3Error(resp)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	mod = time.Time{}
+	if h := resp.Header.Get("Last-Modified"); h != "" {
+		if t, terr := time.Parse("Mon, 02 Jan 2006 15:04:05 GMT", h); terr == nil {
+			mod = t
+		}
+	}
+	return resp.ContentLength, mod, nil
+}
+
+// prefixExists answers whether any key lives under the prefix — the
+// directory illusion's existence test.
+func (s *S3) prefixExists(ctx context.Context, bucket, prefix string) (bool, error) {
+	q := url.Values{}
+	q.Set("list-type", "2")
+	q.Set("prefix", prefix)
+	q.Set("max-keys", "1")
+	resp, err := s.request(ctx, "GET", bucket, "", q, nil, nil, 0, emptyHash)
+	if err != nil {
+		return false, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return false, s3Error(resp)
+	}
+	var result listBucketResult
+	if err := xml.NewDecoder(resp.Body).Decode(&result); err != nil {
+		return false, err
+	}
+	return len(result.Contents) > 0 || len(result.CommonPrefixes) > 0, nil
+}
+
+func (s *S3) List(ctx context.Context, path string) ([]FileEntry, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if splitInstanceRootish(path) {
+		return s.listBuckets(ctx)
+	}
+	bucket, key, err := splitKey(path)
+	if err != nil {
+		return nil, err
+	}
+	prefix := key
+	if prefix != "" && !strings.HasSuffix(prefix, "/") {
+		prefix += "/"
+	}
+	// A bare bucket path lists the bucket root; anything deeper lists the
+	// prefix's immediate children through the delimiter illusion.
+	var out []FileEntry
+	token := ""
+	seen := 0
+	for {
+		page, err := s.listPage(ctx, bucket, prefix, token, "/")
+		if err != nil {
+			return nil, err
+		}
+		for _, cp := range page.CommonPrefixes {
+			name := strings.TrimSuffix(strings.TrimPrefix(cp.Prefix, prefix), "/")
+			if name == "" {
+				continue
+			}
+			out = append(out, FileEntry{Name: name, Kind: KindDir, Size: -1})
+		}
+		for _, obj := range page.Contents {
+			name := strings.TrimPrefix(obj.Key, prefix)
+			if name == "" {
+				continue // the prefix marker key itself is not a child
+			}
+			if strings.HasSuffix(obj.Key, "/") {
+				// Slash-terminated marker keys ARE the directory illusion's
+				// filesystem truth — render as dirs, never as empty files.
+				out = append(out, FileEntry{Name: strings.TrimSuffix(name, "/"), Kind: KindDir, Size: -1, ModTime: parseS3Time(obj.LastModified)})
+				continue
+			}
+			out = append(out, FileEntry{Name: name, Kind: KindFile, Size: obj.Size, ModTime: parseS3Time(obj.LastModified)})
+		}
+		seen++
+		if !page.IsTruncated {
+			break
+		}
+		token = page.NextContinuationToken
+		if token == "" {
+			return nil, fmt.Errorf("s3 listing truncated without continuation token")
+		}
+		if seen > 10000 {
+			return nil, fmt.Errorf("s3 listing pagination runaway")
+		}
+	}
+	return out, nil
+}
+
+func (s *S3) Stat(ctx context.Context, path string) (FileMeta, error) {
+	if err := ctx.Err(); err != nil {
+		return FileMeta{}, err
+	}
+	if splitInstanceRootish(path) {
+		return FileMeta{}, fmt.Errorf("%w: synthetic root has no metadata", ErrUnsupported)
+	}
+	bucket, key, err := splitKey(path)
+	if err != nil {
+		return FileMeta{}, err
+	}
+	if key == "" || strings.HasSuffix(key, "/") {
+		// Bucket root or a prefix illusion: existence is the listing test.
+		// Zero-byte marker keys stat as the dir they mark, not as files.
+		prefix := key
+		if prefix != "" && !strings.HasSuffix(prefix, "/") {
+			prefix += "/"
+		}
+		exists, err := s.prefixExists(ctx, bucket, prefix)
+		if err != nil {
+			return FileMeta{}, err
+		}
+		if !exists && key != "" {
+			// A trailing-slash path may still be an object named exactly so
+			// — but the marker read already covers it; absence is honest.
+			return FileMeta{}, fmt.Errorf("%w: %s", ErrNotExist, path)
+		}
+		return FileMeta{Kind: KindDir, Size: -1}, nil
+	}
+	size, mod, err := s.headObject(ctx, bucket, key)
+	if err == nil {
+		return FileMeta{Kind: KindFile, Size: size, ModTime: mod}, nil
+	}
+	if !errors.Is(err, ErrNotExist) {
+		return FileMeta{}, err
+	}
+	// Object storage ambiguity: the path may name a prefix illusion whose
+	// spelling lacks the trailing slash. Probe before declaring absence.
+	exists, perr := s.prefixExists(ctx, bucket, key+"/")
+	if perr == nil && exists {
+		return FileMeta{Kind: KindDir, Size: -1}, nil
+	}
+	return FileMeta{}, err
+}
+
+func (s *S3) Read(ctx context.Context, path string, off int64) (io.ReadCloser, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if off < 0 {
+		return nil, fmt.Errorf("negative offset %d", off)
+	}
+	bucket, key, err := splitKey(path)
+	if err != nil {
+		return nil, err
+	}
+	if key == "" {
+		return nil, fmt.Errorf("%w: bucket root is not a byte stream", ErrUnsupported)
+	}
+	headers := http.Header{}
+	if off > 0 {
+		headers.Set("Range", fmt.Sprintf("bytes=%d-", off))
+	}
+	resp, err := s.request(ctx, "GET", bucket, key, nil, headers, nil, 0, emptyHash)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode == 416 && off > 0 {
+		// The only range shape this provider ever sends is bytes=N- — an
+		// unsatisfiable answer to it means exactly one thing: the offset
+		// is at or past end-of-object. EOF is the honest empty stream.
+		io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		return io.NopCloser(strings.NewReader("")), nil
+	}
+	if resp.StatusCode != 200 && resp.StatusCode != 206 {
+		return nil, s3Error(resp)
+	}
+	if resp.StatusCode == 200 && off > 0 {
+		// The server ignored Range entirely (out-of-spec but real in the
+		// SeaweedFS-class long tail). Serving the whole object as the
+		// range would be byte-dishonest, and serving empty is data loss —
+		// the only honest answer is to discard the prefix the caller
+		// already has. Cost honesty: this re-reads committed bytes, which
+		// is exactly why ranged GETs matter.
+		if _, err := io.CopyN(io.Discard, resp.Body, off); err != nil {
+			resp.Body.Close()
+			if err == io.EOF {
+				// Object shorter than the offset — EOF, honestly empty.
+				return io.NopCloser(strings.NewReader("")), nil
+			}
+			return nil, err
+		}
+		return resp.Body, nil
+	}
+	return resp.Body, nil
+}
+
+func (s *S3) Write(ctx context.Context, path string, off int64, r io.Reader) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if off < 0 {
+		return fmt.Errorf("negative offset %d", off)
+	}
+	if off != 0 {
+		// Object storage writes are object-atomic. The transfer engine
+		// restages server-side rather than appending in place — there is
+		// no honest emulation of a mid-object write.
+		return fmt.Errorf("%w: object storage writes are object-atomic; nonzero offset", ErrUnsupported)
+	}
+	bucket, key, err := splitKey(path)
+	if err != nil {
+		return err
+	}
+	if key == "" {
+		return fmt.Errorf("%w: bucket root is not writable", ErrUnsupported)
+	}
+	// Two-pass necessity: the signature commits to the payload hash before
+	// transmission. Spooling to disk keeps memory bounded regardless of
+	// object size.
+	spool, err := os.CreateTemp("", "terminu-s3-spool-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(spool.Name())
+	defer spool.Close()
+	h := sha256.New()
+	n, err := io.Copy(io.MultiWriter(spool, h), r)
+	if err != nil {
+		return fmt.Errorf("spool: %w", err)
+	}
+	hash := hex.EncodeToString(h.Sum(nil))
+	if _, err := spool.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	resp, err := s.request(ctx, "PUT", bucket, key, nil, nil, spool, n, hash)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return s3Error(resp)
+	}
+	return nil
+}
+
+func (s *S3) Mkdir(ctx context.Context, path string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	bucket, key, err := splitKey(path)
+	if err != nil {
+		return err
+	}
+	if key == "" {
+		return fmt.Errorf("%w: bucket creation is not a file operation", ErrUnsupported)
+	}
+	marker := key
+	if !strings.HasSuffix(marker, "/") {
+		marker += "/"
+	}
+	// Honest collision: anything already living at or under the prefix
+	// means the directory exists in every sense object storage has one.
+	exists, err := s.prefixExists(ctx, bucket, marker)
+	if err != nil {
+		return err
+	}
+	if exists {
+		return fmt.Errorf("%w: prefix already exists", ErrExist)
+	}
+	// The no-op-shaped key write, honestly implemented: a real zero-byte
+	// slash-terminated marker object.
+	resp, err := s.request(ctx, "PUT", bucket, marker, nil, nil, strings.NewReader(""), 0, emptyHash)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return s3Error(resp)
+	}
+	return nil
+}
+
+func (s *S3) copyObject(ctx context.Context, bucket, fromKey, toKey string) error {
+	headers := http.Header{}
+	headers.Set("X-Amz-Copy-Source", uriEncode(bucket+"/"+fromKey, true))
+	resp, err := s.request(ctx, "PUT", bucket, toKey, nil, headers, nil, 0, emptyHash)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return s3Error(resp)
+	}
+	return nil
+}
+
+func (s *S3) deleteObject(ctx context.Context, bucket, key string) error {
+	resp, err := s.request(ctx, "DELETE", bucket, key, nil, nil, nil, 0, emptyHash)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 204 && resp.StatusCode != 200 {
+		return s3Error(resp)
+	}
+	return nil
+}
+
+// objectExists distinguishes presence honestly: s3 DELETE is
+// idempotent-success even for missing keys, so absence must be proven
+// before claiming anything was deleted.
+func (s *S3) objectExists(ctx context.Context, bucket, key string) (bool, error) {
+	_, _, err := s.headObject(ctx, bucket, key)
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, ErrNotExist) {
+		return false, nil
+	}
+	return false, err
+}
+
+func (s *S3) Rename(ctx context.Context, from, to string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	fromBucket, fromKey, err := splitKey(from)
+	if err != nil {
+		return err
+	}
+	toBucket, toKey, err := splitKey(to)
+	if err != nil {
+		return err
+	}
+	if fromBucket != toBucket {
+		return fmt.Errorf("%w: cross-bucket rename", ErrUnsupported)
+	}
+	if fromKey == "" || toKey == "" {
+		return fmt.Errorf("%w: bucket root is not renamable", ErrUnsupported)
+	}
+	// Target collision is ErrExist — check honestly before the pair runs.
+	isDir := strings.HasSuffix(fromKey, "/")
+	if isDir {
+		exists, err := s.prefixExists(ctx, toBucket, ensureSlash(toKey))
+		if err != nil {
+			return err
+		}
+		if exists {
+			return fmt.Errorf("%w: rename target prefix exists", ErrExist)
+		}
+		return s.renamePrefix(ctx, fromBucket, ensureSlash(fromKey), ensureSlash(toKey))
+	}
+	exists, err := s.objectExists(ctx, toBucket, toKey)
+	if err != nil {
+		return err
+	}
+	if exists {
+		return fmt.Errorf("%w: rename target exists", ErrExist)
+	}
+	src, err := s.objectExists(ctx, fromBucket, fromKey)
+	if err != nil {
+		return err
+	}
+	if !src {
+		// Perhaps a prefix spelled without its slash — same ambiguity Stat
+		// resolves. Probe the dir shape before declaring absence.
+		dirExists, derr := s.prefixExists(ctx, fromBucket, fromKey+"/")
+		if derr == nil && dirExists {
+			return s.renamePrefix(ctx, fromBucket, fromKey+"/", ensureSlash(toKey))
+		}
+		return fmt.Errorf("%w: %s", ErrNotExist, from)
+	}
+	if err := s.copyObject(ctx, fromBucket, fromKey, toKey); err != nil {
+		return err
+	}
+	if err := s.deleteObject(ctx, fromBucket, fromKey); err != nil {
+		// The halfway state, honestly: the copy exists at the target and
+		// the source survives — nothing is lost, but it is not a rename.
+		return fmt.Errorf("copy+delete halfway: copied to target, source delete failed: %w", err)
+	}
+	return nil
+}
+
+func ensureSlash(s string) string {
+	if !strings.HasSuffix(s, "/") {
+		return s + "/"
+	}
+	return s
+}
+
+// renamePrefix walks every key under the source prefix, copies each to
+// the target spelling, then deletes the sources. A mid-walk failure
+// reports the halfway state honestly — object storage has no atomic
+// multi-key move and pretending otherwise would be the lie.
+func (s *S3) renamePrefix(ctx context.Context, bucket, fromPrefix, toPrefix string) error {
+	var keys []string
+	token := ""
+	for {
+		page, err := s.listPage(ctx, bucket, fromPrefix, token, "")
+		if err != nil {
+			return err
+		}
+		for _, obj := range page.Contents {
+			keys = append(keys, obj.Key)
+		}
+		if !page.IsTruncated {
+			break
+		}
+		token = page.NextContinuationToken
+		if token == "" {
+			return fmt.Errorf("listing truncated without continuation")
+		}
+	}
+	if len(keys) == 0 {
+		return fmt.Errorf("%w: no keys under prefix", ErrNotExist)
+	}
+	var copied []string
+	for _, k := range keys {
+		target := toPrefix + strings.TrimPrefix(k, fromPrefix)
+		if err := s.copyObject(ctx, bucket, k, target); err != nil {
+			return fmt.Errorf("prefix rename halfway: %d of %d keys copied before failure: %w", len(copied), len(keys), err)
+		}
+		copied = append(copied, k)
+	}
+	var deleteFailures int
+	for _, k := range keys {
+		if err := s.deleteObject(ctx, bucket, k); err != nil {
+			deleteFailures++
+		}
+	}
+	if deleteFailures > 0 {
+		return fmt.Errorf("prefix rename halfway: all keys copied but %d source deletes failed", deleteFailures)
+	}
+	return nil
+}
+
+func (s *S3) Delete(ctx context.Context, path string, recursive bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	bucket, key, err := splitKey(path)
+	if err != nil {
+		return err
+	}
+	if key == "" {
+		return fmt.Errorf("%w: bucket deletion is not a file operation", ErrUnsupported)
+	}
+	isPrefix := strings.HasSuffix(key, "/")
+	if !isPrefix {
+		// File-shaped delete — but object storage cannot tell a bare file
+		// from a slashless dir spelling; a file object wins the ambiguity.
+		exists, err := s.objectExists(ctx, bucket, key)
+		if err != nil {
+			return err
+		}
+		if exists {
+			return s.deleteObject(ctx, bucket, key)
+		}
+		// Fall through to the prefix interpretation with the slash added.
+		key += "/"
+		isPrefix = true
+	}
+	// Prefix-shaped delete: count what lives underneath first — both the
+	// not-exist and not-empty answers depend on it.
+	var keys []string
+	token := ""
+	for {
+		page, err := s.listPage(ctx, bucket, key, token, "")
+		if err != nil {
+			return err
+		}
+		for _, obj := range page.Contents {
+			keys = append(keys, obj.Key)
+		}
+		if !page.IsTruncated {
+			break
+		}
+		token = page.NextContinuationToken
+		if token == "" {
+			return fmt.Errorf("listing truncated without continuation")
+		}
+	}
+	if len(keys) == 0 {
+		return fmt.Errorf("%w: %s", ErrNotExist, path)
+	}
+	nonMarker := 0
+	for _, k := range keys {
+		if k != key {
+			nonMarker++
+		}
+	}
+	if !recursive {
+		if nonMarker > 0 {
+			return fmt.Errorf("%w: prefix is not empty", ErrNotEmpty)
+		}
+		// Only the marker key itself — deleting it is the rmdir shape.
+		return s.deleteObject(ctx, bucket, key)
+	}
+	var failures int
+	for _, k := range keys {
+		if err := s.deleteObject(ctx, bucket, k); err != nil {
+			failures++
+		}
+	}
+	if failures > 0 {
+		return fmt.Errorf("recursive delete incomplete: %d of %d keys failed", failures, len(keys))
+	}
+	return nil
+}
