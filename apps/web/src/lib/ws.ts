@@ -83,6 +83,15 @@ export interface InsertResult {
 
 const BACKOFF = [500, 1000, 2000, 4000, 8000, 15000];
 
+// insertOpID mints the invocation correlation token — uniqueness per
+// connection is what attribution needs, randomness is how it is earned
+// without coordination.
+function insertOpID(): string {
+	const b = new Uint8Array(8);
+	crypto.getRandomValues(b);
+	return 'ins_' + Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
+}
+
 // A connection surviving this long earned its backoff reset. Shorter
 // lives keep the backoff escalating — under a continuous output flood
 // every reattach is dropped again within seconds, and resetting on
@@ -116,6 +125,7 @@ export class SessionClient {
 	// applied grant, on this same connection, never before.
 	private pendingInsert: {
 		payload: string;
+		opID: string;
 		resolve: (r: InsertResult) => void;
 		timer: ReturnType<typeof setTimeout>;
 	} | null = null;
@@ -285,20 +295,36 @@ export class SessionClient {
 			return Promise.resolve({ outcome: 'denied', reason: 'evidence_unavailable' });
 		}
 		return new Promise<InsertResult>((resolve) => {
+			// the correlation token makes the answer attributable even when
+			// this invocation is abandoned while the connection lives — a
+			// timeout, a queued successor firing — because the wire ordering
+			// contract alone cannot distinguish a late grant from a prompt
+			// one once the original invocation is no longer pending
+			const opID = insertOpID();
 			const timer = setTimeout(() => {
-				if (this.pendingInsert) {
+				// identity-checked abandonment: the callback belongs to
+				// exactly one invocation, and a timer whose invocation
+				// already settled must not touch the successor's pending —
+				// a clearTimeout that loses the event-loop race would
+				// otherwise wipe the successor and deadlock the queue
+				if (this.pendingInsert?.opID === opID) {
 					this.pendingInsert = null;
 					resolve({ outcome: 'denied', reason: 'evidence_unavailable' });
 				}
 			}, 10000);
-			this.pendingInsert = { payload, resolve, timer };
-			this.ws!.send(JSON.stringify({ type: 'insert_text', payload }));
+			this.pendingInsert = { payload, opID, resolve, timer };
+			this.ws!.send(JSON.stringify({ type: 'insert_text', payload, op_id: opID }));
 		});
 	}
 
-	private settleInsert(msg: { outcome?: string; context?: string; reason?: string }) {
+	private settleInsert(msg: { outcome?: string; context?: string; reason?: string; op_id?: string }) {
 		const pending = this.pendingInsert;
 		if (!pending) return; // unsolicited or late result — nothing waiting
+		// attribution is exact, never positional: a result whose token is
+		// not the pending invocation's own belongs to an abandoned
+		// invocation and is dropped whole — releasing bytes on it would
+		// type into a context nobody classified for this payload
+		if (msg.op_id !== pending.opID) return;
 		clearTimeout(pending.timer);
 		this.pendingInsert = null;
 		if (msg.outcome === 'applied') {

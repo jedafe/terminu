@@ -787,7 +787,7 @@ type inputContextClassifier interface {
 // invocation proceeds exactly as ADR-014 prices prompt answers.
 func (s *Server) handleInsertText(ctx context.Context, c *websocket.Conn, actor *auth.Principal, sess inputContextClassifier, sessionID string, m ctl) {
 	deny := func(reason string) {
-		_ = sendCtl(c, insertResultMsg{Type: "insert_result", Outcome: "denied", Reason: reason})
+		_ = sendCtl(c, insertResultMsg{Type: "insert_result", Outcome: "denied", Reason: reason, OpID: m.OpID})
 	}
 	if !s.cfg.InsertTextOn() {
 		deny("opt_in_off")
@@ -803,7 +803,7 @@ func (s *Server) handleInsertText(ctx context.Context, c *websocket.Conn, actor 
 	// invocation completes asynchronously; the catalog ordering contract
 	// is unaffected because declaration, audit, and grant sequence inside
 	// this one invocation and the client serializes its own invocations.
-	go s.completeInsertText(ctx, c, actor, sessionID, len(m.Payload), deny, func() (inserttext.Class, inserttext.Denial) {
+	go s.completeInsertText(ctx, c, actor, sessionID, len(m.Payload), m.OpID, deny, func() (inserttext.Class, inserttext.Denial) {
 		return sess.InputContext(ctx)
 	})
 }
@@ -812,7 +812,7 @@ func (s *Server) handleInsertText(ctx context.Context, c *websocket.Conn, actor 
 // classify, write the invocation audit evidence, answer. The ordering
 // inside the invocation is exact — classification before audit before
 // grant — and a denial delivers nothing.
-func (s *Server) completeInsertText(ctx context.Context, c *websocket.Conn, actor *auth.Principal, sessionID string, payloadBytes int, deny func(string), classify func() (inserttext.Class, inserttext.Denial)) {
+func (s *Server) completeInsertText(ctx context.Context, c *websocket.Conn, actor *auth.Principal, sessionID string, payloadBytes int, opID string, deny func(string), classify func() (inserttext.Class, inserttext.Denial)) {
 	class, d := classify()
 	if d != "" {
 		deny(string(d))
@@ -831,7 +831,7 @@ func (s *Server) completeInsertText(ctx context.Context, c *websocket.Conn, acto
 	if err := s.br.Audit(context.WithoutCancel(ctx), op, "invoked"); err != nil {
 		slog.Error("insert_text audit write failed", "session", sessionID, "err", err)
 	}
-	_ = sendCtl(c, insertResultMsg{Type: "insert_result", Outcome: "applied", Context: string(class)})
+	_ = sendCtl(c, insertResultMsg{Type: "insert_result", Outcome: "applied", Context: string(class), OpID: opID})
 }
 
 // killSession is the catalog's DELETE /api/sessions/{id}: a live session

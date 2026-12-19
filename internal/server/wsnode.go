@@ -290,7 +290,7 @@ func (s *Server) wsNodeSession(w http.ResponseWriter, r *http.Request, rec *doma
 // class labels only ever crossing the wire (ADR-015 amendment A8).
 func (s *Server) handleNodeInsertText(ctx context.Context, c *websocket.Conn, actor *auth.Principal, sessionID string, m ctl) {
 	deny := func(reason string) {
-		_ = sendCtl(c, insertResultMsg{Type: "insert_result", Outcome: "denied", Reason: reason})
+		_ = sendCtl(c, insertResultMsg{Type: "insert_result", Outcome: "denied", Reason: reason, OpID: m.OpID})
 	}
 	if !s.cfg.InsertTextOn() {
 		deny("opt_in_off")
@@ -300,7 +300,7 @@ func (s *Server) handleNodeInsertText(ctx context.Context, c *websocket.Conn, ac
 		deny(string(d))
 		return
 	}
-	go s.completeInsertText(ctx, c, actor, sessionID, len(m.Payload), deny, func() (inserttext.Class, inserttext.Denial) {
+	go s.completeInsertText(ctx, c, actor, sessionID, len(m.Payload), m.OpID, deny, func() (inserttext.Class, inserttext.Denial) {
 		class, denial := s.nodes.ClassifySessionInput(ctx, sessionID)
 		return inserttext.Class(class), inserttext.Denial(denial)
 	})

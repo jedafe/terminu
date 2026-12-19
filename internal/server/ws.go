@@ -31,6 +31,7 @@ type ctl struct {
 	Label   string `json:"label,omitempty"`   // prompt_answer evidence
 	Mode    string `json:"mode,omitempty"`    // prompt_answer evidence
 	Payload string `json:"payload,omitempty"` // insert_text invocation (ADR-015)
+	OpID    string `json:"op_id,omitempty"`   // insert invocation correlation token — echoed, never interpreted
 }
 
 // s→c control frames. Binary s→c frames = seq-prefixed PTY output.
@@ -59,6 +60,12 @@ type insertResultMsg struct {
 	Outcome string `json:"outcome"` // applied | denied
 	Context string `json:"context,omitempty"`
 	Reason  string `json:"reason,omitempty"`
+	// OpID echoes the invocation's correlation token verbatim — the
+	// ordering contract (at most one outstanding) is a client discipline,
+	// not a wire guarantee: a client that abandoned an invocation while
+	// its connection lives still owes the late answer an attribution
+	// decision, and the token is the only honest one
+	OpID string `json:"op_id,omitempty"`
 }
 
 // Ref: .teos/conventions/websocket-message-catalog.md — detection frames.

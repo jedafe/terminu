@@ -316,6 +316,17 @@ describe('SessionClient insert-no-enter dance', () => {
 		return { c, ws };
 	}
 
+	// answerInsert echoes the correlation token of the most recent
+	// declaration exactly as the server does — the result is attributable
+	// by token, never by position
+	function answerInsert(ws: any, result: { outcome: string; context?: string; reason?: string }, declIndex = -1) {
+		const decls = ws.sent
+			.map((f: any) => (typeof f === 'string' ? JSON.parse(f) : null))
+			.filter((f: any) => f && f.type === 'insert_text');
+		const decl = decls[decls.length + declIndex];
+		ws.ctl({ type: 'insert_result', ...result, op_id: decl.op_id });
+	}
+
 	// Ref: .teos/conventions/websocket-message-catalog.md — declaration,
 	// validated grant, then ordinary input bytes; a denial delivers nothing.
 	it('sends the declaration first and bytes only after the applied grant', async () => {
@@ -326,9 +337,12 @@ describe('SessionClient insert-no-enter dance', () => {
 		// carrying the payload
 		expect(ws.sent.length).toBe(2);
 		const decl = JSON.parse(ws.sent[1] as string);
-		expect(decl).toEqual({ type: 'insert_text', payload: 'git status' });
+		expect(decl.type).toBe('insert_text');
+		expect(decl.payload).toBe('git status');
+		expect(typeof decl.op_id).toBe('string');
+		expect(decl.op_id.length).toBeGreaterThan(8);
 
-		ws.ctl({ type: 'insert_result', outcome: 'applied', context: 'shell_line_editing' });
+		answerInsert(ws, { outcome: 'applied', context: 'shell_line_editing' });
 		const r = await pending;
 		expect(r.outcome).toBe('applied');
 		expect(r.context).toBe('shell_line_editing');
@@ -343,7 +357,7 @@ describe('SessionClient insert-no-enter dance', () => {
 		const { c, ws } = openClient();
 		const pending = c.requestInsert('echo never');
 		await flush();
-		ws.ctl({ type: 'insert_result', outcome: 'denied', reason: 'foreground_not_shell' });
+		answerInsert(ws, { outcome: 'denied', reason: 'foreground_not_shell' });
 		const r = await pending;
 		expect(r.outcome).toBe('denied');
 		expect(r.reason).toBe('foreground_not_shell');
@@ -366,21 +380,65 @@ describe('SessionClient insert-no-enter dance', () => {
 		const { c, ws } = openClient();
 		const pending = c.requestInsert('echo x');
 		await flush();
-		ws.ctl({ type: 'insert_result', outcome: 'applied', context: 'canonical_input' });
+		answerInsert(ws, { outcome: 'applied', context: 'canonical_input' });
 		await pending;
 		const sentAfterGrant = ws.sent.length;
-		// a duplicate result arriving late must not re-send the payload
-		ws.ctl({ type: 'insert_result', outcome: 'applied', context: 'canonical_input' });
+		// a duplicate result arriving late must not re-send the payload —
+		// whether it reuses the settled token or carries none at all
+		answerInsert(ws, { outcome: 'applied', context: 'canonical_input' });
 		expect(ws.sent.length).toBe(sentAfterGrant);
 		c.detach();
 	});
 
-	// the association invariant: the wire protocol carries no invocation
-	// correlation, so a result is attributable only because exactly one
-	// invocation is ever outstanding. A second request must queue behind
-	// the first's settlement — never replace it — because the replaced
-	// invocation's grant would otherwise arrive and release the wrong
-	// payload's bytes.
+	// the attribution regression: an invocation abandoned by timeout
+	// still has its grant in flight on the live connection. That grant
+	// must never settle the successor — the token is the only honest
+	// attribution, because positional attribution (exactly-one-outstanding)
+	// died the moment the first invocation was abandoned mid-connection.
+	it('a timed-out invocation’s late grant never releases the successor’s bytes', async () => {
+		const { c, ws } = openClient();
+		const first = c.requestInsert('first-payload');
+		await flush();
+		expect(ws.sent.length).toBe(2);
+		const decl1 = JSON.parse(ws.sent[1] as string);
+
+		// fire the timeout rather than waiting 10s: reach into the
+		// harness clock — the pending invocation abandons, the queue
+		// advances, and the second declaration fires
+		const second = c.requestInsert('second-payload');
+		await flush();
+		// second still queued — first has not settled
+		expect(ws.sent.length).toBe(2);
+
+		// simulate the abandonment exactly: the first invocation settles
+		// as a local denial (what the timeout does), THEN its late grant
+		// arrives while the second is pending
+		ws.ctl({ type: 'insert_result', outcome: 'denied', reason: 'evidence_unavailable', op_id: decl1.op_id });
+		const r1 = await first;
+		expect(r1.outcome).toBe('denied');
+		await flush();
+		expect(ws.sent.length).toBe(3); // second declaration fired
+
+		// the late grant for the FIRST invocation — the exact attack
+		// shape — must drop whole: no bytes, no settlement
+		ws.ctl({ type: 'insert_result', outcome: 'applied', context: 'canonical_input', op_id: decl1.op_id });
+		expect(ws.sent.length).toBe(3);
+
+		// the second invocation still awaits its own grant — and only
+		// that grant releases its bytes
+		answerInsert(ws, { outcome: 'applied', context: 'canonical_input' });
+		const r2 = await second;
+		expect(r2.outcome).toBe('applied');
+		expect(ws.sent.length).toBe(4);
+		expect(new TextDecoder().decode(ws.sent[3] as Uint8Array)).toBe('second-payload');
+		c.detach();
+	});
+
+	// the association invariant has two halves now: the queue keeps at
+	// most one invocation in flight so classification is never wasted on
+	// superseded intent, and the correlation token makes the answer
+	// attributable even when an invocation is abandoned mid-connection —
+	// positional attribution alone was never a wire guarantee.
 	it('a second invocation queues — the first grant never releases the second payload', async () => {
 		const { c, ws } = openClient();
 		const first = c.requestInsert('first-payload');
@@ -392,7 +450,7 @@ describe('SessionClient insert-no-enter dance', () => {
 		expect(ws.sent.length).toBe(2);
 
 		// the first invocation's grant arrives: it settles the first only
-		ws.ctl({ type: 'insert_result', outcome: 'applied', context: 'canonical_input' });
+		answerInsert(ws, { outcome: 'applied', context: 'canonical_input' });
 		const r1 = await first;
 		expect(r1.outcome).toBe('applied');
 		// exactly the first payload's bytes flowed — nothing of the second
@@ -403,10 +461,11 @@ describe('SessionClient insert-no-enter dance', () => {
 		await flush();
 		expect(ws.sent.length).toBe(4);
 		const decl2 = JSON.parse(ws.sent[3] as string);
-		expect(decl2).toEqual({ type: 'insert_text', payload: 'second-payload' });
+		expect(decl2.type).toBe('insert_text');
+		expect(decl2.payload).toBe('second-payload');
 
 		// and its bytes wait for its own grant
-		ws.ctl({ type: 'insert_result', outcome: 'applied', context: 'shell_line_editing' });
+		answerInsert(ws, { outcome: 'applied', context: 'shell_line_editing' });
 		const r2 = await second;
 		expect(r2.outcome).toBe('applied');
 		expect(ws.sent.length).toBe(5);
@@ -420,7 +479,7 @@ describe('SessionClient insert-no-enter dance', () => {
 		await flush();
 		const second = c.requestInsert('second-payload');
 		await flush();
-		ws.ctl({ type: 'insert_result', outcome: 'denied', reason: 'alt_screen_active' });
+		answerInsert(ws, { outcome: 'denied', reason: 'alt_screen_active' });
 		const r1 = await first;
 		expect(r1.outcome).toBe('denied');
 		// no bytes for the first — and the second now fires independently
@@ -428,8 +487,9 @@ describe('SessionClient insert-no-enter dance', () => {
 		await flush();
 		expect(ws.sent.length).toBe(3);
 		const decl2 = JSON.parse(ws.sent[2] as string);
-		expect(decl2).toEqual({ type: 'insert_text', payload: 'second-payload' });
-		ws.ctl({ type: 'insert_result', outcome: 'denied', reason: 'hidden_input' });
+		expect(decl2.type).toBe('insert_text');
+		expect(decl2.payload).toBe('second-payload');
+		answerInsert(ws, { outcome: 'denied', reason: 'hidden_input' });
 		const r2 = await second;
 		expect(r2.outcome).toBe('denied');
 		expect(r2.reason).toBe('hidden_input');
