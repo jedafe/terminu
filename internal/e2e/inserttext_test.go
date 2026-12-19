@@ -100,7 +100,10 @@ func TestInsertTypesWithoutEnterAndNeverExecutesEarly(t *testing.T) {
 
 	// the invocation: payload is a complete command — if even one byte of
 	// commit ever rode along, it would execute immediately
-	sendCtlFrame(t, ws, map[string]any{"type": "insert_text", "payload": "echo INSERTEDMARK"})
+	// the invocation carries the correlation token — the server must
+	// echo it verbatim on the answer, because attribution is a wire fact
+	// rather than an emergent property of client discipline
+	sendCtlFrame(t, ws, map[string]any{"type": "insert_text", "payload": "echo INSERTEDMARK", "op_id": "ins_e2eecho"})
 	waitFor(t, "applied grant", 5*time.Second, func() bool {
 		m := col.ctlOfType("insert_result")
 		return m != nil && m["outcome"] == "applied"
@@ -108,6 +111,9 @@ func TestInsertTypesWithoutEnterAndNeverExecutesEarly(t *testing.T) {
 	grant := col.ctlOfType("insert_result")
 	if grant["context"] != "shell_line_editing" {
 		t.Fatalf("evidence class = %v, want shell_line_editing at a zsh prompt", grant["context"])
+	}
+	if grant["op_id"] != "ins_e2eecho" {
+		t.Fatalf("op_id echo = %v, want ins_e2eecho — wire attribution broken", grant["op_id"])
 	}
 
 	// the browser half of the dance: bytes flow as ordinary input only

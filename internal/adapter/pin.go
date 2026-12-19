@@ -4,6 +4,7 @@
 package adapter
 
 import (
+	"regexp"
 	"strconv"
 	"strings"
 )
@@ -117,4 +118,37 @@ func splitOp(term string) (op, ver string) {
 		}
 	}
 	return "", term
+}
+
+// defaultVersionTokenRe reads the first X.Y(.Z) token — the tool-agnostic
+// extraction shape, correct for clean outputs like "devin 3000.16.0" or
+// "1.0.5 (Claude Code)" but noise-sensitive: a output shaped like "built
+// with go1.24.2 — tool 3.1.0" extracts the toolchain's version instead
+// of the tool's, and the dangerous direction is a noise token satisfying
+// the constraint while the real version would not.
+var defaultVersionTokenRe = regexp.MustCompile(`\d+\.\d+(?:\.\d+)?`)
+
+// ExtractVersion pulls the version token from one --version output. The
+// adapter-declared pattern is authoritative when present: its first
+// capture group (or the full match when no group exists) is the version,
+// and no-match or an uncompilable pattern fails closed with empty —
+// never a fallback to noise-sensitive extraction, because the pattern
+// exists exactly to reject the noise. Empty pattern means the default
+// first-token shape.
+func ExtractVersion(output, pattern string) string {
+	if pattern == "" {
+		return defaultVersionTokenRe.FindString(output)
+	}
+	re, err := regexp.Compile(pattern)
+	if err != nil {
+		return "" // a broken declaration is no measurement at all
+	}
+	m := re.FindStringSubmatch(output)
+	if m == nil {
+		return ""
+	}
+	if len(m) > 1 {
+		return m[1]
+	}
+	return m[0]
 }

@@ -9,7 +9,6 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
-	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -164,10 +163,6 @@ func (p *pinStore) Probe(tool string, done func(string)) {
 	}()
 }
 
-// versionRe reads the first X.Y(.Z) in a --version line — "v1.2.3",
-// "claude 1.0.5", "aider 0.70.1" all land the same shape.
-var versionRe = regexp.MustCompile(`\d+\.\d+(?:\.\d+)?`)
-
 // resolvePinProbeExe applies host placement to pin-probe lookup: agents
 // install per-user, not necessarily on the daemon account's PATH.
 func resolvePinProbeExe(pl hostctx.Placement, tool string) string {
@@ -185,6 +180,13 @@ func probeVersionExe(exe, arg string) string {
 }
 
 func probeVersionArgv(argv []string) string {
+	return probeVersionArgvPattern(argv, "")
+}
+
+// probeVersionArgvPattern is probeVersionArgv with adapter-declared
+// extraction — the pattern is authoritative when present, noise-rejecting
+// exactly as the node and SSH measurements are.
+func probeVersionArgvPattern(argv []string, pattern string) string {
 	if len(argv) == 0 {
 		return ""
 	}
@@ -200,7 +202,7 @@ func probeVersionArgv(argv []string) string {
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	cmd.Env = env
 	out, _ := cmd.CombinedOutput() // several CLIs print versions on stderr
-	return versionRe.FindString(string(out))
+	return adapter.ExtractVersion(string(out), pattern)
 }
 
 // probeVersionArg resolves and runs one exact version-probe argv. The

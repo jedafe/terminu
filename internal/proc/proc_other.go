@@ -16,3 +16,10 @@ func Foreground(ptmx *os.File) (Info, error) {
 func ForegroundPID(pgid int) (Info, error) {
 	return Info{}, errors.New("proc: foreground resolution unsupported on this platform")
 }
+
+// ExeIdentity is Linux-only (procfs magic links); other platforms report
+// unresolvable — pin verification honestly degrades to unknown exactly
+// as foreground resolution does.
+func ExeIdentity(pid int) (procExe, ident string, ok bool) {
+	return "", "", false
+}

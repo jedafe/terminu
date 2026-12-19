@@ -79,6 +79,10 @@ type AdapterPin struct {
 	InputVerifiedAt string `json:"input_verified_at,omitempty"` // ISO date of exact input proof
 	Status          string `json:"status"`                      // verified | unverified | unknown (live badge)
 	SeenVersion     string `json:"seen_version,omitempty"`      // last probed binary version
+	// VersionPattern declares version-token extraction for this tool's
+	// --version output — first capture group, or the full match when no
+	// group exists. Empty means the tool-agnostic first-token default.
+	VersionPattern string `json:"version_pattern,omitempty"`
 }
 
 // StateMatch is a Detect() result: classified state + extraction.

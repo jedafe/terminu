@@ -1,53 +1,85 @@
 // Ref: .teos/adr/ADR-015-insert-no-enter.md amendment A2 — the composer
-// evidence chain's integration proof: a real PTY running a process that
-// presents exactly the devin composer's measured shape (raw-mode,
-// echo-off, non-shell foreground, the bare '>' input row with cursor),
-// classified through the same evidence path the server uses. The chain
-// is bound-adapter + verified pin + foreground match + invocation-time
-// re-detection — every link real here except the binary itself, which
-// is the honest boundary of what a fixture can prove.
+// evidence chain's integration proof: a real PTY running a real compiled
+// binary whose --version satisfies the devin pin and whose runtime shape
+// is the devin composer's measured one (raw-mode, echo-off, the bare '>'
+// input row with cursor), classified through the same evidence path the
+// server uses. The binary MUST be real: the pin link measures the
+// running process's own kernel inode invocation-time, so an argv0-spoofed
+// interpreter (the previous fixture shape) measures the interpreter —
+// which is exactly the target-correctness the chain exists to enforce.
 package session
 
 import (
 	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
-	"github.com/jedafe/terminu/internal/adapter"
 	"github.com/jedafe/terminu/internal/domain"
 	"github.com/jedafe/terminu/internal/inserttext"
 )
 
-// fakeComposer is the measured devin composer shape: raw mode, echo
-// suppressed, output then the bare '>' input row with the cursor parked
-// on it — exactly what the devin adapter's freetext detection matches.
-const fakeComposerProg = `import sys,tty,time,os
-tty.setraw(0)
-os.write(1,b"working setup line\r\n\r\n> ")
-time.sleep(30)
+// fakeComposerSrcTmpl is the measured devin composer shape as a
+// compilable binary: raw mode, echo suppressed, the bare '>' input row —
+// plus a --version answer the devin pin extraction accepts. The version
+// is baked at compile time because the probe executes the binary with a
+// scrubbed environment — exactly as production tools carry their
+// versions in the binary, not the environment.
+const fakeComposerSrcTmpl = `package main
+
+import (
+	"fmt"
+	"os"
+	"syscall"
+	"time"
+	"unsafe"
+)
+
+func main() {
+	if len(os.Args) > 1 && os.Args[1] == "--version" {
+		fmt.Println("devin VERSION_TOKEN")
+		return
+	}
+	var t syscall.Termios
+	syscall.Syscall6(syscall.SYS_IOCTL, 0, 0x5401, uintptr(unsafe.Pointer(&t)), 0, 0, 0)
+	t.Lflag &^= 0xA // ICANON|ECHO
+	syscall.Syscall6(syscall.SYS_IOCTL, 0, 0x5402, uintptr(unsafe.Pointer(&t)), 0, 0, 0)
+	fmt.Print("working setup line\r\n\r\n> ")
+	for {
+		time.Sleep(time.Hour)
+	}
+}
 `
 
-// seedVerifiedPin pins the tool's status without letting the async probe
-// machinery overwrite it — the retry-window reservation is the in-package
-// honest stand-in for a completed target-correct probe.
-func seedVerifiedPin(t *testing.T, m *Manager, tool string) {
+// buildFakeComposer compiles the fixture with the version baked in —
+// the measurement under test is exactly which binary the process runs,
+// so the binary must be the real carrier of its version.
+func buildFakeComposer(t *testing.T, version string) string {
 	t.Helper()
-	m.pins.mu.Lock()
-	m.pins.status[tool] = adapter.PinVerified
-	m.pins.probeFailedAt[tool] = time.Now()
-	m.pins.mu.Unlock()
+	tmp := t.TempDir()
+	srcPath := filepath.Join(tmp, "main.go")
+	src := strings.Replace(fakeComposerSrcTmpl, "VERSION_TOKEN", version, 1)
+	if err := os.WriteFile(srcPath, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	exePath := filepath.Join(tmp, "devin")
+	cmd := exec.Command("go", "build", "-o", exePath, srcPath)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("compile fake composer: %v — %s", err, out)
+	}
+	return exePath
 }
 
 func TestInputContextComposerEvidence(t *testing.T) {
+	exe := buildFakeComposer(t, "3000.16.0")
 	m := inputctxManager(t)
-	seedVerifiedPin(t, m, "devin")
 
-	// spawn a process whose argv0 is "devin" (exec -a) presenting the
-	// composer shape — the adapter binds by foreground identity exactly
-	// as it does for the real binary.
 	rec, err := m.Spawn(context.Background(), domain.SpawnRequest{
 		Target: "local", Name: "composer", Shell: "/bin/bash",
-		Argv: []string{"bash", "-c", "exec -a devin python3 -c '" + fakeComposerProg + "'"},
+		Argv: []string{"bash", "-c", "exec " + exe},
 	})
 	if err != nil {
 		t.Fatalf("spawn: %v", err)
@@ -60,18 +92,22 @@ func TestInputContextComposerEvidence(t *testing.T) {
 
 	// the chain assembles through the real pipeline: gate fires, the
 	// foreground matches the devin adapter, the binding lands — then
-	// invocation-time re-detection identifies the composer and the
-	// evidence preempts the generic raw-mode non-shell denial
+	// invocation-time re-detection identifies the composer, the proc-exe
+	// measurement verifies the pin against the running binary itself,
+	// and the evidence preempts the generic raw-mode non-shell denial
 	awaitClass(t, s, inserttext.ClassAgentComposer, "")
 }
 
 func TestInputContextComposerRequiresVerifiedPin(t *testing.T) {
+	// the identical composer shape with a version OUTSIDE the pin
+	// constraint — the measurement succeeds, the constraint fails, and
+	// the chain must refuse: unverified coverage is not evidence
+	exe := buildFakeComposer(t, "9999.0.0")
 	m := inputctxManager(t)
-	// no pin seeding — status unknown. Identical composer shape, and
-	// the chain must refuse: unverified patterns are not evidence.
+
 	rec, err := m.Spawn(context.Background(), domain.SpawnRequest{
 		Target: "local", Name: "composer", Shell: "/bin/bash",
-		Argv: []string{"bash", "-c", "exec -a devin python3 -c '" + fakeComposerProg + "'"},
+		Argv: []string{"bash", "-c", "exec " + exe},
 	})
 	if err != nil {
 		t.Fatalf("spawn: %v", err)
@@ -81,12 +117,10 @@ func TestInputContextComposerRequiresVerifiedPin(t *testing.T) {
 	if err != nil {
 		t.Fatalf("attach: %v", err)
 	}
-	// give the pipeline time to bind + detect, then prove the class
-	// never positive-classifies — the denial is the raw non-shell one
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		if cls, _ := s.InputContext(context.Background()); cls == inserttext.ClassAgentComposer {
-			t.Fatal("composer positive-classified without a verified pin")
+			t.Fatal("composer positive-classified with a version outside the pin constraint")
 		}
 		time.Sleep(50 * time.Millisecond)
 	}

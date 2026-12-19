@@ -18,8 +18,13 @@ import (
 //
 //  1. the session has a bound curated adapter (the detection pipeline's
 //     own binding — an unbound session has no composer identity);
-//  2. the tool's pin status is verified — output-fixture coverage of
-//     the running version. InputVerifiedAt is deliberately not required:
+//  2. the tool's pin is verified target-correctly: the exact binary the
+//     foreground process runs is measured invocation-time through its
+//     kernel inode — never the PATH-resolved installed copy, which can
+//     differ from the running one across every in-place upgrade. The
+//     badge-oriented pin store deliberately does not feed this gate: it
+//     measures a binary, while the gate requires evidence about the
+//     process. InputVerifiedAt is deliberately not required either:
 //     it proves adapter-curated keystroke semantics, and inserted text
 //     claims none beyond ordinary typing;
 //  3. the foreground process resolves fresh and matches the adapter —
@@ -61,14 +66,14 @@ func (r *registry) composerEvidence(s *ptySession) bool {
 	if ad == nil {
 		return false
 	}
-	if r.m.pins.Status(ad.Pin().Tool) != adapter.PinVerified {
-		return false
-	}
 	fg, err := s.Foreground()
 	if err != nil || fg.PID == 0 {
 		return false
 	}
 	if !ad.MatchesProcess(fg.Name(), fg.Argv) {
+		return false
+	}
+	if !r.m.verifyProcessPin(ad.Pin(), fg.PID) {
 		return false
 	}
 	ctx := &adapter.SessionCtx{

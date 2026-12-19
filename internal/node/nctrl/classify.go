@@ -58,9 +58,12 @@ func (c *Control) onClassifyRequest(f *ncontrol.ClassifyRequest) {
 		return
 	}
 	c.cls.mu.Lock()
-	c.sweepClassifyLocked()
+	swept := c.sweepClassifyLocked()
 	c.cls.pendings[f.OpID] = &pendingClassify{opID: f.OpID, sessionID: f.SessionID, at: time.Now()}
 	c.cls.mu.Unlock()
+	for _, s := range swept {
+		c.emitClassifyResult(s.opID, s.sessionID, "", string(inserttext.DenyEvidenceUnavailable))
+	}
 	host.writeControl(&hcontrol.ClassifyRequest{
 		Envelope:  hcontrol.Envelope{V: 1, Type: hcontrol.TClassifyRequest},
 		OpID:      f.OpID,
@@ -110,7 +113,7 @@ func (c *Control) onClassifyEvidence(f *hcontrol.ClassifyEvidence) {
 			break
 		}
 	}
-	if bound == nil || c.pinStatusFor(f.SessionID, bound.Pin()) != adapter.PinVerified {
+	if bound == nil || c.pinStatusFor(bound.Pin(), fg.PID) != adapter.PinVerified {
 		c.resolveClassify(f.OpID, "", denial)
 		return
 	}
@@ -201,26 +204,45 @@ func (c *Control) emitClassifyResult(opID, sessionID, class, denial string) {
 	})
 }
 
-// dropSessionClassify discards pendings when their session exits —
-// evaluated truth never survives the session it describes.
+// dropSessionClassify settles pendings when their session exits —
+// evaluated truth never survives the session it describes, and neither
+// does the invocation: the answer is unknown_session, the honest routing
+// fact, emitted at deletion time rather than left for central's timeout
+// to burn. Late frames for the settled operations drop harmlessly —
+// central forgets the pending when its own wait ends, and duplicate
+// answers are attribution noise, never double effects.
 func (c *Control) dropSessionClassify(sid string) {
 	if c.cls == nil {
 		return // no constructor initialization — nothing can be pending
 	}
 	c.cls.mu.Lock()
+	var dropped []*pendingClassify
 	for id, p := range c.cls.pendings {
 		if p.sessionID == sid {
 			delete(c.cls.pendings, id)
+			dropped = append(dropped, p)
 		}
 	}
 	c.cls.mu.Unlock()
+	for _, p := range dropped {
+		c.emitClassifyResult(p.opID, p.sessionID, "", string(inserttext.DenyUnknownSession))
+	}
 }
 
-func (c *Control) sweepClassifyLocked() {
+// sweepClassifyLocked collects aged-out pendings for explicit denial —
+// a pending deleted silently burns central's full round-trip timeout for
+// no reason, when control already knows the invocation can never
+// complete. The caller emits the denials after unlocking: emission is
+// machine traffic and never happens inside the registry critical
+// section.
+func (c *Control) sweepClassifyLocked() []*pendingClassify {
 	cutoff := time.Now().Add(-classifySweepAfter)
+	var swept []*pendingClassify
 	for id, p := range c.cls.pendings {
 		if p.at.Before(cutoff) {
 			delete(c.cls.pendings, id)
+			swept = append(swept, p)
 		}
 	}
+	return swept
 }

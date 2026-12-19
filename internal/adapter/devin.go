@@ -24,7 +24,11 @@ func (devinAdapter) MatchesProcess(proc string, argv []string) bool {
 }
 
 func (devinAdapter) Pin() AdapterPin {
-	return AdapterPin{Tool: "devin", Constraint: ">=3000.15 <3000.17", VerifiedAt: "2026-12-05", InputVerifiedAt: "2026-12-05"}
+	// the extraction pattern is pinned against the real output shape
+	// "devin 3000.17.20 (5f23852263c1)" — the token after the tool name
+	// is the version, never the commit hash's digit runs
+	return AdapterPin{Tool: "devin", Constraint: ">=3000.15 <3000.17", VerifiedAt: "2026-12-05", InputVerifiedAt: "2026-12-05",
+		VersionPattern: `devin\s+v?(\d+\.\d+\.\d+)`}
 }
 
 // devinBareOpt matches the current Devin menu row: `❭ 1 Label` on the

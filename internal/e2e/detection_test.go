@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"strings"
 	"testing"
 	"time"
 
@@ -142,13 +143,18 @@ func main() {
 
 	// the licensing decision is audited under the machine principal —
 	// permit proves shape validation passed and the license issued
+	// the audit target is the probe executable itself — the proc-exe of
+	// the measured process: the kernel-inode-direct form is exactly what
+	// was licensed, and the path shape proves no readlink stand-in or
+	// PATH resolution snuck back into the measurement
 	waitFor(t, "probe license audited", 15*time.Second, func() bool {
 		rows, err := central.q.ListAudit(context.Background(), 50)
 		if err != nil {
 			return false
 		}
 		for _, r := range rows {
-			if r.Action == "node.adapter_pin_probe" && r.Result == "permit" && r.Target == exePath {
+			if r.Action == "node.adapter_pin_probe" && r.Result == "permit" &&
+				strings.HasPrefix(r.Target, "/proc/") && strings.HasSuffix(r.Target, "/exe") {
 				return true
 			}
 		}

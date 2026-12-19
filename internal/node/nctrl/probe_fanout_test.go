@@ -5,8 +5,11 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -34,6 +37,13 @@ func (f fakeAdapter) Pin() adapter.AdapterPin {
 	return adapter.AdapterPin{Tool: f.tool, Constraint: ">=1.0"}
 }
 
+// writeFakeTool materializes a real compiled binary as the fake tool —
+// a copy of the system sleep, whose --version prints a parseable X.Y
+// token satisfying the test constraint. A shell script can no longer
+// stand in: the probe executes /proc/<pid>/exe, which for a script is
+// the interpreter — exactly the production semantic — so the fixture
+// itself must be a compiled executable, exactly like the tools the
+// machinery exists to measure.
 func writeFakeTool(t *testing.T) string {
 	t.Helper()
 	if runtime.GOOS != "linux" {
@@ -41,11 +51,27 @@ func writeFakeTool(t *testing.T) string {
 	}
 	dir := t.TempDir()
 	exe := filepath.Join(dir, "faketool")
-	// prints a parseable X.Y.Z version token, as real CLIs do
-	if err := os.WriteFile(exe, []byte("#!/bin/sh\necho faketool 1.2.3\n"), 0o755); err != nil {
+	data, err := os.ReadFile("/usr/bin/sleep")
+	if err != nil {
+		t.Skip("system sleep unavailable for the probe harness")
+	}
+	if err := os.WriteFile(exe, data, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	return exe
+}
+
+// spawnFakeTool launches the fake tool as a live process — the probe
+// machinery measures a running process through its proc-exe, so the
+// harness must provide one.
+func spawnFakeTool(t *testing.T, exe string) int {
+	t.Helper()
+	cmd := exec.Command(exe, "30")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cmd.Process.Kill() })
+	return cmd.Process.Pid
 }
 
 // readOneScanRequest reads framed traffic off the host-end pipe until a
@@ -106,12 +132,20 @@ func TestProbeCompletionFansOutToSiblingSessions(t *testing.T) {
 		sd.lastFG = proc.Info{}
 	}
 
-	// in-flight probe state — as ensureProbe would have registered
-	key := probeKey("faketool", exe)
+	// in-flight probe state — as ensureProbe would have registered: the
+	// executable is the running process's proc-exe, keyed by inode identity
+	pid := spawnFakeTool(t, exe)
+	procExe, ident, ok := resolveTargetExeIdentity(pid)
+	if !ok {
+		t.Fatal("proc-exe identity unresolvable for the live fake tool")
+	}
+	key := probeKey("faketool", ident)
 	c.probes.pins[key] = &probePin{
 		tool:       "faketool",
-		executable: exe,
-		argvShape:  []string{exe, "--version"},
+		executable: procExe,
+		ident:      ident,
+		pid:        pid,
+		argvShape:  []string{procExe, "--version"},
 		constraint: ">=1.0",
 		sessionID:  "sess-initiator",
 		status:     "unknown",
@@ -156,4 +190,127 @@ func TestProbeCompletionFansOutToSiblingSessions(t *testing.T) {
 
 func probeTestCfg() nodecfg.Config {
 	return nodecfg.Config{ProbeTimeoutS: 5, ProbeOutputMaxKB: 64}
+}
+
+// TestProbeSurvivesInPlaceUpgradeDeletion is the availability regression:
+// the running composer's binary deleted underneath it (the ordinary
+// in-place upgrade shape) must probe correctly through the kernel inode
+// — before the proc-exe form, readlink saw the " (deleted)" suffix and
+// the pin degraded to permanent unknown for exactly the long-running
+// sessions where insertion matters most.
+func TestProbeSurvivesInPlaceUpgradeDeletion(t *testing.T) {
+	exe := writeFakeTool(t)
+	pid := spawnFakeTool(t, exe)
+	procExe, ident, ok := resolveTargetExeIdentity(pid)
+	if !ok {
+		t.Fatal("proc-exe identity unresolvable before deletion")
+	}
+	if err := os.Remove(exe); err != nil {
+		t.Fatal(err)
+	}
+	// readlink now carries the deleted suffix — the old machinery's
+	// refusal point — but the kernel inode identity must be unchanged
+	link, _ := os.Readlink(procExe)
+	if !strings.HasSuffix(link, " (deleted)") {
+		t.Fatalf("expected deleted-suffix readlink, got %q", link)
+	}
+	_, identAfter, ok := resolveTargetExeIdentity(pid)
+	if !ok || identAfter != ident {
+		t.Fatal("inode identity did not survive deletion — the kernel mechanism the design relies on is absent")
+	}
+
+	c := &Control{
+		cfg:           probeTestCfg(),
+		log:           slog.New(slog.NewTextHandler(io.Discard, nil)),
+		det:           newDetectState(),
+		probes:        newProbeState(),
+		cls:           newClassifyState(),
+		hosts:         map[string]*hostConn{},
+		pendingSpawns: map[string]*hostConn{},
+	}
+	key := probeKey("faketool", ident)
+	c.probes.pins[key] = &probePin{
+		tool:       "faketool",
+		executable: procExe,
+		ident:      ident,
+		pid:        pid,
+		argvShape:  []string{procExe, "--version"},
+		constraint: ">=1.0",
+		sessionID:  "sess-initiator",
+		status:     "unknown",
+		probeID:    "prb_deleted",
+	}
+	c.probes.inFlight = 1
+
+	c.onProbePermit(&ncontrol.ProbePermit{
+		Envelope: ncontrol.Envelope{V: 1, Type: ncontrol.TProbePermit},
+		ProbeID:  "prb_deleted",
+	})
+
+	c.probes.mu.Lock()
+	st := c.probes.pins[key].status
+	c.probes.mu.Unlock()
+	if st != "verified" {
+		t.Fatalf("deleted-inode pin status = %q, want verified — the upgrade death is back", st)
+	}
+}
+
+// TestProbeRefusesMeasurementAfterPidReuse is the execution-time race
+// regression: a process death plus pid reuse inside the licensing window
+// must fail the probe, never measure whatever binary now occupies the pid.
+func TestProbeRefusesMeasurementAfterPidReuse(t *testing.T) {
+	exe := writeFakeTool(t)
+	pid := spawnFakeTool(t, exe)
+	procExe, ident, ok := resolveTargetExeIdentity(pid)
+	if !ok {
+		t.Fatal("proc-exe identity unresolvable")
+	}
+	c := &Control{
+		cfg:           probeTestCfg(),
+		log:           slog.New(slog.NewTextHandler(io.Discard, nil)),
+		det:           newDetectState(),
+		probes:        newProbeState(),
+		cls:           newClassifyState(),
+		hosts:         map[string]*hostConn{},
+		pendingSpawns: map[string]*hostConn{},
+	}
+	key := probeKey("faketool", ident)
+	c.probes.pins[key] = &probePin{
+		tool:       "faketool",
+		executable: procExe,
+		ident:      ident,
+		pid:        pid,
+		argvShape:  []string{procExe, "--version"},
+		constraint: ">=1.0",
+		sessionID:  "sess-initiator",
+		status:     "unknown",
+		probeID:    "prb_reuse",
+	}
+	c.probes.inFlight = 1
+
+	// kill the process — the pid's proc-exe now resolves nothing (or, in
+	// the worst case, a recycled occupant) — either way the measurement
+	// must not happen
+	if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
+		t.Fatal(err)
+	}
+	// wait for procfs to drop the entry
+	for i := 0; i < 100; i++ {
+		if _, _, ok := resolveTargetExeIdentity(pid); !ok {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	c.onProbePermit(&ncontrol.ProbePermit{
+		Envelope: ncontrol.Envelope{V: 1, Type: ncontrol.TProbePermit},
+		ProbeID:  "prb_reuse",
+	})
+
+	c.probes.mu.Lock()
+	st := c.probes.pins[key].status
+	c.probes.mu.Unlock()
+	if st != "unverified" {
+		t.Fatalf("dead target's probe status = %q, want unverified — either a wrong measurement happened or the failure was not honest", st)
+	}
 }

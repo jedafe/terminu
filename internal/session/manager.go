@@ -54,7 +54,8 @@ type Manager struct {
 
 	// pins tracks adapter pin status per tool — declared constraints
 	// synced at boot, seen versions probed lazily on first bind.
-	pins *pinStore
+	pins     *pinStore
+	procPins *procPinStore
 
 	// br is the execution broker for daemon-originated probes (pin
 	// probes, remote ps scrapes) — wired by SetBroker. scrape is the
@@ -109,6 +110,7 @@ const (
 func NewManager(cfg *config.Config, q *gen.Queries, bus *EventBus) *Manager {
 	m := &Manager{cfg: cfg, q: q, live: map[string]*ptySession{}, events: bus}
 	m.pins = newPinStore(q)
+	m.procPins = newProcPinStore()
 	m.scrape = newScraper(m)
 	m.reg = newRegistry(m)
 	m.env = shellenv.Materialize(cfg.DataDir)
@@ -887,6 +889,16 @@ func (m *Manager) SetBroker(br *broker.Broker) {
 	m.br = br
 	m.pins.setExecute(func(tool string) string {
 		pl := m.cfg.HostPlacement()
+		// the adapter's declared extraction is authoritative here exactly
+		// as in the invocation-time measurements — the badge and the gate
+		// never disagree about what a version token IS
+		pattern := ""
+		for _, a := range m.reg.adapters {
+			if a.Pin().Tool == tool {
+				pattern = a.Pin().VersionPattern
+				break
+			}
+		}
 		for _, arg := range []string{"--version", "version"} {
 			probeArgv := hostctx.ProbeArgv(pl, pl.Home(), []string{tool, arg})
 			if !pl.Nsenter {
@@ -905,7 +917,7 @@ func (m *Manager) SetBroker(br *broker.Broker) {
 			}
 			ver := ""
 			err := br.Execute(context.Background(), op, func() error {
-				ver = probeVersionArgv(probeArgv)
+				ver = probeVersionArgvPattern(probeArgv, pattern)
 				if ver == "" {
 					return errPinNoVersion
 				}

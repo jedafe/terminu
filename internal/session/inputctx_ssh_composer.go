@@ -12,17 +12,12 @@ package session
 
 import (
 	"context"
-	"regexp"
 	"strconv"
 
 	"github.com/jedafe/terminu/internal/adapter"
 	"github.com/jedafe/terminu/internal/domain"
 	"github.com/jedafe/terminu/internal/proc"
 )
-
-// sshVersionTokenRe reads the first X.Y(.Z) token — the same shape the
-// node probe machinery and central's pin probing extract.
-var sshVersionTokenRe = regexp.MustCompile(`\d+\.\d+(?:\.\d+)?`)
 
 // sshComposerEvidence evaluates the amendment A2 chain for an SSH
 // target, every link invocation-time:
@@ -76,7 +71,7 @@ func (s *ptySession) sshComposerEvidence(ctx context.Context, fg proc.Info, prob
 	if err != nil {
 		return false
 	}
-	version := sshVersionTokenRe.FindString(string(out))
+	version := adapter.ExtractVersion(string(out), ad.Pin().VersionPattern)
 	if version == "" || !adapter.Satisfies(ad.Pin().Constraint, version) {
 		return false
 	}

@@ -14,8 +14,6 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"regexp"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -23,6 +21,7 @@ import (
 	"github.com/jedafe/terminu/internal/adapter"
 	"github.com/jedafe/terminu/internal/node/hcontrol"
 	"github.com/jedafe/terminu/internal/node/ncontrol"
+	"github.com/jedafe/terminu/internal/proc"
 )
 
 // probePin is one exact-executable pin evidence entry — keyed to the
@@ -32,13 +31,23 @@ import (
 type probePin struct {
 	tool       string
 	executable string
+	ident      string   // inode identity the measurement belongs to — dev:ino:size:mtime-ns
+	pid        int      // the process whose proc-exe the probe executes — re-verified at execution time
 	argvShape  []string // exact licensed argv — execution never exceeds it
 	constraint string   // declared adapter pin constraint — verification is satisfaction, not mere presence
+	pattern    string   // adapter-declared version extraction — empty means first-token default
 	sessionID  string   // the binding edge that initiated licensing
 	status     string   // unknown | requested | verified | unverified | input_verified... initially verified/unverified
 	version    string
 	probeID    string // in-flight idempotence key
 	denied     bool
+	// failedTransient marks a probe that never produced a measurement —
+	// timeout, spawn failure, unparseable output — distinct from a
+	// constraint-evaluated unverified, which is eternal truth per inode.
+	// Transient failures retry after the cooldown; licensing denials and
+	// evaluated constraints never do.
+	failedTransient bool
+	failedAt        time.Time
 }
 
 // probeState is the control-wide probe/pin machinery.
@@ -52,59 +61,63 @@ func newProbeState() *probeState {
 	return &probeState{pins: map[string]*probePin{}}
 }
 
-func probeKey(tool, exe string) string { return tool + "\x00" + exe }
+func probeKey(tool, ident string) string { return tool + "\x00" + ident }
 
-// probeVersionRe reads the first X.Y(.Z) token — the same shape central's
-// local probes extract.
-var probeVersionRe = regexp.MustCompile(`\d+\.\d+(?:\.\d+)?`)
+// probeRetryCooldown bounds transient-failure retries — the same shape
+// as central's pin probe retry interval. Constraint-evaluated truth is
+// eternal per inode and never re-probes; a measurement that never
+// happened is not truth and must not be permanent either.
+const probeRetryCooldown = 5 * time.Minute
 
-// resolveTargetExe reads the target process executable truth through
-// procfs — never a second PATH lookup. An unresolvable candidate makes
-// pin status unknown rather than target-incorrect.
-func resolveTargetExe(pid int) string {
-	if pid == 0 {
-		return ""
-	}
-	exe, err := os.Readlink("/proc/" + strconv.Itoa(pid) + "/exe")
-	if err != nil || exe == "" {
-		return ""
-	}
-	// a deleted binary carries the " (deleted)" suffix — no honest probe
-	// target exists for it
-	if strings.HasSuffix(exe, " (deleted)") {
-		return ""
-	}
-	return exe
+// resolveTargetExeIdentity is the probe machinery's proc identity
+// resolution — the shared kernel-inode form: the probe executable is
+// /proc/<pid>/exe itself, which the kernel resolves to the original
+// inode even when the on-disk binary was replaced or deleted underneath
+// the running process. The identity carries size+mtime so inode-number
+// reuse after the original inode's release cannot collide accidentally,
+// and a restarted/upgraded tool keys differently so evidence never
+// outlives the binary it measured. An unresolvable candidate makes pin
+// status unknown rather than target-incorrect.
+func resolveTargetExeIdentity(pid int) (procExe, ident string, ok bool) {
+	return proc.ExeIdentity(pid)
 }
 
 // ensureProbe starts the licensing flow for one bound adapter's exact
 // executable — no-op when evidence exists or a probe is already in
 // flight. Re-probe after failure is bounded by the adapter-bind cadence:
 // each NEW gate-triggered bind may retry once the previous probe closed.
-func (c *Control) ensureProbe(sessionID, tool, constraint string, pid int) {
-	exe := resolveTargetExe(pid)
-	if exe == "" {
+func (c *Control) ensureProbe(sessionID, tool, constraint, pattern string, pid int) {
+	exe, ident, ok := resolveTargetExeIdentity(pid)
+	if !ok {
 		return // unverifiable candidate — pin stays honestly unknown
 	}
-	key := probeKey(tool, exe)
+	key := probeKey(tool, ident)
 
 	c.probes.mu.Lock()
 	if p, ok := c.probes.pins[key]; ok {
-		if p.status != "unknown" || p.probeID != "" || p.denied {
-			c.probes.mu.Unlock()
-			return
+		retriable := p.failedTransient && p.probeID == "" && !p.denied && time.Since(p.failedAt) >= probeRetryCooldown
+		if !retriable {
+			if p.status != "unknown" || p.probeID != "" || p.denied {
+				c.probes.mu.Unlock()
+				return
+			}
+		} else {
+			delete(c.probes.pins, key) // the retry registers fresh below
 		}
 	}
 	b := make([]byte, 8)
 	_, _ = rand.Read(b)
 	pid2 := "prb_" + hex.EncodeToString(b)
-	p := &probePin{tool: tool, executable: exe, argvShape: []string{exe, "--version"}, constraint: constraint, sessionID: sessionID, status: "unknown", probeID: pid2}
+	p := &probePin{tool: tool, executable: exe, ident: ident, pid: pid, argvShape: []string{exe, "--version"}, constraint: constraint, pattern: pattern, sessionID: sessionID, status: "unknown", probeID: pid2}
 	c.probes.pins[key] = p
 	c.probes.inFlight++
 	c.probes.mu.Unlock()
 
 	// the exact version argv — initial permitted shapes are the two pin
-	// forms; --version first, matching local probe order
+	// forms; --version first, matching local probe order. The executable
+	// is the proc-exe itself: the kernel resolves the running inode even
+	// across replacement/deletion, so the measurement is always of the
+	// binary the process actually runs.
 	c.emitMachine(&ncontrol.ProbeRequest{
 		Envelope:   ncontrol.Envelope{V: 1, Type: ncontrol.TProbeRequest},
 		ProbeID:    pid2,
@@ -136,14 +149,30 @@ func (c *Control) onProbePermit(f *ncontrol.ProbePermit) {
 	if len(argv) == 0 {
 		argv = []string{target.executable, "--version"}
 	}
-	version, outcome, errClass := c.executeProbe(argv)
+	// execution happens a licensing round trip after the request — the
+	// process may have died and its pid been reused underneath the wait.
+	// Re-stat the proc-exe and refuse the measurement unless the inode
+	// identity is exactly the one the pin will key to: a mismatched probe
+	// is a failed probe, never a measurement of the wrong binary.
+	version, outcome, errClass := "", "failed", "target_changed"
+	if _, identNow, ok := resolveTargetExeIdentity(target.pid); ok && identNow == target.ident {
+		version, outcome, errClass = c.executeProbe(argv, target.pattern)
+	}
 	c.probes.mu.Lock()
 	if target.status == "unknown" {
 		if outcome == "ok" {
+			// constraint-evaluated truth — verified or unverified, either
+			// way eternal per inode: the same binary always measures the
+			// same version
 			target.status = adapter.PinStatus(target.constraint, version)
 			target.version = version
+			target.failedTransient = false
 		} else {
+			// no measurement happened at all — transient, retriable after
+			// the cooldown, never the eternal truth constraint evaluation is
 			target.status = "unverified"
+			target.failedTransient = true
+			target.failedAt = time.Now()
 		}
 	}
 	consumed := target.probeID
@@ -205,7 +234,7 @@ func (c *Control) onProbeDeny(f *ncontrol.ProbeDeny) {
 // and executing beyond it is unlicensed execution. A tool answering only
 // the legacy form honestly reports unparseable under a --version probe;
 // parsed version only, raw output never crosses upward.
-func (c *Control) executeProbe(argv []string) (version, outcome, errClass string) {
+func (c *Control) executeProbe(argv []string, pattern string) (version, outcome, errClass string) {
 	if len(argv) != 2 {
 		return "", "failed", "shape_invalid"
 	}
@@ -240,7 +269,7 @@ func (c *Control) executeProbe(argv []string) (version, outcome, errClass string
 	out, _ := io.ReadAll(io.LimitReader(pr, cap+1))
 	cancel()
 	_ = pr.Close()
-	if v := probeVersionRe.FindString(string(out)); v != "" {
+	if v := adapter.ExtractVersion(string(out), pattern); v != "" {
 		return v, "ok", ""
 	}
 	return "", "failed", "version_unparseable"
@@ -248,31 +277,29 @@ func (c *Control) executeProbe(argv []string) (version, outcome, errClass string
 
 // probePinStatus reports target-correct pin truth for one tool — the
 // detection metadata pin status. Session/runtime evidence only: nothing
-// durable, nothing reused across restart.
+// durable, nothing reused across restart. The lookup is inode-keyed:
+// evidence belongs to the exact binary the foreground process runs,
+// never to a path other processes may have been measured through.
 func (c *Control) probePinStatusForExe(tool string, pid int) (string, bool) {
-	exe := resolveTargetExe(pid)
-	if exe == "" {
+	_, ident, ok := resolveTargetExeIdentity(pid)
+	if !ok {
 		return "unknown", true
 	}
 	c.probes.mu.Lock()
 	defer c.probes.mu.Unlock()
-	if p, ok := c.probes.pins[probeKey(tool, exe)]; ok {
+	if p, ok := c.probes.pins[probeKey(tool, ident)]; ok {
 		return p.status, true
 	}
 	return "unknown", true
 }
 
-// pinStatusByTool resolves target-correct pin status for one tool using
-// the session's last observed foreground pid — unknown when the target
+// pinStatusByTool resolves target-correct pin status for one tool at one
+// invocation-time foreground pid — the caller supplies the pid because
+// invocation-time evidence is the entire point: a cached pipeline
+// foreground would reintroduce exactly the staleness tearing the
+// invocation chain exists to eliminate. Unknown when the target
 // executable is unverifiable.
-func (c *Control) pinStatusByTool(sid, tool string) string {
-	c.det.mu.Lock()
-	sd := c.det.sessions[sid]
-	var pid int
-	if sd != nil && sd.seenProc {
-		pid = sd.lastFG.PID
-	}
-	c.det.mu.Unlock()
+func (c *Control) pinStatusByTool(tool string, pid int) string {
 	st, _ := c.probePinStatusForExe(tool, pid)
 	return st
 }

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -127,4 +128,33 @@ func statPgid(stat string) int {
 	}
 	pgid, _ := strconv.Atoi(fields[2])
 	return pgid
+}
+
+// ExeIdentity resolves the executable inode identity of one process
+// through its proc-exe magic link — device, inode, size, and nanosecond
+// mtime. The identity is the pin-verification key for target-correct
+// version evidence: the kernel resolves the original inode even when
+// the on-disk binary was replaced or deleted underneath the running
+// process, size+mtime make accidental inode-number-reuse collisions
+// adversarial rather than incidental, and a restarted/upgraded binary
+// keys differently so evidence never outlives the binary it measured.
+// The returned procExe path is executable in place — the strongest
+// probe target form, immune to path substitution.
+func ExeIdentity(pid int) (procExe, ident string, ok bool) {
+	if pid == 0 {
+		return "", "", false
+	}
+	procExe = "/proc/" + strconv.Itoa(pid) + "/exe"
+	fi, err := os.Stat(procExe) // follows the magic link to the inode itself
+	if err != nil {
+		return "", "", false
+	}
+	st, ok2 := fi.Sys().(*syscall.Stat_t)
+	if !ok2 {
+		return "", "", false
+	}
+	ident = strconv.FormatUint(uint64(st.Dev), 10) + ":" + strconv.FormatUint(st.Ino, 10) +
+		":" + strconv.FormatInt(st.Size, 10) + ":" + strconv.FormatInt(st.Mtim.Sec, 10) +
+		":" + strconv.FormatInt(st.Mtim.Nsec, 10)
+	return procExe, ident, true
 }

@@ -285,7 +285,7 @@ func (c *Control) evaluateSession(sid string, pg *pendingGate, wireTrigger strin
 	// for the exact target executable — bounded cardinality, in-flight
 	// dedup, never ambient execution
 	if bound != nil && haveFG {
-		c.ensureProbe(sid, bound.Pin().Tool, bound.Pin().Constraint, fg.PID)
+		c.ensureProbe(sid, bound.Pin().Tool, bound.Pin().Constraint, bound.Pin().VersionPattern, fg.PID)
 	}
 
 	c.log.Debug("detection evaluating", "session", sid, "trigger", trigger,
@@ -344,7 +344,7 @@ func (c *Control) evaluateSession(sid string, pg *pendingGate, wireTrigger strin
 	}
 	if sd.bound != nil {
 		toolKey = sd.bound.Pin().Tool
-		pinKey = c.pinStatusFor(sid, sd.bound.Pin())
+		pinKey = c.pinStatusFor(sd.bound.Pin(), fg.PID)
 	}
 	key := state + "|" + kind + "|" + confidence + "|" + evidence + "|" + pinKey + "|" + fgKey + "|" + toolKey
 	c.det.mu.Lock()
@@ -394,7 +394,7 @@ func (c *Control) emitDetection(sid string, ev *hcontrol.GateEvent, state, kind,
 		det.Tool = pin.Tool
 		det.Pin = &ncontrol.DetectionPin{
 			Constraint: pin.Constraint,
-			Status:     c.pinStatusFor(sid, pin),
+			Status:     c.pinStatusFor(pin, fg.PID),
 		}
 	}
 	if match != nil && match.Prompt != nil {
@@ -432,11 +432,14 @@ func (c *Control) detSession(sid string) *sessionDetect {
 	return c.det.sessions[sid]
 }
 
-// pinStatusFor reports target-correct pin truth from the probe machinery.
-// Before the first successful probe the honest answer is unknown — the
-// adapter still runs (badged unverified) exactly as central runs it.
-func (c *Control) pinStatusFor(sid string, pin adapter.AdapterPin) string {
-	return c.pinStatusByTool(sid, pin.Tool)
+// pinStatusFor reports target-correct pin truth from the probe machinery
+// at the evaluation's own invocation-time foreground — never the cached
+// pipeline foreground, whose lastFG may still name the shell in a young
+// session or a dead process past an exit edge. Before the first
+// successful probe the honest answer is unknown — the adapter still runs
+// (badged unverified) exactly as central runs it.
+func (c *Control) pinStatusFor(pin adapter.AdapterPin, pid int) string {
+	return c.pinStatusByTool(pin.Tool, pid)
 }
 
 // dropDetection discards one session's pipeline state at retirement —
