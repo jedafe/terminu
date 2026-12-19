@@ -180,7 +180,12 @@ func (p *Local) resolve(path string, followTerminal bool) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("%w: %v", ErrNotExist, err)
 	}
-	if evaluated != root && !strings.HasPrefix(evaluated, root+string(os.PathSeparator)) {
+	// The prefix shape breaks at the filesystem root: "/" + separator is
+	// "//", which nothing starts with — every path would fail-closed and
+	// a root-/ declaration would be dead configuration. Root-confinement
+	// at / is trivially total: every evaluated absolute path is inside.
+	rooted := root == string(os.PathSeparator)
+	if !rooted && evaluated != root && !strings.HasPrefix(evaluated, root+string(os.PathSeparator)) {
 		return "", fmt.Errorf("%w: %s", ErrEscapesRoot, path)
 	}
 	return lexical, nil
@@ -229,6 +234,12 @@ func mapErr(err error) error {
 		// ENOTEMPTY (a non-empty directory exists), but the contract's
 		// honest answer for a non-recursive delete is ErrNotEmpty.
 		return fmt.Errorf("%w: %v", ErrNotEmpty, err)
+	case os.IsPermission(err):
+		// The deployment host refused — the root is reachable, the
+		// daemon's own account is the boundary. Never degrade this to
+		// unavailability: the remedy (host permissions) lives at a
+		// different layer than the remedy for a downed provider.
+		return fmt.Errorf("%w: %v", ErrPermission, err)
 	case os.IsExist(err):
 		return fmt.Errorf("%w: %v", ErrExist, err)
 	case errors.Is(err, syscall.EISDIR):

@@ -84,6 +84,14 @@ type Engine struct {
 	// life, and the stripe collision cost is nil because sqlite's single
 	// writer serializes cursor truth underneath anyway.
 	stripes [64]sync.Mutex
+
+	// Active download streamers, guarded by the row's stripe: two
+	// concurrent streams of one row duplicate byte movement and race
+	// their cursor writes for nothing — the second is refused honestly
+	// at admission rather than dying mid-stream after partial bytes.
+	// In-memory is honest here: streams only live inside request
+	// lifecycles, so a restart empties the registry with the requests.
+	activeStreams map[string]bool
 }
 
 func NewEngine(q *gen.Queries, resolve ProviderResolver, emit func(ProgressFrame), cfg EngineConfig) *Engine {
@@ -98,9 +106,15 @@ func NewEngine(q *gen.Queries, resolve ProviderResolver, emit func(ProgressFrame
 	}
 	return &Engine{
 		q: q, resolve: resolve, emit: emit, cfg: cfg,
-		sem: make(chan struct{}, cfg.MaxInFlight),
+		sem:           make(chan struct{}, cfg.MaxInFlight),
+		activeStreams: map[string]bool{},
 	}
 }
+
+// ChunkBytes exposes the chunk ceiling for client discovery — the
+// upload protocol's client-visible half is boot-published through
+// /api/auth/me so a tuned deployment never silently breaks uploads.
+func (e *Engine) ChunkBytes() int64 { return e.cfg.ChunkBytes }
 
 func (e *Engine) lockFor(id string) *sync.Mutex {
 	h := fnv.New32a()
@@ -233,6 +247,31 @@ func (e *Engine) stagingPath(id string) string {
 	return filepath.Join(e.cfg.StagingDir, "upload-"+id)
 }
 
+// Download telemetry cadence bounds: the stride adapts to total size
+// (total/64 — enough frames to animate, never a flood) clamped to
+// [64KB, 1MB]. A gigabyte streams ~64 frames instead of ~16 thousand;
+// a small file still shows movement. Not operator-tunable: cost-model
+// constants, not behavioral knobs (Rule 3 governs configurables).
+const (
+	downloadProgressStrideMin = 64 * 1024
+	downloadProgressStrideMax = 1 << 20
+)
+
+// downloadStride computes the emission cadence for one stream.
+func downloadStride(total sql.NullInt64) int64 {
+	if !total.Valid || total.Int64 <= 0 {
+		return 256 * 1024 // unknown length — middle of the clamp band
+	}
+	stride := total.Int64 / 64
+	if stride < downloadProgressStrideMin {
+		return downloadProgressStrideMin
+	}
+	if stride > downloadProgressStrideMax {
+		return downloadProgressStrideMax
+	}
+	return stride
+}
+
 // ChunkOutcome is the admission answer shape.
 type ChunkOutcome struct {
 	Committed int64 // cursor after this admission
@@ -302,7 +341,28 @@ func (e *Engine) AdmitChunk(ctx context.Context, id string, off int64, r io.Read
 	// cause; re-writing would be harmless for positional providers but
 	// corrupting for nothing, and answering honestly costs nothing.
 	if end <= cursor {
-		return ChunkOutcome{Committed: cursor, Replayed: true}, nil
+		out := ChunkOutcome{Committed: cursor, Replayed: true}
+		// In-band finalization recovery: the cursor can only equal total
+		// inside a live row when a previous admission advanced it and the
+		// terminal write then failed (the wedge shape — no further chunk
+		// can ever advance the cursor, so without this path the transfer
+		// would never complete). A replay of the final range is the
+		// client's natural retry, and it re-attempts exactly the missing
+		// finalization. The re-flush is safe: object writes of identical
+		// bytes are idempotent, positional providers have nothing to
+		// re-move, and the spool still exists because cleanup only runs
+		// after a successful finish.
+		if row.TotalBytes.Valid && cursor == row.TotalBytes.Int64 {
+			staging, prov, err := e.requiresStaging(ctx, row.Instance)
+			if err != nil {
+				return out, err
+			}
+			if err := e.finalizeUpload(ctx, &row, staging, prov); err != nil {
+				return out, err
+			}
+			out.Done = true
+		}
+		return out, nil
 	}
 	if off != cursor {
 		return ChunkOutcome{}, fmt.Errorf("%w: chunk at %d does not continue cursor %d", ErrTransferConflict, off, cursor)
@@ -369,10 +429,10 @@ func (e *Engine) writeStaging(id string, off int64, body []byte) error {
 // providers the bytes are already committed and only the state moves.
 func (e *Engine) finalizeUpload(ctx context.Context, row *gen.FileTransfer, staging bool, prov StorageProvider) error {
 	// The final object write commits server-side truth: a client
-	// disconnect after the last byte must not abort it. Cancellation of
-	// the TRANSFER still works through the generation/state guards —
-	// object-atomicity simply means the write itself either lands or
-	// does not, and the row reports honestly which.
+	// disconnect after the last byte must not abort it. Cancellation
+	// cannot interleave with this flush — Cancel serializes on the same
+	// stripe the finalizing admission holds — so the row state and the
+	// object truth can never diverge into the cancelled-but-written lie.
 	ctx = context.WithoutCancel(ctx)
 	if staging {
 		spool, err := os.Open(e.stagingPath(row.ID))
@@ -439,6 +499,22 @@ func (e *Engine) StreamDownload(ctx context.Context, id string, off int64, w io.
 	}
 	defer e.release()
 
+	// Single-streamer admission under the stripe: the registry check and
+	// the registration are one atomic decision per row.
+	lock := e.lockFor(id)
+	lock.Lock()
+	if e.activeStreams[id] {
+		lock.Unlock()
+		return fmt.Errorf("%w: another stream of this transfer is already in flight — wait for it or cancel it", ErrTransferConflict)
+	}
+	e.activeStreams[id] = true
+	lock.Unlock()
+	defer func() {
+		lock.Lock()
+		delete(e.activeStreams, id)
+		lock.Unlock()
+	}()
+
 	row, err := e.q.GetFileTransfer(ctx, id)
 	if err != nil {
 		return err
@@ -472,6 +548,15 @@ func (e *Engine) StreamDownload(ctx context.Context, id string, off int64, w io.
 	defer rc.Close()
 
 	served := off
+	// Progress telemetry is throttled: an unthrottled stream writes the
+	// cursor journal and fans a bus frame out per 64KB — ~16k fsyncs and
+	// 16k frames per gigabyte to every WS subscriber. Byte truth loses
+	// nothing: downloads resume from the CLIENT's byte count (the server
+	// cursor is informational), and the terminal write always carries the
+	// exact final cursor. The cancel-visibility read stays per-chunk —
+	// it is the responsiveness contract and a point read is cheap.
+	lastPersisted := row.CompletedBytes
+	stride := downloadStride(row.TotalBytes)
 	buf := make([]byte, 64*1024)
 	for {
 		// Terminal-state check at chunk boundaries: cancel/retry lands
@@ -493,12 +578,13 @@ func (e *Engine) StreamDownload(ctx context.Context, id string, off int64, w io.
 			if nw < nr {
 				return io.ErrShortWrite
 			}
-			if served > row.CompletedBytes {
+			if served > row.CompletedBytes && served-lastPersisted >= stride {
 				row.CompletedBytes = served
 				e.q.UpdateFileTransferProgress(ctx, gen.UpdateFileTransferProgressParams{
 					CompletedBytes: served, TotalBytes: row.TotalBytes, ID: id, Generation: row.Generation,
 				})
 				e.emit(frameFor(row))
+				lastPersisted = served
 			}
 		}
 		if rerr == io.EOF {
@@ -538,6 +624,17 @@ func (e *Engine) StreamDownload(ctx context.Context, id string, off int64, w io.
 // Cancel flips the row terminal-cancelled for its generation. In-flight
 // streams/chunks notice at their next boundary and die honestly.
 func (e *Engine) Cancel(ctx context.Context, id string) error {
+	// The stripe serializes cancel against chunk admission — critically,
+	// against FINALIZATION. Without it a cancel could land between the
+	// object flush and the terminal state write, leaving a fully-written
+	// object whose row says cancelled: a forensic lie about byte truth.
+	// With the stripe there are exactly two honest shapes: cancel wins
+	// before the final chunk (nothing flushes), or the final chunk wins
+	// (row done, cancel refuses) — never the interleaving.
+	lock := e.lockFor(id)
+	lock.Lock()
+	defer lock.Unlock()
+
 	row, err := e.q.GetFileTransfer(ctx, id)
 	if err != nil {
 		return err

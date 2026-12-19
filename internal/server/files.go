@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -78,12 +79,18 @@ func (s *Server) EnableFileEngine(bus *session.EventBus, chunkKB, maxInFlight in
 				} else if row.State == "cancelled" {
 					result = "cancelled"
 				}
-				s.br.Audit(ctx, broker.Op{
+				// Fire-and-forget is the only shape post-hoc evidence can
+				// take, but a failed evidence write must never be silent —
+				// the log line is the operator's chance to see the
+				// forensic gap itself rather than discover it missing.
+				if aerr := s.br.Audit(ctx, broker.Op{
 					Actor: auth.SystemPrincipal, Action: action, Target: row.Instance,
 					Argv: []string{row.Instance, row.Direction, row.Path,
 						strconv.FormatInt(row.CompletedBytes, 10), row.ID},
 					Risk: broker.RiskInformational, // outcome rows are evidence — the gate decided at intent
-				}, result)
+				}, result); aerr != nil {
+					fmt.Printf("file transfer audit outcome write FAILED for %s: %v — forensic gap, evidence lost\n", f.TransferID, aerr)
+				}
 			}
 		}
 		if bus == nil {
@@ -104,6 +111,9 @@ func (s *Server) EnableFileEngine(bus *session.EventBus, chunkKB, maxInFlight in
 	if err != nil {
 		return fmt.Errorf("boot recovery: %w", err)
 	}
+	// Crash orphans of non-seeker object writes share the boot graveyard
+	// with the staging sweep — best-effort, never startup-blocking.
+	files.SweepSpoolOrphans()
 	if n > 0 {
 		fmt.Printf("file transfers: %d live row(s) interrupted by restart — honest error state, retry carries cursors forward\n", n)
 	}
@@ -185,6 +195,8 @@ func providerError(w http.ResponseWriter, err error) bool {
 		writeErr(w, http.StatusRequestEntityTooLarge, "file_too_large", "payload exceeds the catalogued cap")
 	case errors.Is(err, files.ErrUnsupported):
 		writeErr(w, http.StatusConflict, "provider_unsupported_op", "operation unsupported by provider")
+	case errors.Is(err, files.ErrPermission):
+		writeErr(w, http.StatusForbidden, "file_permission_denied", "the backing account refused the operation")
 	case errors.Is(err, files.ErrTransferConflict):
 		writeErr(w, http.StatusConflict, "transfer_conflict", err.Error())
 	default:
@@ -654,10 +666,48 @@ func (s *Server) createFileTransfer(w http.ResponseWriter, r *http.Request) {
 		if providerError(w, err) {
 			return
 		}
+		// The live-target unique index surfaces as a sqlite constraint
+		// error — that shape IS the registered conflict, never an
+		// opaque internal.
+		if strings.Contains(err.Error(), "UNIQUE constraint") {
+			writeErr(w, http.StatusConflict, "transfer_conflict", "a live transfer already targets this path")
+			return
+		}
 		writeErr(w, http.StatusConflict, "transfer_conflict", err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, row)
+}
+
+// checkTransferAct enforces the transfer control plane through the same
+// broker chokepoint as creation (Rule 2): byte-moving upload acts are
+// the file.write controlled op — a viewer must never move mutation bytes
+// through someone else's transfer row, or creation's refusal is
+// decorative. Download control is read-tier observation, viewer-legal
+// exactly as direct file reads are. The row load doubles the engine's
+// own read at trivial cost; byte truth never depends on it.
+func (s *Server) checkTransferAct(w http.ResponseWriter, r *http.Request, verb string) (gen.FileTransfer, bool) {
+	row, err := s.q.GetFileTransfer(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "transfer_not_found", "unknown transfer")
+		return row, false
+	}
+	risk := broker.RiskInformational
+	action := "file.download"
+	if row.Direction == "upload" {
+		risk = broker.RiskControlled
+		action = "file.write"
+	}
+	op := broker.Op{
+		Actor: principal(r), Action: action, Target: row.Instance,
+		Argv: []string{row.Instance, row.Direction, row.Path, verb, row.ID},
+		Risk: risk,
+	}
+	if err := s.br.Check(op); err != nil {
+		writeErr(w, http.StatusForbidden, "action_restricted", "transfer control requires operator role")
+		return row, false
+	}
+	return row, true
 }
 
 func (s *Server) getFileTransfer(w http.ResponseWriter, r *http.Request) {
@@ -683,6 +733,13 @@ func (s *Server) admitFileChunk(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "bad_request", "X-Chunk-Offset header required")
 		return
 	}
+	if off < 0 {
+		writeErr(w, http.StatusBadRequest, "bad_request", "negative chunk offset")
+		return
+	}
+	if _, ok := s.checkTransferAct(w, r, "chunk"); !ok {
+		return
+	}
 	out, err := s.files.engine.AdmitChunk(r.Context(), r.PathValue("id"), off, r.Body)
 	if err != nil {
 		if providerError(w, err) {
@@ -699,6 +756,10 @@ func (s *Server) downloadFileTransfer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	off, _ := strconv.ParseInt(r.URL.Query().Get("off"), 10, 64)
+	if off < 0 {
+		writeErr(w, http.StatusBadRequest, "bad_request", "negative download offset")
+		return
+	}
 	w.Header().Set("Content-Type", "application/octet-stream")
 	if err := s.files.engine.StreamDownload(r.Context(), r.PathValue("id"), off, w); err != nil {
 		// Bytes may already have flowed — only honest pre-byte errors can
@@ -714,6 +775,9 @@ func (s *Server) cancelFileTransfer(w http.ResponseWriter, r *http.Request) {
 	if !s.requireFiles(w) {
 		return
 	}
+	if _, ok := s.checkTransferAct(w, r, "cancel"); !ok {
+		return
+	}
 	if err := s.files.engine.Cancel(r.Context(), r.PathValue("id")); err != nil {
 		if providerError(w, err) {
 			return
@@ -726,6 +790,9 @@ func (s *Server) cancelFileTransfer(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) retryFileTransfer(w http.ResponseWriter, r *http.Request) {
 	if !s.requireFiles(w) {
+		return
+	}
+	if _, ok := s.checkTransferAct(w, r, "retry"); !ok {
 		return
 	}
 	if err := s.files.engine.Retry(r.Context(), r.PathValue("id")); err != nil {

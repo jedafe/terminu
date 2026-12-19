@@ -5,11 +5,13 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/jedafe/terminu/internal/db"
 	"github.com/jedafe/terminu/internal/db/gen"
@@ -361,4 +363,77 @@ func TestEmptyStagedUploadWritesEmptyObject(t *testing.T) {
 	if len(got) != 0 {
 		t.Fatalf("empty means empty: %d", len(got))
 	}
+}
+
+// TestConcurrentStreamsRefused — the single-streamer contract: a second
+// stream of the same row while the first is in flight is refused
+// honestly at admission, never allowed to race byte movement and die
+// mid-stream after partial writes.
+func TestConcurrentStreamsRefused(t *testing.T) {
+	fx := newEngineFixture(t)
+	seedFile(t, fx.root, "dl.bin", strings.Repeat("x", 4096))
+	ctx := context.Background()
+	if _, err := fx.engine.CreateDownload(ctx, "dl1", "local", "/proj/dl.bin"); err != nil {
+		t.Fatal(err)
+	}
+
+	// first stream in flight — held open by a writer that never drains
+	// until released
+	stopWriter := make(chan struct{})
+	type writeResult struct{ err error }
+	firstDone := make(chan writeResult, 1)
+	go func() {
+		w := &hangingWriter{release: stopWriter}
+		firstDone <- writeResult{fx.engine.StreamDownload(ctx, "dl1", 0, w)}
+	}()
+
+	// wait until the first stream is genuinely inside its copy loop
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		fx.engine.lockFor("dl1").Lock()
+		active := fx.engine.activeStreams["dl1"]
+		fx.engine.lockFor("dl1").Unlock()
+		if active {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// second concurrent stream — refused at admission with the conflict shape
+	err := fx.engine.StreamDownload(ctx, "dl1", 0, io.Discard)
+	if err == nil || !errors.Is(err, ErrTransferConflict) {
+		t.Fatalf("second stream = %v, want transfer conflict", err)
+	}
+
+	// release the first stream's writer and confirm the registry frees
+	close(stopWriter)
+	select {
+	case res := <-firstDone:
+		_ = res // outcome irrelevant — the writer abort shapes it
+	case <-time.After(2 * time.Second):
+		t.Fatal("first stream never finished after release")
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		fx.engine.lockFor("dl1").Lock()
+		active := fx.engine.activeStreams["dl1"]
+		fx.engine.lockFor("dl1").Unlock()
+		if !active {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("stream registry never freed — leak")
+}
+
+// hangingWriter blocks writes until released — the deterministic shape
+// of a client whose connection is open but not draining. Writes park
+// unconditionally; release ends them with the teardown error.
+type hangingWriter struct {
+	release chan struct{}
+}
+
+func (h *hangingWriter) Write(p []byte) (int, error) {
+	<-h.release
+	return 0, errors.New("client gone")
 }

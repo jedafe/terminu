@@ -391,3 +391,37 @@ func TestNewLocalRejectsBadRoots(t *testing.T) {
 		t.Fatal("non-directory root accepted at boot")
 	}
 }
+
+// TestFilesystemRootDeclaration — root "/" is a legal declaration:
+// confinement is trivially total, and the prefix shape must not
+// fail-close every path into dead configuration.
+func TestFilesystemRootDeclaration(t *testing.T) {
+	prov, err := NewLocal(map[string]string{"host": "/"})
+	if err != nil {
+		t.Fatalf("root declaration: %v", err)
+	}
+	// A path deep in the filesystem resolves — confinement at / is total.
+	tmp := t.TempDir()
+	seed := filepath.Join(tmp, "visible.txt")
+	os.WriteFile(seed, []byte("root-visible"), 0644)
+	rel := strings.TrimPrefix(seed, "/")
+	rc, err := prov.Read(context.Background(), "/host/"+rel, 0)
+	if err != nil {
+		t.Fatalf("read under root-/ declaration: %v", err)
+	}
+	body, _ := io.ReadAll(rc)
+	rc.Close()
+	if string(body) != "root-visible" {
+		t.Fatalf("bytes diverge: %q", body)
+	}
+}
+
+// TestPermissionErrorMapping — the backing account's refusal is real
+// truth in the closed vocabulary, never degraded to unavailability.
+func TestPermissionErrorMapping(t *testing.T) {
+	permErr := &os.PathError{Op: "open", Path: "/x", Err: os.ErrPermission}
+	mapped := mapErr(permErr)
+	if !errors.Is(mapped, ErrPermission) {
+		t.Fatalf("local permission error = %v, want ErrPermission", mapped)
+	}
+}

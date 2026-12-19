@@ -232,3 +232,18 @@ func TestSFTPRecursiveDeleteNeverFollowsSymlinks(t *testing.T) {
 		t.Fatalf("delete followed the symlink into the outside tree: %v", err)
 	}
 }
+
+// TestSFTPPermissionMapping — the wire carries permission truth
+// (SSH_FX_PERMISSION_DENIED = 3); the translation must surface it as
+// the account's own refusal, never as provider unavailability.
+func TestSFTPPermissionMapping(t *testing.T) {
+	mapped := mapSFTPError(&sftp.StatusError{Code: 3})
+	if !errors.Is(mapped, ErrPermission) {
+		t.Fatalf("wire permission error = %v, want ErrPermission", mapped)
+	}
+	// no-such-file keeps its own truth — the mapping is narrow
+	missing := mapSFTPError(&sftp.StatusError{Code: 2})
+	if !errors.Is(missing, ErrNotExist) {
+		t.Fatalf("wire missing-file error = %v, want ErrNotExist", missing)
+	}
+}

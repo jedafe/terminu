@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -51,6 +52,17 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "content hash missing", 400)
 		return
 	}
+	// Signature validation server-side, reconstructed from the WIRE bytes
+	// exactly as the real service does — the regression pin for the
+	// wire-coherence defect the review exposed: canonicalization math
+	// can be vector-perfect while the wire diverges, and only a
+	// validating server sees it. EscapedPath carries RawPath through,
+	// so coherent clients validate byte-identically; incoherent ones
+	// fail here instead of failing production.
+	if verr := f.validateSignature(r); verr != nil {
+		http.Error(w, "SignatureDoesNotMatch: "+verr.Error(), 403)
+		return
+	}
 	parts := strings.SplitN(strings.TrimPrefix(r.URL.Path, "/"), "/", 2)
 	bucket := parts[0]
 	key := ""
@@ -76,6 +88,99 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	default:
 		http.Error(w, "unimplemented fake op "+r.Method+" "+r.URL.Path, 500)
 	}
+}
+
+// xmlEscape entity-encodes exactly as real listing responses do — keys
+// carrying '&' or '<' are legal object names and the wire XML must stay
+// well-formed; the provider's decoder reverses it transparently.
+func xmlEscape(s string) string {
+	r := strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;", "'", "&apos;", `"`, "&quot;")
+	return r.Replace(s)
+}
+
+// validateSignature reconstructs the canonical request from the received
+// wire shape — method, raw path (RawPath-preserving EscapedPath), strict
+// re-encoded sorted query, signed headers exactly as sent — and compares
+// the signature against the credential pair every test uses.
+func (f *fakeS3) validateSignature(r *http.Request) error {
+	auth := r.Header.Get("Authorization")
+	var sig string
+	var signedHeaders []string
+	for _, part := range strings.Split(strings.TrimPrefix(auth, "AWS4-HMAC-SHA256 "), ", ") {
+		kv := strings.SplitN(part, "=", 2)
+		if len(kv) != 2 {
+			continue
+		}
+		switch kv[0] {
+		case "Signature":
+			sig = kv[1]
+		case "SignedHeaders":
+			signedHeaders = strings.Split(kv[1], ";")
+		}
+	}
+	if sig == "" || len(signedHeaders) == 0 {
+		return fmt.Errorf("authorization shape incomplete")
+	}
+
+	// canonical URI: the exact wire path bytes
+	canonicalURI := r.URL.EscapedPath()
+	if canonicalURI == "" {
+		canonicalURI = "/"
+	}
+	// canonical query: decode then strict re-encode, sorted — identity
+	// for coherent clients, divergence-revealing for incoherent ones
+	var pairs []string
+	for k, vs := range r.URL.Query() {
+		for _, v := range vs {
+			pairs = append(pairs, uriEncode(k, false)+"="+uriEncode(v, false))
+		}
+	}
+	sort.Strings(pairs)
+	canonicalQuery := strings.Join(pairs, "&")
+
+	// canonical headers exactly as the signed list names them
+	var canonicalHeaders strings.Builder
+	for _, h := range signedHeaders {
+		var v string
+		if h == "host" {
+			v = r.Host
+		} else {
+			v = strings.Join(strings.Fields(r.Header.Get(h)), " ")
+		}
+		canonicalHeaders.WriteString(h + ":" + strings.TrimSpace(v) + "\n")
+	}
+	payloadHash := r.Header.Get("X-Amz-Content-Sha256")
+	canonicalRequest := strings.Join([]string{
+		r.Method, canonicalURI, canonicalQuery,
+		canonicalHeaders.String(), strings.Join(signedHeaders, ";"), payloadHash,
+	}, "\n")
+
+	amzDate := r.Header.Get("X-Amz-Date")
+	dateStamp := amzDate[:8]
+	scope := dateStamp + "/us-east-1/s3/aws4_request"
+	stringToSign := strings.Join([]string{
+		"AWS4-HMAC-SHA256", amzDate, scope, sha256Hex([]byte(canonicalRequest)),
+	}, "\n")
+	kDate := hmacSHA256([]byte("AWS4SECRET"), dateStamp)
+	kRegion := hmacSHA256(kDate, "us-east-1")
+	kService := hmacSHA256(kRegion, "s3")
+	kSigning := hmacSHA256(kService, "aws4_request")
+	want := hex.EncodeToString(hmacSHA256(kSigning, stringToSign))
+	if want != sig {
+		return fmt.Errorf("signature mismatch (canonical uri %q query %q)", canonicalURI, canonicalQuery)
+	}
+
+	// the content hash must commit to the body actually received — the
+	// spool-transmission proof the fake has always carried
+	if r.Body != nil && r.Method == "PUT" {
+		body, _ := io.ReadAll(r.Body)
+		r.Body.Close()
+		r.Body = io.NopCloser(strings.NewReader(string(body)))
+		if sha256Hex(body) != payloadHash {
+			return fmt.Errorf("content hash mismatch")
+		}
+	}
+	return nil
 }
 
 func (f *fakeS3) serveListBuckets(w http.ResponseWriter) {
@@ -151,9 +256,9 @@ func (f *fakeS3) serveListObjects(w http.ResponseWriter, r *http.Request, bucket
 	sb.WriteString("<ListBucketResult>")
 	for _, it := range page {
 		if it.dir {
-			fmt.Fprintf(&sb, "<CommonPrefixes><Prefix>%s</Prefix></CommonPrefixes>", it.key)
+			fmt.Fprintf(&sb, "<CommonPrefixes><Prefix>%s</Prefix></CommonPrefixes>", xmlEscape(it.key))
 		} else {
-			fmt.Fprintf(&sb, "<Contents><Key>%s</Key><LastModified>2026-01-01T00:00:00.000Z</LastModified><Size>%d</Size></Contents>", it.key, it.size)
+			fmt.Fprintf(&sb, "<Contents><Key>%s</Key><LastModified>2026-01-01T00:00:00.000Z</LastModified><Size>%d</Size></Contents>", xmlEscape(it.key), it.size)
 		}
 	}
 	fmt.Fprintf(&sb, "<IsTruncated>%t</IsTruncated>", truncated)
@@ -215,6 +320,11 @@ func (f *fakeS3) servePut(w http.ResponseWriter, r *http.Request, bucket, key st
 
 func (f *fakeS3) serveCopy(w http.ResponseWriter, r *http.Request, bucket, key string) {
 	src := r.Header.Get("X-Amz-Copy-Source")
+	// Real S3 URL-decodes the copy source — the header is wire encoding,
+	// not object truth.
+	if un, err := url.PathUnescape(src); err == nil {
+		src = un
+	}
 	srcParts := strings.SplitN(src, "/", 2)
 	if len(srcParts) != 2 {
 		http.Error(w, "bad copy source", 400)
@@ -559,3 +669,154 @@ func TestS3ConstructionValidation(t *testing.T) {
 }
 
 var _ = xml.Name{}
+
+// TestS3AdversarialKeyNames — the wire-coherence regression pin. Keys
+// carrying sub-delim characters must round-trip through a VALIDATING
+// server: before the coherence fix the wire bytes diverged from the
+// signed bytes and every one of these operations would 403 on a real
+// service. The negative control proves the validation is not vacuous.
+func TestS3AdversarialKeyNames(t *testing.T) {
+	f := newFakeS3(t)
+	p := s3ProviderForTest(t, f)
+	ctx := context.Background()
+	adversarial := []string{
+		"media/report+final.txt",  // plus — the classic divergence
+		"media/a=b.txt",           // equals
+		"media/AT&T notes.txt",    // ampersand AND space
+		"media/x,y;z$w@q.txt",     // the full sub-delim battery
+		"media/uni-e\xCC\x82.txt", // non-ascii bytes
+	}
+	for i, key := range adversarial {
+		content := fmt.Sprintf("content-%d", i)
+		if err := p.Write(ctx, "/"+key, 0, strings.NewReader(content)); err != nil {
+			t.Fatalf("write %q: %v", key, err)
+		}
+		rc, err := p.Read(ctx, "/"+key, 0)
+		if err != nil {
+			t.Fatalf("read %q: %v", key, err)
+		}
+		got, _ := io.ReadAll(rc)
+		rc.Close()
+		if string(got) != content {
+			t.Fatalf("read-back %q: %q", key, got)
+		}
+	}
+	// spaced directory names exercise the query-encoding coherence:
+	// the prefix value must reach the server exactly as named
+	if err := p.Mkdir(ctx, "/media/my dir"); err != nil {
+		t.Fatalf("mkdir spaced: %v", err)
+	}
+	ents, err := p.List(ctx, "/media")
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	found := false
+	for _, e := range ents {
+		if e.Name == "my dir" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("spaced dir lost through query encoding: %v", ents)
+	}
+
+	// rename across the sub-delim battery — copy-source encoding coherence
+	if err := p.Write(ctx, "/media/rename+me.txt", 0, strings.NewReader("rn")); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Rename(ctx, "/media/rename+me.txt", "/media/renamed&done.txt"); err != nil {
+		t.Fatalf("rename adversarial: %v", err)
+	}
+	rc, err := p.Read(ctx, "/media/renamed&done.txt", 0)
+	if err != nil {
+		t.Fatalf("read renamed: %v", err)
+	}
+	got, _ := io.ReadAll(rc)
+	rc.Close()
+	if string(got) != "rn" {
+		t.Fatalf("renamed content: %q", got)
+	}
+
+	// NEGATIVE CONTROL: a hand-built request with lenient wire encoding —
+	// the pre-fix shape — MUST fail validation or the pin is vacuous
+	srv := httptest.NewServer(f)
+	defer srv.Close()
+	lenientURL := srv.URL + "/media/report+final.txt" // literal '+' on the wire — divergent
+	req, _ := http.NewRequest("GET", lenientURL, nil)
+	// sign it with correct canonicalization math (the pre-fix signer):
+	// the signature is over the STRICT form while the wire stays lenient
+	creds := sigv4Credentials{accessKey: "AKID", secretKey: "SECRET", region: "us-east-1"}
+	strictTarget, _ := url.Parse(srv.URL + "/media/" + uriEncode("report+final.txt", false))
+	_ = strictTarget
+	// emulate the incoherent client: strict signature, lenient wire
+	signReq, _ := http.NewRequest("GET", srv.URL+"/media/report+final.txt", nil)
+	creds.sign(signReq, emptyHash, time.Now())
+	req.Header = signReq.Header
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("control request: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 403 {
+		t.Fatalf("VACUOUS PIN: lenient-wire request accepted with %d — validation proves nothing", resp.StatusCode)
+	}
+}
+
+// TestRenameIntoOwnChildRefused — the destruction shape: copies would
+// land under the source prefix and the delete pass would reap them with
+// the originals. Refusal is the only honest answer.
+func TestRenameIntoOwnChildRefused(t *testing.T) {
+	fake := newFakeS3(t)
+	prov := s3ProviderForTest(t, fake)
+	ctx := context.Background()
+	mustWrite := func(key, body string) {
+		if err := prov.Write(ctx, "/media/"+key, 0, strings.NewReader(body)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustWrite("tree/a.txt", "aa")
+	mustWrite("tree/deep/b.txt", "bb")
+
+	err := prov.Rename(ctx, "/media/tree/", "/media/tree/sub/")
+	if err == nil || !errors.Is(err, ErrUnsupported) {
+		t.Fatalf("rename into own child = %v, want refusal", err)
+	}
+	// slash-less dir spelling is the same shape
+	err = prov.Rename(ctx, "/media/tree", "/media/tree/inner/")
+	if err == nil || !errors.Is(err, ErrUnsupported) {
+		t.Fatalf("slash-less rename into own child = %v, want refusal", err)
+	}
+	// The tree survives untouched — no copy+delete pair ever started.
+	for key, want := range map[string]string{"tree/a.txt": "aa", "tree/deep/b.txt": "bb"} {
+		if got := fake.objects["media"][key]; string(got) != want {
+			t.Fatalf("%s corrupted or missing after refused rename: %q", key, got)
+		}
+	}
+	// A legitimate sibling rename still works — the guard is narrow.
+	if err := prov.Rename(ctx, "/media/tree/", "/media/moved/"); err != nil {
+		t.Fatalf("legitimate prefix rename broke: %v", err)
+	}
+	if string(fake.objects["media"]["moved/a.txt"]) != "aa" {
+		t.Fatal("sibling rename did not move bytes")
+	}
+}
+
+// TestMkdirFileCollisionRefused — a file holding the exact spelling
+// means a posix-impossible ambiguity; mkdir must refuse rather than
+// create a namespace no client can render.
+func TestMkdirFileCollisionRefused(t *testing.T) {
+	fake := newFakeS3(t)
+	prov := s3ProviderForTest(t, fake)
+	ctx := context.Background()
+	if err := prov.Write(ctx, "/media/plain.txt", 0, strings.NewReader("f")); err != nil {
+		t.Fatal(err)
+	}
+	err := prov.Mkdir(ctx, "/media/plain.txt")
+	if err == nil || !errors.Is(err, ErrExist) {
+		t.Fatalf("mkdir over file = %v, want file_exists", err)
+	}
+	// And a real mkdir with no collision still succeeds.
+	if err := prov.Mkdir(ctx, "/media/freshdir"); err != nil {
+		t.Fatalf("fresh mkdir broke: %v", err)
+	}
+}

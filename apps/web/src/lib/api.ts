@@ -40,6 +40,7 @@ export const api = {
 			agents_enabled?: boolean;
 			prompt_builder_enabled?: boolean;
 			files_enabled?: boolean;
+		files_chunk_bytes?: number;
 		}>('/api/auth/me'),
 	sessions: () => req<Session[]>('/api/sessions'),
 	spawn: (s: SpawnRequest) => req<Session>('/api/sessions', { method: 'POST', body: JSON.stringify(s) }),

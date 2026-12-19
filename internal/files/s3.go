@@ -26,6 +26,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -92,12 +93,35 @@ func (s *S3) request(ctx context.Context, method, bucket, key string, query url.
 	} else {
 		u.Path = "/"
 	}
-	u.RawQuery = query.Encode()
+	// Wire coherence is the signature's meaning: the bytes on the wire
+	// must BE the bytes the signature commits to, because the server
+	// reconstructs the canonical request from what it receives. Go's
+	// default escaping is lenient (sub-delims pass literally, query
+	// spaces ride '+' form-encoding) while SigV4 canonicalization is
+	// strict — keys named report+final.txt would sign one path and
+	// transmit another, and every operation on them would 403. RawPath
+	// and a hand-built strict RawQuery close the gap by construction:
+	// the wire form is the canonical form, no server normalization
+	// behavior is ever depended on.
+	strict := uriEncode(u.Path, true)
+	if strict != u.EscapedPath() {
+		u.RawPath = strict
+	}
+	var pairs []string
+	for key, values := range query {
+		for _, v := range values {
+			pairs = append(pairs, uriEncode(key, false)+"="+uriEncode(v, false))
+		}
+	}
+	u.RawQuery = strings.Join(pairs, "&")
 
 	req, err := http.NewRequestWithContext(ctx, method, u.String(), body)
 	if err != nil {
 		return nil, err
 	}
+	// The parse inside NewRequest is lenient-shaped again — overwrite
+	// with the strict fields directly so nothing reinterprets them.
+	req.URL = &u
 	for k, vs := range headers {
 		for _, v := range vs {
 			req.Header.Add(k, v)
@@ -434,24 +458,50 @@ func (s *S3) Write(ctx context.Context, path string, off int64, r io.Reader) err
 		return fmt.Errorf("%w: bucket root is not writable", ErrUnsupported)
 	}
 	// Two-pass necessity: the signature commits to the payload hash before
-	// transmission. Spooling to disk keeps memory bounded regardless of
-	// object size.
-	spool, err := os.CreateTemp("", "terminu-s3-spool-*")
-	if err != nil {
-		return err
+	// transmission. A seekable stream (the transfer engine's spool file is
+	// exactly one) hashes in place and rewinds — no second copy of the
+	// object ever exists. Non-seekable streams spool to disk as the
+	// bounded-memory fallback.
+	var body io.Reader
+	var n int64
+	var hash string
+	if sk, ok := r.(io.Seeker); ok {
+		start, err := sk.Seek(0, io.SeekCurrent)
+		if err != nil {
+			return fmt.Errorf("seek position: %w", err)
+		}
+		h := sha256.New()
+		n, err = io.Copy(h, r)
+		if err != nil {
+			return fmt.Errorf("hash pass: %w", err)
+		}
+		hash = hex.EncodeToString(h.Sum(nil))
+		if _, err := sk.Seek(start, io.SeekStart); err != nil {
+			return fmt.Errorf("rewind: %w", err)
+		}
+		// Limit to exactly the hashed length — a concurrently-truncated
+		// file must fail the send, never silently sign one length and
+		// transmit another.
+		body = io.LimitReader(r, n)
+	} else {
+		spool, err := os.CreateTemp("", "terminu-s3-spool-*")
+		if err != nil {
+			return err
+		}
+		defer os.Remove(spool.Name())
+		defer spool.Close()
+		h := sha256.New()
+		n, err = io.Copy(io.MultiWriter(spool, h), r)
+		if err != nil {
+			return fmt.Errorf("spool: %w", err)
+		}
+		hash = hex.EncodeToString(h.Sum(nil))
+		if _, err := spool.Seek(0, io.SeekStart); err != nil {
+			return err
+		}
+		body = spool
 	}
-	defer os.Remove(spool.Name())
-	defer spool.Close()
-	h := sha256.New()
-	n, err := io.Copy(io.MultiWriter(spool, h), r)
-	if err != nil {
-		return fmt.Errorf("spool: %w", err)
-	}
-	hash := hex.EncodeToString(h.Sum(nil))
-	if _, err := spool.Seek(0, io.SeekStart); err != nil {
-		return err
-	}
-	resp, err := s.request(ctx, "PUT", bucket, key, nil, nil, spool, n, hash)
+	resp, err := s.request(ctx, "PUT", bucket, key, nil, nil, body, n, hash)
 	if err != nil {
 		return err
 	}
@@ -460,6 +510,20 @@ func (s *S3) Write(ctx context.Context, path string, off int64, r io.Reader) err
 		return s3Error(resp)
 	}
 	return nil
+}
+
+// SweepSpoolOrphans removes crash-orphaned non-seeker write spools from
+// the system temp dir. The Write path defers removal, so orphans only
+// exist when the process died mid-write — boot recovery is their honest
+// graveyard. Best-effort: a sweeping failure never blocks startup.
+func SweepSpoolOrphans() {
+	matches, err := filepath.Glob(filepath.Join(os.TempDir(), "terminu-s3-spool-*"))
+	if err != nil {
+		return
+	}
+	for _, m := range matches {
+		os.Remove(m)
+	}
 }
 
 func (s *S3) Mkdir(ctx context.Context, path string) error {
@@ -485,6 +549,17 @@ func (s *S3) Mkdir(ctx context.Context, path string) error {
 	}
 	if exists {
 		return fmt.Errorf("%w: prefix already exists", ErrExist)
+	}
+	// A FILE at the exact spelling is the posix-impossible ambiguity:
+	// file and directory cannot share a name in any coherent namespace.
+	// Object storage would physically allow both; the provider refuses
+	// because no client could ever render the truth of the collision.
+	fileExists, err := s.objectExists(ctx, bucket, key)
+	if err != nil {
+		return err
+	}
+	if fileExists {
+		return fmt.Errorf("%w: a file already holds this exact name", ErrExist)
 	}
 	// The no-op-shaped key write, honestly implemented: a real zero-byte
 	// slash-terminated marker object.
@@ -560,6 +635,13 @@ func (s *S3) Rename(ctx context.Context, from, to string) error {
 	// Target collision is ErrExist — check honestly before the pair runs.
 	isDir := strings.HasSuffix(fromKey, "/")
 	if isDir {
+		// Rename into one's own child is the flat-namespace destruction
+		// shape posix forbids: copies land UNDER the source prefix, and
+		// the delete pass then reaps them with the originals — the tree
+		// does not move, it vanishes. Refusal is the only honest answer.
+		if strings.HasPrefix(ensureSlash(toKey), ensureSlash(fromKey)) {
+			return fmt.Errorf("%w: cannot rename a prefix into its own child", ErrUnsupported)
+		}
 		exists, err := s.prefixExists(ctx, toBucket, ensureSlash(toKey))
 		if err != nil {
 			return err
@@ -585,6 +667,9 @@ func (s *S3) Rename(ctx context.Context, from, to string) error {
 		// resolves. Probe the dir shape before declaring absence.
 		dirExists, derr := s.prefixExists(ctx, fromBucket, fromKey+"/")
 		if derr == nil && dirExists {
+			if strings.HasPrefix(ensureSlash(toKey), fromKey+"/") {
+				return fmt.Errorf("%w: cannot rename a prefix into its own child", ErrUnsupported)
+			}
 			return s.renamePrefix(ctx, fromBucket, fromKey+"/", ensureSlash(toKey))
 		}
 		return fmt.Errorf("%w: %s", ErrNotExist, from)

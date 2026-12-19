@@ -15,7 +15,7 @@
 		type FileTransfer,
 		ApiError
 	} from '$lib/api';
-	import { fileTransfersLive } from '$lib/stores';
+	import { fileTransfersLive, me } from '$lib/stores';
 
 	// ---- state --------------------------------------------------------
 	let instances: FileInstance[] = [];
@@ -40,7 +40,17 @@
 	// which is exactly when client byte truth dies too.
 	const pendingUploads = new Map<string, File>();
 
-	const CLIENT_CHUNK = 256 * 1024; // conservative — under the 1024KB server default cap
+	// Chunk size is server-published through /api/auth/me — the upload
+	// protocol's ceiling is operator-tunable (TU_FILE_TRANSFER_CHUNK_KB)
+	// and a client-side constant would silently break uploads the moment
+	// it is tuned down. The fallback is the type-safety floor for the
+	// impossible-in-practice case (uploads require files_enabled, which
+	// ships with the value); it errs small so a chunk never exceeds the
+	// server default ceiling either.
+	function chunkBytes(): number {
+		const published = $me?.files_chunk_bytes;
+		return published && published > 0 ? published : 256 * 1024;
+	}
 
 	function joinPath(base: string, name: string): string {
 		if (base === '/') return '/' + name;
@@ -262,7 +272,7 @@ there is no undo`)) return;
 		// Throws to the caller — error display is the caller's job, once.
 		let off = resumeFrom;
 		while (off < f.size) {
-			const end = Math.min(off + CLIENT_CHUNK, f.size);
+			const end = Math.min(off + chunkBytes(), f.size);
 			await fileAdmitChunk(id, off, f.slice(off, end));
 			off = end;
 		}

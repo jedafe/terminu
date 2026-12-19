@@ -613,7 +613,22 @@ func (s *Server) me(w http.ResponseWriter, r *http.Request) {
 		// §07 — same bootstrapping disclosure: the file manager is
 		// default-off and the client never renders the affordance blind.
 		"files_enabled": s.files != nil && s.files.engine != nil,
+		// The chunk cap is the upload protocol's client-visible half:
+		// hardcoding it client-side would silently break uploads the
+		// moment an operator tunes TU_FILE_TRANSFER_CHUNK_KB — the
+		// server is the only authority, so it publishes the value.
+		"files_chunk_bytes": s.filesChunkBytes(),
 	})
+}
+
+// filesChunkBytes reports the engine's chunk ceiling for client
+// discovery, or zero when the file manager is disabled — a disabled
+// manager admits no chunks, so no honest value exists to publish.
+func (s *Server) filesChunkBytes() int64 {
+	if s.files == nil || s.files.engine == nil {
+		return 0
+	}
+	return s.files.engine.ChunkBytes()
 }
 
 // ---------- sessions ----------

@@ -29,4 +29,9 @@ var (
 	// generation, terminal state, or a chunk that does not continue the
 	// cursor → transfer_conflict (409).
 	ErrTransferConflict = errors.New("transfer conflict")
+	// ErrPermission — the backing account refused the operation. The
+	// provider is UP; permission is the account's own truth — degrading
+	// it to provider_unavailable would lie twice (wrong layer, wrong
+	// remedy) → file_permission_denied (403).
+	ErrPermission = errors.New("permission denied by backing account")
 )

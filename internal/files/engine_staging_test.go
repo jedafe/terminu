@@ -3,10 +3,15 @@ package files
 import (
 	"bytes"
 	"context"
+	"database/sql"
+	"errors"
 	"io"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jedafe/terminu/internal/db"
 	"github.com/jedafe/terminu/internal/db/gen"
@@ -175,4 +180,195 @@ func TestStagingDetectedOnlyForObjectProviders(t *testing.T) {
 	if _, ok := StorageProvider(&Local{}).(StagingReporter); ok {
 		t.Fatal("local must NOT declare staging — positional writes are native")
 	}
+}
+
+// blockingWrite holds the object write open until released — the
+// deterministic shape of a slow object store mid-flush.
+type blockingWrite struct {
+	inner    StorageProvider
+	entered  chan struct{}
+	release  chan struct{}
+	writeErr error
+}
+
+func (b *blockingWrite) List(ctx context.Context, path string) ([]FileEntry, error) {
+	return b.inner.List(ctx, path)
+}
+func (b *blockingWrite) Stat(ctx context.Context, path string) (FileMeta, error) {
+	return b.inner.Stat(ctx, path)
+}
+func (b *blockingWrite) Read(ctx context.Context, path string, off int64) (io.ReadCloser, error) {
+	return b.inner.Read(ctx, path, off)
+}
+func (b *blockingWrite) Write(ctx context.Context, path string, off int64, r io.Reader) error {
+	close(b.entered)
+	<-b.release
+	if b.writeErr != nil {
+		io.Copy(io.Discard, r)
+		return b.writeErr
+	}
+	return b.inner.Write(ctx, path, off, r)
+}
+func (b *blockingWrite) Mkdir(ctx context.Context, path string) error {
+	return b.inner.Mkdir(ctx, path)
+}
+func (b *blockingWrite) Rename(ctx context.Context, from, to string) error {
+	return b.inner.Rename(ctx, from, to)
+}
+func (b *blockingWrite) Delete(ctx context.Context, path string, recursive bool) error {
+	return b.inner.Delete(ctx, path, recursive)
+}
+func (b *blockingWrite) RequiresUploadStaging() bool { return true }
+
+// TestCancelDuringFlushNeverLies — the P6 contract: a cancel arriving
+// while the final object write is in flight must never produce the
+// cancelled-but-written divergence. Stripe serialization forces the
+// honest shape: the flush completes, the row finishes done, and the
+// cancel refuses as too-late.
+func TestCancelDuringFlushNeverLies(t *testing.T) {
+	fx := newStagingFixture(t)
+	ctx := context.Background()
+	bw := &blockingWrite{inner: fx.s3prov, entered: make(chan struct{}), release: make(chan struct{})}
+	resolve := func(ctx context.Context, instance string) (StorageProvider, error) { return bw, nil }
+	eng := NewEngine(fx.q, resolve, nil, EngineConfig{
+		ChunkBytes: 1024, MaxInFlight: 2, StagingDir: fx.staging,
+	})
+	payload := bytes.Repeat([]byte("w"), 1024)
+	if _, err := eng.CreateUpload(ctx, "c1", "s3", "/media/obj.bin", int64(len(payload))); err != nil {
+		t.Fatal(err)
+	}
+	admitDone := make(chan error, 1)
+	go func() {
+		_, err := eng.AdmitChunk(ctx, "c1", 0, bytes.NewReader(payload))
+		admitDone <- err
+	}()
+	// The flush is genuinely inside the object write.
+	select {
+	case <-bw.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("flush never entered the object write")
+	}
+	// Cancel arrives mid-flush — it must block on the stripe, then refuse.
+	cancelDone := make(chan error, 1)
+	go func() { cancelDone <- eng.Cancel(ctx, "c1") }()
+	select {
+	case err := <-cancelDone:
+		t.Fatalf("cancel returned while the flush was still in flight (%v) — serialization broken", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(bw.release)
+	if err := <-admitDone; err != nil {
+		t.Fatalf("admission: %v", err)
+	}
+	if err := <-cancelDone; err == nil || !errors.Is(err, ErrTransferConflict) {
+		t.Fatalf("cancel after completion must refuse with conflict, got %v", err)
+	}
+	row, _ := fx.q.GetFileTransfer(ctx, "c1")
+	if row.State != "done" {
+		t.Fatalf("row state = %s — the cancelled-but-written divergence shape", row.State)
+	}
+	if !bytes.Equal(fx.fake.objects["media"]["obj.bin"], payload) {
+		t.Fatal("object bytes must be the exact assembly")
+	}
+}
+
+// TestReplayAtFullCursorRecoversWedgedFinalization — the P7 contract: a
+// row whose cursor reached total but whose terminal write failed is not
+// wedged forever — the client's natural replay of the final range
+// re-attempts finalization in band.
+func TestReplayAtFullCursorRecoversWedgedFinalization(t *testing.T) {
+	fx := newEngineFixture(t)
+	ctx := context.Background()
+	total := int64(1024)
+	if _, err := fx.engine.CreateUpload(ctx, "w1", "local", "/proj/wedged.bin", total); err != nil {
+		t.Fatal(err)
+	}
+	payload := bytes.Repeat([]byte("z"), int(total))
+	// First half advances normally.
+	if _, err := fx.engine.AdmitChunk(ctx, "w1", 0, bytes.NewReader(payload[:512])); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate the wedge: cursor at total with the row still live —
+	// exactly the state a post-write db error would leave. The bytes at
+	// target are real because positional providers write through.
+	if err := fx.provider.Write(ctx, "/proj/wedged.bin", 512, bytes.NewReader(payload[512:])); err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.q.UpdateFileTransferProgress(ctx, gen.UpdateFileTransferProgressParams{
+		CompletedBytes: total, TotalBytes: sql.NullInt64{Int64: total, Valid: true},
+		ID: "w1", Generation: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// The client's replay of the final range must finish the transfer.
+	out, err := fx.engine.AdmitChunk(ctx, "w1", 512, bytes.NewReader(payload[512:]))
+	if err != nil {
+		t.Fatalf("replay: %v", err)
+	}
+	if !out.Replayed || !out.Done {
+		t.Fatalf("replay at full cursor must recover finalization: %+v", out)
+	}
+	row, _ := fx.q.GetFileTransfer(ctx, "w1")
+	if row.State != "done" {
+		t.Fatalf("state = %s — the wedge survived", row.State)
+	}
+}
+
+// TestSeekerWriteAvoidsRespool — the P8 contract: a seekable stream
+// writes object-atomically WITHOUT the provider-side temp copy — one
+// spool total exists in the system (the engine's), never two.
+func TestSeekerWriteAvoidsRespool(t *testing.T) {
+	fx := newStagingFixture(t)
+	ctx := context.Background()
+	payload := bytes.Repeat([]byte("v"), 2048)
+
+	// Plant a decoy orphan first — the sweep must reap exactly these.
+	orphan, err := os.CreateTemp("", "terminu-s3-spool-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	orphanName := orphan.Name()
+	orphan.WriteString("dead bytes")
+	orphan.Close()
+
+	before := countSpoolTemps(t)
+	// Write through a real seekable file — the engine's exact shape.
+	src, err := os.CreateTemp(t.TempDir(), "src-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src.Write(payload)
+	src.Seek(0, io.SeekStart)
+	if err := fx.s3prov.Write(ctx, "/media/seek.bin", 0, src); err != nil {
+		t.Fatalf("seeker write: %v", err)
+	}
+	src.Close()
+	if got := fx.fake.objects["media"]["seek.bin"]; !bytes.Equal(got, payload) {
+		t.Fatalf("object bytes diverge: len %d", len(got))
+	}
+	if after := countSpoolTemps(t); after != before {
+		t.Fatalf("seeker write must never create a provider spool: before %d after %d", before, after)
+	}
+	// And the non-seeker fallback still writes byte-exact truth.
+	if err := fx.s3prov.Write(ctx, "/media/stream.bin", 0, bytes.NewReader(payload)); err != nil {
+		t.Fatalf("stream write: %v", err)
+	}
+	if got := fx.fake.objects["media"]["stream.bin"]; !bytes.Equal(got, payload) {
+		t.Fatalf("stream object bytes diverge: len %d", len(got))
+	}
+
+	// The boot sweep reaps the orphan, and nothing else.
+	SweepSpoolOrphans()
+	if _, err := os.Stat(orphanName); !os.IsNotExist(err) {
+		t.Fatal("orphan survived the boot sweep")
+	}
+}
+
+func countSpoolTemps(t *testing.T) int {
+	t.Helper()
+	matches, err := filepath.Glob(filepath.Join(os.TempDir(), "terminu-s3-spool-*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return len(matches)
 }

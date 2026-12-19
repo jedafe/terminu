@@ -50,9 +50,10 @@ func (p *SFTP) withClient(ctx context.Context, fn func(c *sftp.Client) error) er
 }
 
 // mapSFTPError translates the wire vocabulary into the closed provider
-// vocabulary. Permission-denied and generic failure passthrough — the
-// server layer degrades them to provider_unavailable per the contract,
-// and nothing here invents finer truth than the wire carries.
+// vocabulary. Permission-denied is REAL truth the wire carries — the
+// account refused, and degrading that to provider_unavailable would lie
+// about both the layer and the remedy. Generic failure passes through:
+// SFTPv3 has no finer vocabulary and nothing here invents any.
 func mapSFTPError(err error) error {
 	if err == nil {
 		return nil
@@ -60,11 +61,16 @@ func mapSFTPError(err error) error {
 	if os.IsNotExist(err) {
 		return fmt.Errorf("%w: %v", ErrNotExist, err)
 	}
+	if os.IsPermission(err) {
+		return fmt.Errorf("%w: %v", ErrPermission, err)
+	}
 	var se *sftp.StatusError
 	if errors.As(err, &se) {
 		switch se.FxCode() {
 		case sftp.ErrSSHFxNoSuchFile:
 			return fmt.Errorf("%w: %v", ErrNotExist, err)
+		case sftp.ErrSSHFxPermissionDenied:
+			return fmt.Errorf("%w: %v", ErrPermission, err)
 		}
 	}
 	return err
