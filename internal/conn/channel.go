@@ -52,6 +52,14 @@ func newConn(client *ssh.Client, mgr *Manager, id string, keepalive time.Duratio
 	return c
 }
 
+// SSHClient exposes the multiplexed transport for subsystem consumers
+// (the sftp file provider opens its subsystem channel here). This is not
+// a layering violation: multiplexing channels over the one per-profile
+// connection is exactly what the transport exists for — sessions,
+// scrapes, and file ops all share it (§07). Callers must treat the
+// client as borrowed: never close it, never outlive the conn's death.
+func (c *Conn) SSHClient() *ssh.Client { return c.client }
+
 // probeTimeoutFor derives the liveness-probe timeout from the cadence.
 // The timeout is what turns the cadence into a real bound: SendRequest
 // blocks until reply or connection death, so without it a blackholed
