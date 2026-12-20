@@ -415,3 +415,31 @@ func TestStagedCeilingRefusesOversizedDeclarations(t *testing.T) {
 		t.Fatalf("positional uploads must be ceiling-exempt: %d %v", code, body)
 	}
 }
+
+// TestRetryLiveTargetCollisionIsHonest — retrying a terminal row while
+// a newer live row holds the target is the registered conflict shape,
+// never the lying 404 "unknown transfer" the fallthrough once produced.
+func TestRetryLiveTargetCollisionIsHonest(t *testing.T) {
+	rig := newFileRig(t, true)
+	mk := func() string {
+		code, body := rig.postJSON(t, "/api/files/transfers", `{"instance":"local","direction":"upload","path":"/proj/collide.bin","total":8}`)
+		if code != 200 {
+			t.Fatalf("create: %d %v", code, body)
+		}
+		id, _ := body["id"].(string)
+		return id
+	}
+	first := mk()
+	res := rig.do(t, "POST", "/api/files/transfers/"+first+"/cancel", nil, nil)
+	res.Body.Close()
+	mk() // the newer live row now holds the target
+	res = rig.do(t, "POST", "/api/files/transfers/"+first+"/retry", nil, nil)
+	if res.StatusCode != 409 {
+		t.Fatalf("retry against live-target collision = %d, want 409 transfer_conflict", res.StatusCode)
+	}
+	b, _ := io.ReadAll(res.Body)
+	res.Body.Close()
+	if !strings.Contains(string(b), "transfer_conflict") {
+		t.Fatalf("collision shape = %s, want the registered code", b)
+	}
+}

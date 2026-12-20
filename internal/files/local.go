@@ -192,11 +192,48 @@ func (p *Local) resolve(path string, followTerminal bool) (string, error) {
 }
 
 // CanonicalPath — the instance spelling is posix-shaped regardless of
-// host OS; lexical cleaning is exactly the dedupe truth the live-target
-// invariant needs. Symlink aliasing is the priced residual, same as the
-// resolution contract itself.
+// host OS. The cleaning must mirror RESOLUTION semantics, not plain
+// posix: the alias is a virtual first segment, so a ".." pop at the
+// alias boundary is an escape rejection in resolution — cleaning the
+// full spelling posix-style would collapse /proj/../proj2/x onto the
+// legitimate key /proj2/x and let invalid spellings squat on valid keys.
+// Alias-aware cleaning keys the escape corner into the inside-alias
+// namespace instead: consistent, never squats, and exact for every
+// spelling that can actually transfer. Symlink aliasing is the priced
+// residual, same as the resolution contract itself.
 func (p *Local) CanonicalPath(path string) string {
-	return pathCleanPOSIX(path)
+	if !strings.HasPrefix(path, "/") {
+		return path
+	}
+	rest := strings.TrimPrefix(path, "/")
+	alias, rel, _ := strings.Cut(rest, "/")
+	if rel == "" {
+		return "/" + alias
+	}
+	// Escape-shaped spellings (a ".." pop above the boundary) are escape
+	// rejections in resolution — they can never transfer. Cleaning them
+	// anyway would collapse /proj/a/../../x onto the legitimate key
+	// /proj/x and let a dead row squat on a live target. They key as
+	// their raw selves: distinct from every valid key, consistent per
+	// spelling, and harmless because invalid rows hold no real target.
+	depth := 0
+	for _, seg := range strings.Split(rel, "/") {
+		switch seg {
+		case "", ".":
+		case "..":
+			depth--
+			if depth < 0 {
+				return path
+			}
+		default:
+			depth++
+		}
+	}
+	cleaned := pathCleanPOSIX("/" + rel)
+	if cleaned == "/" {
+		return "/" + alias
+	}
+	return "/" + alias + cleaned
 }
 
 // atInstanceRoot reports whether the path names a declared root's

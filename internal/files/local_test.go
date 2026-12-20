@@ -425,3 +425,55 @@ func TestPermissionErrorMapping(t *testing.T) {
 		t.Fatalf("local permission error = %v, want ErrPermission", mapped)
 	}
 }
+
+// TestCanonicalPathAliasCorner — the alias is virtual: a ".." pop at
+// the alias boundary is an escape rejection in resolution, so the
+// canonical key must NOT collapse onto the legitimate cross-alias
+// spelling. Same-file variants inside the boundary still collapse.
+func TestCanonicalPathAliasCorner(t *testing.T) {
+	prov, err := NewLocal(map[string]string{"proj": t.TempDir(), "proj2": t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct{ in, want string }{
+		{"/proj/x", "/proj/x"},
+		{"/proj/./x", "/proj/x"},
+		{"/proj//x", "/proj/x"},
+		{"/proj/a/../x", "/proj/x"},
+		{"/proj", "/proj"},
+		{"/proj/", "/proj"},
+		// the escape corner: raw-self keys, never squats on /proj2/x
+		{"/proj/../proj2/x", "/proj/../proj2/x"},
+	}
+	for _, c := range cases {
+		if got := prov.CanonicalPath(c.in); got != c.want {
+			t.Errorf("CanonicalPath(%q) = %q, want %q", c.in, got, c.want)
+		}
+	}
+	// the key invariant: legitimate /proj2/x and the escape spelling differ
+	if prov.CanonicalPath("/proj/../proj2/x") == prov.CanonicalPath("/proj2/x") {
+		t.Error("escape spelling squats on the legitimate cross-alias key")
+	}
+}
+
+// TestCanonicalEscapeSpellingsNeverSquat — escape-shaped spellings can
+// never transfer (resolution rejects them), so they must key as their
+// raw selves and never collide with legitimate target keys.
+func TestCanonicalEscapeSpellingsNeverSquat(t *testing.T) {
+	prov, err := NewLocal(map[string]string{"proj": t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, escape := range []string{"/proj/a/../../x", "/proj/../x", "/proj/a/b/../../../x"} {
+		if prov.CanonicalPath(escape) == prov.CanonicalPath("/proj/x") {
+			t.Errorf("escape spelling %q squats on the legitimate key", escape)
+		}
+		if prov.CanonicalPath(escape) != escape {
+			t.Errorf("escape spelling %q keys as %q, want raw-self", escape, prov.CanonicalPath(escape))
+		}
+	}
+	// deep-but-legal pops still collapse correctly
+	if got := prov.CanonicalPath("/proj/a/b/../../x"); got != "/proj/x" {
+		t.Errorf("legal pop = %q, want /proj/x", got)
+	}
+}

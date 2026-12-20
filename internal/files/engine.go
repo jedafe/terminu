@@ -705,6 +705,13 @@ func (e *Engine) Retry(ctx context.Context, id string) error {
 	}
 	n, err := e.q.RetryFileTransfer(ctx, id)
 	if err != nil {
+		// The retry UPDATE can collide with the live-target unique index
+		// when a NEWER live row already holds the target — the constraint
+		// shape IS the registered conflict, never an opaque internal and
+		// never the lying 404 the route fallthrough would produce.
+		if strings.Contains(err.Error(), "UNIQUE constraint") {
+			return fmt.Errorf("%w: a live transfer already targets this path — cancel or finish it before retrying this one", ErrTransferConflict)
+		}
 		return err
 	}
 	if n == 0 {
