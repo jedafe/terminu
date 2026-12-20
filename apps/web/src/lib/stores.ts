@@ -1,10 +1,10 @@
 // App state: session registry + pane layout (views over sessions).
 import { writable, derived, get } from 'svelte/store';
-import { api, type Alert, type LaunchProfile, type Session, type SSHProfile, type SSHTrustDecision, type Workspace } from './api';
+import { api, type Alert, type LaunchProfile, type Project, type Session, type SSHProfile, type SSHTrustDecision, type Workspace } from './api';
 import { subscribeEvents, type PromptFrame } from './ws';
 
 export const sessions = writable<Session[]>([]);
-export const me = writable<{ username: string; role: string; agents_enabled?: boolean; prompt_builder_enabled?: boolean; prompt_actions?: boolean; insert_text?: boolean; insert_agent_composer?: boolean; files_enabled?: boolean; files_chunk_bytes?: number } | null>(null);
+export const me = writable<{ username: string; role: string; agents_enabled?: boolean; prompt_builder_enabled?: boolean; prompt_actions?: boolean; insert_text?: boolean; insert_agent_composer?: boolean; files_enabled?: boolean; projects_enabled?: boolean; files_chunk_bytes?: number } | null>(null);
 
 // Detection state per session id — fed by /api/agents + agent.state
 // events. Ref: .teos/sections/05-agent-session-management.md
@@ -82,6 +82,26 @@ export async function refreshAgents() {
 		};
 	}
 	agentStates.set(m);
+}
+
+// §16 Project OS registry — lazy REST snapshot plus event-version bumps.
+// project.scope/project.health frames are lossy hints only; readers always
+// recover through REST because /ws/events has no replay.
+export const projects = writable<Project[]>([]);
+// Focus is navigation intent only — the projects panel owns detail truth.
+export const projectFocus = writable<string | null>(null);
+export const projectEventsVersion = writable<Record<string, number>>({});
+export async function refreshProjects() {
+	try {
+		const r = await api.projects();
+		projects.set(r.enabled ? (r.projects ?? []) : []);
+	} catch {
+		projects.set([]);
+	}
+}
+export function bumpProjectEvent(projectID: string | undefined) {
+	if (!projectID) return;
+	projectEventsVersion.update((m) => ({ ...m, [projectID]: (m[projectID] ?? 0) + 1 }));
 }
 
 // §05 launch profiles — the +new menu's agent group.
@@ -252,7 +272,7 @@ export async function refreshNodeOperations() {
 	}
 }
 
-export const leftView = writable<'sessions' | 'profiles' | 'ssh' | 'nodes' | 'files'>('sessions');
+export const leftView = writable<'sessions' | 'profiles' | 'ssh' | 'nodes' | 'files' | 'projects'>('sessions');
 
 // §07 file manager — live transfer deltas keyed by transfer id, merged
 // over the REST queue snapshot; files.progress frames are the authority
@@ -693,6 +713,12 @@ export function wireEvents() {
 			}
 			return; // progress deltas never need a session refetch
 		}
+		if ((e.type === 'project.scope' || e.type === 'project.health') && (e as { project_id?: string }).project_id) {
+			const ev = e as { project_id?: string };
+			bumpProjectEvent(ev.project_id);
+			void refreshProjects().catch(() => {});
+			return; // operational project state refetches through REST
+		}
 		if (e.type === 'commands.changed' && e.session_id) {
 			const ev = e as { session_id: string };
 			commandsVersion.update((m) => ({
@@ -722,6 +748,7 @@ export function wireEvents() {
 			void refreshNodes().catch(() => {});
 			void refreshNodeOperations().catch(() => {});
 			void refreshSSHProfiles().catch(() => {});
+			void refreshProjects().catch(() => {});
 		}
 	);
 }

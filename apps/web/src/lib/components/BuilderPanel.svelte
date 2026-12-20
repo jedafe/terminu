@@ -7,10 +7,19 @@
 	import { api, ApiError, type BuilderField, type BuilderPack, type BuilderSchema, type BuilderSurface, type BuilderTemplate } from '$lib/api';
 	import { me } from '$lib/stores';
 	import { copyText } from '$lib/clipboard';
+	import { insertDenialText, type InsertOutcome } from '$lib/insert-text';
 	import BuilderChoiceEditor, { type BuilderChoice } from './BuilderChoiceEditor.svelte';
 	import { duplicateChoiceValues, mergeDraftValues, normalizeChoiceDraft, parseBuilderNumberInput, uniqueTemplateKey } from '$lib/builderSchema';
 
-	let { sessionId = '', onclose }: { sessionId?: string; onclose: () => void } = $props();
+	let {
+		sessionId = '',
+		onclose,
+		oninserttext
+	}: {
+		sessionId?: string;
+		onclose: () => void;
+		oninserttext?: (sessionId: string, payload: string) => Promise<InsertOutcome>;
+	} = $props();
 
 	type DeleteTarget = { kind: 'field'; row: BuilderField } | { kind: 'template'; row: BuilderTemplate };
 	type SchemaEditorComponent = typeof import('./BuilderSchemaEditor.svelte').default;
@@ -34,6 +43,8 @@
 	let assemblyValid = $state(false);
 	let stale = $state(false);
 	let copied = $state(false);
+	let insertBusy = $state(false);
+	let insertNote = $state('');
 	let openPacks = $state<Record<string, boolean>>({});
 	let activeField = $state('');
 	let saveKey = $state('');
@@ -69,6 +80,17 @@
 	const template = $derived(pack?.templates.find((t) => t.id === templateId) ?? pack?.templates[0]);
 	const isAdmin = $derived($me?.role === 'admin');
 	const fieldsReadyForEditor = $derived(adminRowsState === 'ready');
+	// ADR-015 insert-no-enter is a single-line operator-review affordance.
+	// Project OS prompts are usually multiline, so copy remains the baseline;
+	// when the text is single-line the backend classifier still makes the
+	// final context decision and its denial vocabulary is rendered verbatim.
+	const previewBytes = $derived(new TextEncoder().encode(preview).length);
+	const previewMultiline = $derived(preview.includes('\n') || preview.includes('\r'));
+	const insertPayloadLimit = 4096; // wire-catalogued ADR-015 cap, not a tunable
+	const insertUnavailable = $derived(
+		!sessionId || !oninserttext || !($me?.insert_text ?? false) || !assemblyValid || stale || assembling ||
+			preview === '' || previewMultiline || previewBytes > insertPayloadLimit
+	);
 
 	async function loadAdminRows() {
 		const seq = ++adminSeq;
@@ -186,6 +208,7 @@
 		clearTimeout(asmTimer);
 		stale = true;
 		copied = false;
+		insertNote = '';
 		const seq = ++assembleSeq;
 		asmTimer = setTimeout(() => void assemble(seq), 180);
 	}
@@ -230,6 +253,25 @@
 			err = 'copy failed — clipboard permission denied';
 		}
 	}
+	async function insertPreview() {
+		if (insertUnavailable || insertBusy || !oninserttext) return;
+		insertBusy = true;
+		insertNote = '';
+		err = '';
+		try {
+			const r = await oninserttext(sessionId, preview);
+			if (r.outcome === 'applied') {
+				insertNote = 'inserted into the terminal input buffer — review there; nothing was sent';
+			} else {
+				insertNote = insertDenialText(r.reason ?? '');
+			}
+		} catch {
+			insertNote = 'the invocation never reached the session';
+		} finally {
+			insertBusy = false;
+		}
+	}
+
 	function insertSurface(name: string) {
 		const f = pack?.fields.find((x) => x.key === activeField);
 		if (!f || f.type !== 'text') {
@@ -513,8 +555,25 @@
 
 		<div class="previewhead">exact prompt preview {assembling ? '…' : ''}</div>
 		<pre class="preview">{preview}</pre>
-		<div class="delivery">copy-only delivery — Terminu never pastes, types, or sends automatically{stale ? '; update pending' : ''}</div>
-		<button class="copy" disabled={!assemblyValid || stale || assembling} onclick={() => void copyPreview()}>{copied ? 'copied' : 'copy prompt'}</button>
+		<div class="delivery">copy is always available — Terminu never pastes, types, or sends automatically{stale ? '; update pending' : ''}</div>
+		<div class="deliverrow">
+			<button class="copy" disabled={!assemblyValid || stale || assembling} onclick={() => void copyPreview()}>{copied ? 'copied' : 'copy prompt'}</button>
+			{#if sessionId && oninserttext && ($me?.insert_text ?? false)}
+				<button class="insert" disabled={insertUnavailable || insertBusy} onclick={() => void insertPreview()}>{insertBusy ? 'inserting…' : 'insert'}</button>
+			{/if}
+		</div>
+		{#if sessionId && oninserttext && ($me?.insert_text ?? false)}
+			<div class="insertnote">
+				{#if previewMultiline}
+					multiline prompts are copy-only — insert-no-enter never injects control bytes
+				{:else if previewBytes > insertPayloadLimit}
+					prompt exceeds the insert payload budget — copy instead
+				{:else}
+					insert leaves text editable in the terminal; it never presses Enter
+				{/if}
+				{#if insertNote}<span>{insertNote}</span>{/if}
+			</div>
+		{/if}
 
 		{#if isAdmin}
 			<details class="adminbox">
@@ -593,5 +652,5 @@
 
 <style>
 	.bwrap{flex:1;min-height:0;overflow-y:auto;overscroll-behavior:contain;padding:10px 12px 18px;color:#d7e1f0;font:13px ui-monospace,monospace}
-	.bhead{display:flex;align-items:start;gap:8px}.btitle{font-size:14px;color:#e6f2ff}.bsub,.smuted,.fhelp,.tdesc,.adminintro{color:#7b8ca3;font-size:11px;line-height:1.35}.bx{margin-left:auto;min-width:44px;min-height:44px;border:0;background:transparent;color:#4a5568}.berr{margin:6px 0;padding:8px;border:1px solid #663;background:#241b0d;color:#ffd28a}.bnote{margin:6px 0;color:#83e0aa}.bempty{padding:28px 8px;color:#7b8ca3}.surf,.packsec,.previewhead{margin-top:10px}.slabel{font-size:11px;color:#9fc4ff;margin:10px 0 6px;font-weight:600}.surfhead{display:flex;align-items:center;justify-content:space-between;gap:8px}.surfrefresh{min-width:44px;min-height:44px;border:1px solid #22304a;border-radius:8px;background:#0d1622;color:#c9d7e8;font:inherit}.chips{display:flex;flex-wrap:wrap;gap:6px}.chip,.copy,.toggle,.adminbox button,.fadmin button{min-width:44px;min-height:44px;border:1px solid #22304a;border-radius:8px;background:#0d1622;color:#c9d7e8;padding:7px 10px;font:inherit}.chip.on,.toggle.on{border-color:#2b7fff;background:#102a4a;color:#e6f2ff}.chip.surface{display:flex;flex-direction:column;align-items:flex-start;gap:1px;border-style:dashed;color:#9bd5ff}.chip.surface small{font-size:9px;color:#7da2c2}.picker{display:grid;grid-template-columns:1fr;gap:8px;margin-top:12px}.picker label,.adminbox label{display:flex;flex-direction:column;gap:4px;color:#9aabc2;font-size:11px}select,input,textarea{box-sizing:border-box;width:100%;min-height:44px;border:1px solid #22304a;border-radius:8px;background:#0d1117;color:#d7e1f0;padding:9px;font:inherit}textarea{resize:vertical;line-height:1.35}.sechead{width:100%;min-height:44px;text-align:left;border:0;background:transparent;color:#9fc4ff;font:inherit}.field{border-top:1px solid #172033;padding:9px 0}.flabel{display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px;color:#d7e1f0;margin-bottom:5px}.flabel>span:first-child{min-width:0;overflow-wrap:anywhere}.fadmin{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:3px}.fadmin button{min-height:44px;padding:2px 9px;font-size:12px}.preview{white-space:pre-wrap;word-break:break-word;min-height:130px;max-height:36vh;overflow:auto;margin:7px 0;padding:10px;border:1px solid #22304a;border-radius:8px;background:#090d13;color:#e6f2ff;line-height:1.4}.delivery{font-size:10px;color:#7b8ca3;margin:-3px 0 6px}.copy{width:100%;color:#e6f2ff;background:#12395f}.copy:disabled{opacity:.45}.adminbox{margin-top:12px;border:1px solid #22304a;border-radius:10px;background:#0a101a;padding:8px}.adminbox summary{min-height:44px;color:#d0a24a;font-size:13px;font-weight:600}.adminactions{display:grid;grid-template-columns:1fr 1fr;gap:6px}.adminbox>*{margin-top:8px}.disabledrow{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;color:#8fa3bd}.disabledrow>span:first-child{flex:1 1 120px;min-width:0;overflow-wrap:anywhere}.disabledrow>span:last-child{display:flex;flex-wrap:wrap;gap:3px}.disabledrow button{min-height:44px}.confirmdelete{display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:6px;align-items:center;padding:8px;border:1px solid #664422;border-radius:8px;background:#241b0d;color:#ffd28a}.confirmdelete span{min-width:0;overflow-wrap:anywhere}@media(max-width:560px){.confirmdelete{grid-template-columns:1fr 1fr}.confirmdelete span{grid-column:1/-1}}.adminbox button:disabled,.fadmin button:disabled{opacity:.45}
+	.bhead{display:flex;align-items:start;gap:8px}.btitle{font-size:14px;color:#e6f2ff}.bsub,.smuted,.fhelp,.tdesc,.adminintro{color:#7b8ca3;font-size:11px;line-height:1.35}.bx{margin-left:auto;min-width:44px;min-height:44px;border:0;background:transparent;color:#4a5568}.berr{margin:6px 0;padding:8px;border:1px solid #663;background:#241b0d;color:#ffd28a}.bnote{margin:6px 0;color:#83e0aa}.bempty{padding:28px 8px;color:#7b8ca3}.surf,.packsec,.previewhead{margin-top:10px}.slabel{font-size:11px;color:#9fc4ff;margin:10px 0 6px;font-weight:600}.surfhead{display:flex;align-items:center;justify-content:space-between;gap:8px}.surfrefresh{min-width:44px;min-height:44px;border:1px solid #22304a;border-radius:8px;background:#0d1622;color:#c9d7e8;font:inherit}.chips{display:flex;flex-wrap:wrap;gap:6px}.chip,.copy,.toggle,.adminbox button,.fadmin button{min-width:44px;min-height:44px;border:1px solid #22304a;border-radius:8px;background:#0d1622;color:#c9d7e8;padding:7px 10px;font:inherit}.chip.on,.toggle.on{border-color:#2b7fff;background:#102a4a;color:#e6f2ff}.chip.surface{display:flex;flex-direction:column;align-items:flex-start;gap:1px;border-style:dashed;color:#9bd5ff}.chip.surface small{font-size:9px;color:#7da2c2}.picker{display:grid;grid-template-columns:1fr;gap:8px;margin-top:12px}.picker label,.adminbox label{display:flex;flex-direction:column;gap:4px;color:#9aabc2;font-size:11px}select,input,textarea{box-sizing:border-box;width:100%;min-height:44px;border:1px solid #22304a;border-radius:8px;background:#0d1117;color:#d7e1f0;padding:9px;font:inherit}textarea{resize:vertical;line-height:1.35}.sechead{width:100%;min-height:44px;text-align:left;border:0;background:transparent;color:#9fc4ff;font:inherit}.field{border-top:1px solid #172033;padding:9px 0}.flabel{display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px;color:#d7e1f0;margin-bottom:5px}.flabel>span:first-child{min-width:0;overflow-wrap:anywhere}.fadmin{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:3px}.fadmin button{min-height:44px;padding:2px 9px;font-size:12px}.preview{white-space:pre-wrap;word-break:break-word;min-height:130px;max-height:36vh;overflow:auto;margin:7px 0;padding:10px;border:1px solid #22304a;border-radius:8px;background:#090d13;color:#e6f2ff;line-height:1.4}.delivery{font-size:10px;color:#7b8ca3;margin:-3px 0 6px}.deliverrow{display:grid;grid-template-columns:1fr auto;gap:7px}.copy{width:100%;color:#e6f2ff;background:#12395f}.copy:disabled,.insert:disabled{opacity:.45}.insert{min-width:76px;border:1px solid #1f5b38;border-radius:8px;background:#0d2418;color:#83e0aa;font:inherit}.insertnote{margin:-2px 0 5px;color:#7b8ca3;font-size:10px;line-height:1.35}.insertnote span{display:block;color:#ffd28a;margin-top:2px}.adminbox{margin-top:12px;border:1px solid #22304a;border-radius:10px;background:#0a101a;padding:8px}.adminbox summary{min-height:44px;color:#d0a24a;font-size:13px;font-weight:600}.adminactions{display:grid;grid-template-columns:1fr 1fr;gap:6px}.adminbox>*{margin-top:8px}.disabledrow{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;color:#8fa3bd}.disabledrow>span:first-child{flex:1 1 120px;min-width:0;overflow-wrap:anywhere}.disabledrow>span:last-child{display:flex;flex-wrap:wrap;gap:3px}.disabledrow button{min-height:44px}.confirmdelete{display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:6px;align-items:center;padding:8px;border:1px solid #664422;border-radius:8px;background:#241b0d;color:#ffd28a}.confirmdelete span{min-width:0;overflow-wrap:anywhere}@media(max-width:560px){.confirmdelete{grid-template-columns:1fr 1fr}.confirmdelete span{grid-column:1/-1}}.adminbox button:disabled,.fadmin button:disabled{opacity:.45}
 </style>

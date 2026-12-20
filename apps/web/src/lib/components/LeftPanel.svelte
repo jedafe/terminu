@@ -7,6 +7,7 @@
 	import SSHProfiles from '$lib/components/SSHProfiles.svelte';
 	import FilesPanel from '$lib/components/FilesPanel.svelte';
 	import NodesPanel from '$lib/components/NodesPanel.svelte';
+	import ProjectsPanel from '$lib/components/ProjectsPanel.svelte';
 	import {
 		orderedSessions,
 		sessions,
@@ -16,11 +17,12 @@
 		refreshProfiles,
 		leftView,
 		grid,
-		me
-	,
-	refreshSSHProfiles,
-	sshProfiles
-} from '$lib/stores';
+		me,
+		refreshSSHProfiles,
+		sshProfiles,
+		projects,
+		projectFocus
+	} from '$lib/stores';
 	import {
 		isLive,
 		isFinished,
@@ -77,9 +79,33 @@
 		const p = $sshProfiles.find((x) => String(x.id) === s.target?.id);
 		return p ? `⌁ ${p.name}` : '⌁ ssh';
 	};
-	const needs = $derived($orderedSessions.filter(needsYou));
-	const running = $derived($orderedSessions.filter((s) => isLive(s) && !needsYou(s)));
-	const finished = $derived($orderedSessions.filter(isFinished));
+	const unassigned = $derived($orderedSessions.filter((s) => !s.project_id));
+	const needs = $derived(unassigned.filter(needsYou));
+	const running = $derived(unassigned.filter((s) => isLive(s) && !needsYou(s)));
+	const finished = $derived(unassigned.filter(isFinished));
+	// §16 coordination grouping: project association is operational grouping
+	// metadata, never ownership. needs-you ordering inside each project still
+	// comes from orderedSessions, so a waiting agent surfaces first without
+	// impersonating enforcement or scheduling.
+	const projectGroups = $derived.by(() => {
+		const byID = new Map<string, Session[]>();
+		for (const sess of $orderedSessions) {
+			if (!sess.project_id) continue;
+			byID.set(sess.project_id, [...(byID.get(sess.project_id) ?? []), sess]);
+		}
+		return [...byID.entries()]
+			.map(([id, rows]) => ({
+				id,
+				name: $projects.find((p) => p.id === id)?.name ?? id,
+				rows,
+				needs: rows.filter(needsYou).length
+			}))
+			.sort((a, b) => b.needs - a.needs || a.name.localeCompare(b.name));
+	});
+	function showProject(id: string) {
+		projectFocus.set(id);
+		leftView.set('projects');
+	}
 
 	// pick() wraps a profile launch — failures surface inline under the
 	// list; spawning itself lives in the topbar + menu (NewMenu).
@@ -169,7 +195,13 @@
 </script>
 
 <div class="pwrap">
-	{#if $leftView === 'files'}
+	{#if $leftView === 'projects'}
+		<div class="dhead">
+			<button class="tb" onclick={() => leftView.set('sessions')}>‹ back</button>
+			<span>projects</span>
+		</div>
+		<ProjectsPanel onopensession={onopen} />
+	{:else if $leftView === 'files'}
 		<div class="dhead">
 			<button class="tb" onclick={() => leftView.set('sessions')}>‹ back</button>
 			<span>files</span>
@@ -261,6 +293,9 @@
 				{#if $me?.files_enabled}
 					<button class="tb" onclick={() => leftView.set('files')}>files</button>
 				{/if}
+				{#if $me?.projects_enabled}
+					<button class="tb" onclick={() => leftView.set('projects')}>projects</button>
+				{/if}
 				<button class="tb" onclick={() => leftView.set('nodes')}>nodes</button>
 				<button class="tb" onclick={() => leftView.set('ssh')}>ssh</button>
 				<button class="tb" onclick={() => leftView.set('profiles')}>profiles</button>
@@ -280,6 +315,16 @@
 				</button>
 			{/each}
 		</div>
+
+		{#each projectGroups as group (group.id)}
+			<div class="ghead">
+				<button class="projectlink" onclick={() => showProject(group.id)}>project · {group.name}</button>
+				<span>{group.needs ? `${group.needs} needs` : `${group.rows.length}`}</span>
+			</div>
+			{#each group.rows as s (s.id)}
+				{@render srow(s)}
+			{/each}
+		{/each}
 
 		{#if unacked.length > 0}
 			<div class="ghead"><span>alerts</span></div>
@@ -593,6 +638,19 @@
 		background: currentColor;
 		opacity: 0.55;
 		border-radius: 1px;
+	}
+	.projectlink {
+		border: 0;
+		background: transparent;
+		color: #4cc9f0;
+		font: inherit;
+		letter-spacing: inherit;
+		text-align: left;
+		padding: 10px 0;
+		min-height: 44px;
+	}
+	.projectlink:active {
+		color: #e6f2ff;
 	}
 	.clearall {
 		border: 0;

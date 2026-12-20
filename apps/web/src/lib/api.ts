@@ -40,7 +40,8 @@ export const api = {
 			agents_enabled?: boolean;
 			prompt_builder_enabled?: boolean;
 			files_enabled?: boolean;
-		files_chunk_bytes?: number;
+			projects_enabled?: boolean;
+			files_chunk_bytes?: number;
 		}>('/api/auth/me'),
 	sessions: () => req<Session[]>('/api/sessions'),
 	spawn: (s: SpawnRequest) => req<Session>('/api/sessions', { method: 'POST', body: JSON.stringify(s) }),
@@ -137,6 +138,53 @@ export const api = {
 			method: 'POST',
 			body: JSON.stringify({ profile_id: profileId, ...opts })
 		}),
+	// §16 Project OS — operational registry, corpus planning/writes,
+	// health scans, and informational scope declarations. The client sends
+	// exact backend-shaped metadata; no profile or template content lives here.
+	projects: () => req<ProjectListResult>('/api/projects'),
+	projectProfiles: () => req<ProjectProfilesResult>('/api/projects/profiles'),
+	inspectProject: (path: string, create: boolean, purpose = '') =>
+		req<ProjectInspection>('/api/projects/inspect', {
+			method: 'POST',
+			body: JSON.stringify({ path, create, metadata: { purpose } })
+		}),
+	createProject: (body: ProjectCreateRequest) =>
+		req<ProjectCreateResult>('/api/projects', { method: 'POST', body: JSON.stringify(body) }),
+	projectDetail: (id: string) => req<ProjectDetail>(`/api/projects/${encodeURIComponent(id)}`),
+	patchProject: (id: string, body: Partial<ProjectMetadata>) =>
+		req<{ project: Project }>(`/api/projects/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(body) }),
+	deleteProject: (id: string) =>
+		req<{ status: string; files_untouched: boolean }>(`/api/projects/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+	planProject: (body: ProjectPlanRequest) =>
+		req<{ plan: ProjectCorpusPlan | null; enabled?: boolean }>('/api/projects/plan', { method: 'POST', body: JSON.stringify(body) }),
+	projectCorpusPlan: (id: string, overrides: Record<string, string> = {}) =>
+		req<{ plan: ProjectCorpusPlan }>(`/api/projects/${encodeURIComponent(id)}/corpus/plan`, {
+			method: 'POST',
+			body: JSON.stringify({ overrides })
+		}),
+	writeProjectCorpus: (id: string, planHash: string, overrides: Record<string, string> = {}) =>
+		req<{ status: string; result: ProjectApplyResult; plan_hash: string }>(`/api/projects/${encodeURIComponent(id)}/corpus/write`, {
+			method: 'POST',
+			body: JSON.stringify({ plan_hash: planHash, overrides, confirm: true })
+		}),
+	projectHealth: (id: string) =>
+		req<{ health: ProjectHealthRun | null; message?: string }>(`/api/projects/${encodeURIComponent(id)}/health`),
+	scanProject: (id: string, triggerKind: 'manual' | 'view_open') =>
+		req<{ health: ProjectHealthRun }>(`/api/projects/${encodeURIComponent(id)}/scan`, {
+			method: 'POST',
+			body: JSON.stringify({ trigger_kind: triggerKind })
+		}),
+	projectScopes: (id: string) =>
+		req<{ scopes: ProjectScope[]; overlap_warnings: ProjectOverlapWarning[] }>(`/api/projects/${encodeURIComponent(id)}/scopes`),
+	createProjectScope: (id: string, body: ProjectScopeInput) =>
+		req<{ scope: ProjectScope }>(`/api/projects/${encodeURIComponent(id)}/scopes`, { method: 'POST', body: JSON.stringify(body) }),
+	patchProjectScope: (id: string, scopeId: string, body: Partial<ProjectScopeInput> & { status?: string }) =>
+		req<{ scope: ProjectScope }>(`/api/projects/${encodeURIComponent(id)}/scopes/${encodeURIComponent(scopeId)}`, {
+			method: 'PATCH',
+			body: JSON.stringify(body)
+		}),
+	deleteProjectScope: (id: string, scopeId: string) =>
+		req<{ status: string }>(`/api/projects/${encodeURIComponent(id)}/scopes/${encodeURIComponent(scopeId)}`, { method: 'DELETE' }),
 	// §08 SSH target profiles — CRUD plus the connect-test/trust pair.
 	// Secret material is write-only in: responses carry has_key/
 	// has_password presence booleans, never the material itself.
@@ -250,6 +298,7 @@ export interface Session {
 	id: string;
 	name: string;
 	target: { kind: string; id: string };
+	project_id?: string;
 	cwd: string;
 	shell: string;
 	state: string;
@@ -268,6 +317,7 @@ export interface Session {
 // here is silently dropped, so they're omitted.
 export interface SpawnRequest {
 	target?: string;
+	project_id?: string;
 	cwd?: string;
 	shell?: string;
 	name?: string;
@@ -281,6 +331,7 @@ export interface Workspace {
 	layout: string;
 	last_open_session?: string;
 	updated_at: string;
+	project_id?: string;
 }
 
 // §05 needs-you row — sessions ordered waiting-first by the server.
@@ -486,6 +537,7 @@ export interface LaunchProfile {
 	id: number;
 	name: string;
 	tool: string;
+	project_id?: string;
 	argv: string[];
 	env: Record<string, string>;
 	cwd: string;
@@ -497,6 +549,7 @@ export interface LaunchProfile {
 export interface ProfileInput {
 	name: string;
 	tool?: string;
+	project_id?: string;
 	argv: string[];
 	env?: Record<string, string>;
 	cwd?: string;
@@ -507,6 +560,7 @@ export interface ProfileInput {
 
 export interface LaunchOpts {
 	resume?: boolean;
+	project_id?: string;
 	variant?: string;
 	name?: string;
 	cwd?: string;
@@ -671,6 +725,200 @@ export interface BuilderSurface {
 	tool: string;
 	entries: BuilderSurfaceEntry[];
 	partial: boolean;
+}
+
+// ---------- §16 Project OS ----------
+
+export interface Project {
+	id: string;
+	name: string;
+	purpose: string;
+	stage: string;
+	repo_state: string;
+	rigor: string;
+	corpus_dir: string;
+	instance: string;
+	root_path: string;
+	root_key: string;
+	stack: Record<string, string>;
+	agents: string[];
+	surfaces: string[];
+	bridges: string[];
+	evidence: string[];
+	open_questions: string[];
+	created_by: string;
+	created_at: string;
+	updated_at: string;
+	session_count?: number;
+	needs_you_count?: number;
+	active_scope_count?: number;
+	overlap_count?: number;
+	health_state?: string;
+	health_capped?: boolean;
+	health_high_count?: number;
+	health_medium_count?: number;
+	health_low_count?: number;
+	health_info_count?: number;
+	health_at?: string;
+}
+
+export interface ProjectListResult {
+	enabled: boolean;
+	projects: Project[];
+}
+
+export interface ProjectProfileInfo {
+	profile: string;
+	version: number;
+	description: string;
+	files: string[];
+	bridges: string[];
+}
+export interface ProjectProfilesResult {
+	enabled: boolean;
+	profiles: ProjectProfileInfo[];
+}
+
+export interface ProjectEvidenceFact {
+	code: string;
+	path?: string;
+	message: string;
+	evidence: string;
+}
+export interface ProjectInspection {
+	enabled?: boolean;
+	valid: boolean;
+	error?: string;
+	path: string;
+	root_key?: string;
+	exists: boolean;
+	is_dir: boolean;
+	requires_create: boolean;
+	git: boolean;
+	existing: Record<string, string>;
+	stack_evidence: ProjectEvidenceFact[];
+	agents: string[];
+	secret_file_count: number;
+	open_questions: string[];
+}
+
+export interface ProjectMetadata {
+	name: string;
+	purpose?: string;
+	stage?: string;
+	repo_state?: string;
+	rigor?: string;
+	corpus_dir?: string;
+	root_path: string;
+	stack?: Record<string, string>;
+	agents?: string[];
+	surfaces?: string[];
+	bridges?: string[];
+	evidence?: string[];
+	open_questions?: string[];
+}
+export interface ProjectCreateRequest extends ProjectMetadata {
+	create_directory?: boolean;
+	setup_workspace?: boolean;
+	setup_profiles?: boolean;
+}
+export interface ProjectCreateResult {
+	project: Project;
+	workspace_id?: number;
+	profiles_created: string[];
+	profiles_existing: string[];
+}
+
+export interface ProjectPlanRequest extends ProjectMetadata {
+	overrides?: Record<string, string>;
+}
+export interface ProjectOperation {
+	path: string;
+	action: string;
+	merge: string;
+	base_sha256?: string;
+	after_sha256?: string;
+	bytes: number;
+	diff?: string;
+	reason?: string;
+}
+export interface ProjectCorpusPlan {
+	plan_hash: string;
+	root_path: string;
+	profile: string;
+	operations: ProjectOperation[];
+	warnings: string[];
+}
+export interface ProjectApplyResult {
+	written: string[];
+	bytes: number;
+}
+
+export interface ProjectFinding {
+	code: string;
+	severity: string;
+	path: string;
+	message: string;
+	evidence: string;
+	repair: string;
+}
+export interface ProjectHealthRun {
+	id: string;
+	project_id: string;
+	trigger_kind: string;
+	state: string;
+	file_count: number;
+	byte_count: number;
+	capped: boolean;
+	findings: ProjectFinding[];
+	repair_prompt: string;
+	error?: string;
+	started_at: string;
+	finished_at: string;
+}
+export interface ProjectScope {
+	id: string;
+	project_id: string;
+	session_id: string;
+	task_ref: string;
+	scope_text: string;
+	paths: string[];
+	status: string;
+	declared_by: string;
+	created_at: string;
+	updated_at: string;
+	completed_at?: string;
+}
+export interface ProjectScopeInput {
+	session_id: string;
+	task_ref?: string;
+	scope_text?: string;
+	paths?: string[];
+}
+export interface ProjectOverlapWarning {
+	scope_a: string;
+	scope_b: string;
+	session_a: string;
+	session_b: string;
+	path_a: string;
+	path_b: string;
+}
+export interface ProjectSession {
+	id: string;
+	name: string;
+	state: string;
+	tool?: string;
+	cwd?: string;
+	created_at: string;
+}
+export interface ProjectDetail {
+	project: Project;
+	sessions: ProjectSession[];
+	workspaces: Workspace[];
+	launch_profiles: LaunchProfile[];
+	scopes: ProjectScope[];
+	health: ProjectHealthRun | null;
+	overlap_warnings: ProjectOverlapWarning[];
 }
 
 // §15 node projections — mirrors the server's catalogued list/detail shape.

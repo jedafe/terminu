@@ -22,6 +22,7 @@
 		wireEvents,
 		orderedSessions,
 		refreshAlerts,
+		refreshProjects,
 		grid,
 		onGrid,
 		assignCell,
@@ -413,6 +414,7 @@
 			await refreshSessions();
 			await refreshAgents();
 			await refreshAlerts();
+			await refreshProjects().catch(() => {});
 			try {
 				await restoreWorkspace();
 			} finally {
@@ -992,7 +994,7 @@
 			</div>
 			{#if $panels.right.open}
 				{#if $rightView === 'builder'}
-					<BuilderPanel sessionId={activeSessionId} onclose={closeRight} />
+					<BuilderPanel sessionId={activeSessionId} onclose={closeRight} oninserttext={insertSessionText} />
 				{:else}
 					<RightPanel sessionId={activeSessionId} onclose={closeRight} onsendinput={sendSessionInput} oninserttext={insertSessionText} />
 				{/if}
@@ -1190,8 +1192,8 @@
 	}
 	.phbtn {
 		flex: 0 0 auto;
-		width: 36px;
-		height: 36px;
+		width: 44px;
+		height: 44px;
 		display: flex;
 		align-items: center;
 		justify-content: center;

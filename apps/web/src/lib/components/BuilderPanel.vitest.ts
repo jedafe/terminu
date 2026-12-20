@@ -1,10 +1,11 @@
-import { fireEvent, render, screen } from '@testing-library/svelte';
+import { fireEvent, render, screen, waitFor } from '@testing-library/svelte';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import BuilderPanel from './BuilderPanel.svelte';
 import { me } from '../stores';
 import type { BuilderField, BuilderSchema, BuilderTemplate } from '../api';
 
 let fetchMock: ReturnType<typeof vi.fn>;
+let assemblyText = 'preview';
 
 function jsonResponse(data: unknown = {}) {
 	return {
@@ -64,10 +65,11 @@ const schema: BuilderSchema = {
 
 beforeEach(() => {
 	me.set(null);
+	assemblyText = 'preview';
 	fetchMock = vi.fn(async (input: RequestInfo | URL) => {
 		const path = String(input);
 		if (path.includes('/api/prompt-builder/schema')) return jsonResponse(schema);
-		if (path.includes('/api/prompt-builder/assemble')) return jsonResponse({ text: 'preview' });
+		if (path.includes('/api/prompt-builder/assemble')) return jsonResponse({ text: assemblyText });
 		if (path.includes('/api/prompt-builder/surface/')) {
 			return jsonResponse({
 				session_id: 's1',
@@ -123,6 +125,31 @@ describe('BuilderPanel pack visibility', () => {
 		expect(screen.queryByText(/available commands & connectors/)).toBeNull();
 		expect(screen.getByText('mcp server · user · local · stdio')).toBeTruthy();
 		expect(screen.getByText('/review')).toBeTruthy();
+	});
+
+
+	it('offers insert for an eligible single-line prompt without sending it', async () => {
+		me.set({ username: 'op', role: 'operator', insert_text: true });
+		const oninserttext = vi.fn(async () => ({ outcome: 'applied' as const, context: 'shell_line_editing' }));
+		render(BuilderPanel, { sessionId: 's1', onclose: vi.fn(), oninserttext });
+
+		const button = await screen.findByRole('button', { name: 'insert' });
+		await waitFor(() => expect((button as HTMLButtonElement).disabled).toBe(false));
+		await fireEvent.click(button);
+		await waitFor(() => expect(oninserttext).toHaveBeenCalledWith('s1', 'preview'));
+		await screen.findByText(/review there; nothing was sent/);
+	});
+
+	it('keeps multiline prompts copy-only instead of attempting control-byte insertion', async () => {
+		me.set({ username: 'op', role: 'operator', insert_text: true });
+		assemblyText = 'line one\nline two';
+		const oninserttext = vi.fn(async () => ({ outcome: 'applied' as const }));
+		render(BuilderPanel, { sessionId: 's1', onclose: vi.fn(), oninserttext });
+
+		const button = await screen.findByRole('button', { name: 'insert' });
+		await waitFor(() => expect(screen.getByText(/multiline prompts are copy-only/)).toBeTruthy());
+		expect((button as HTMLButtonElement).disabled).toBe(true);
+		expect(oninserttext).not.toHaveBeenCalled();
 	});
 
 });
