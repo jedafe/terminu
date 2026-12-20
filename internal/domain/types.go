@@ -72,11 +72,14 @@ type Session struct {
 	State       SessionState `json:"state"`
 	ExitCode    *int         `json:"exit_code,omitempty"`
 	WorkspaceID *int64       `json:"workspace_id,omitempty"`
-	Cols        int          `json:"cols"`
-	Rows        int          `json:"rows"`
-	CreatedAt   time.Time    `json:"created_at"`
-	DetachedAt  *time.Time   `json:"detached_at,omitempty"`
-	EndedAt     *time.Time   `json:"ended_at,omitempty"`
+	// ProjectID is §16 grouping metadata only: it never changes process
+	// ownership, spawn authorization, detection, or lifecycle semantics.
+	ProjectID  string     `json:"project_id,omitempty"`
+	Cols       int        `json:"cols"`
+	Rows       int        `json:"rows"`
+	CreatedAt  time.Time  `json:"created_at"`
+	DetachedAt *time.Time `json:"detached_at,omitempty"`
+	EndedAt    *time.Time `json:"ended_at,omitempty"`
 	// Tool is the agent binding recorded at spawn (launch profile) —
 	// empty for plain shell/command spawns; fg detection may still bind
 	// a curated adapter later, which also makes this an agent session.
@@ -104,6 +107,9 @@ type SpawnRequest struct {
 	Rows   int               `json:"rows"`
 	Argv   []string          `json:"argv,omitempty"`
 	Env    map[string]string `json:"env,omitempty"`
+	// ProjectID optionally associates the session with one registered
+	// Project OS row at spawn. It is grouping metadata, never authority.
+	ProjectID string `json:"project_id,omitempty"`
 	// Wrap, when set with Argv, execs the argv inside a login shell —
 	// [Wrap, "-lc", quoted argv] — so rc-file PATH/aliases resolve.
 	// Ignored without Argv (shell-only launches use Shell).
@@ -121,4 +127,5 @@ type Workspace struct {
 	Layout      string    `json:"layout"` // JSON: panes/tabs → session ids
 	LastSession string    `json:"last_open_session,omitempty"`
 	UpdatedAt   time.Time `json:"updated_at"`
+	ProjectID   string    `json:"project_id,omitempty"`
 }

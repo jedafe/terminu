@@ -1,0 +1,83 @@
+{
+  "profile": "lite",
+  "version": 1,
+  "description": "Small projects: entrypoint, roadmap, live context, work protocol, minimal metadata.",
+  "files": [
+    {
+      "path": "AGENTS.md",
+      "content": "# {{project_name}} \u2014 Agent Operating Rules\n\nThis file is the small always-on entrypoint. Detailed truth lives in the\nproject corpus and is loaded only for the task at hand.\n\n## Load order\n\n1. Read this file completely.\n2. Read `{{corpus_dir}}/ROADMAP.md`.\n3. Read the current roadmap item and every corpus section/catalog it names.\n4. Read `{{corpus_dir}}/context/current-phase.md` before starting or\n   reporting work.\n5. Read `{{corpus_dir}}/conventions/work-protocol.md` before editing.\n\nNever implement from memory or infer project truth merely to complete a\ntemplate. If a fact is unresolved, keep it as an open question and ask the\noperator.\n\n## Non-negotiable work protocol\n\n- Repository canon is the source of truth. Operational coordination rows,\n  chat messages, and agent recollection never override it.\n- One writer per artifact. Declare your intended files/scope before editing\n  when the operator uses the Project OS coordination surface.\n- Implement only against a roadmap task and its owning sections/catalogs.\n- Intentional divergence updates the relevant canon first or records an ADR;\n  code must never silently contradict the corpus.\n- Existing brownfield truth is preserved unless the operator explicitly\n  reviews and chooses replacement.\n- Completion claims require evidence: verification command, diff, commit,\n  or a precise explanation of what could not be verified.\n- Do not create orchestration behavior: no scheduler, lock manager, hidden\n  agent memory, autonomous continuation, or agent-to-agent control plane.\n\n## Project metadata\n\n- Purpose: {{purpose}}\n- Stage: {{stage}}\n- Repository state: {{repo_state}}\n- Corpus rigor: {{rigor}}\n- Corpus directory: `{{corpus_dir}}`\n- Project root: `{{root_path}}`\n\n## Operator-confirmed stack and commands\n\n{{stack_lines}}\n\n## Declared agent tools\n\n{{agent_lines}}\n\n## Declared surfaces\n\n{{surface_lines}}\n\n## Evidence recorded at bootstrap\n\n{{evidence_lines}}\n\n## Open questions\n\n{{open_question_lines}}\n",
+      "merge": "managed_block",
+      "required": true,
+      "when_surfaces": []
+    },
+    {
+      "path": "{{corpus_dir}}/project.yaml",
+      "content": "name: {{project_name}}\npurpose: {{purpose}}\nstage: {{stage}}\nrepo_state: {{repo_state}}\nrigor: {{rigor}}\ncorpus_dir: {{corpus_dir}}\nroot_path: {{root_path}}\nstack:\n{{stack_yaml}}\nagents:\n{{agent_yaml}}\nsurfaces:\n{{surface_yaml}}\nopen_questions:\n{{open_question_yaml}}\n",
+      "merge": "managed_block",
+      "required": true,
+      "when_surfaces": []
+    },
+    {
+      "path": "{{corpus_dir}}/ROADMAP.md",
+      "content": "# {{project_name}} Roadmap\n\nThis roadmap is canonical sequencing truth. Keep items small enough to\ncomplete with evidence. Checked items must carry verification evidence or a\nreference to the commit/report containing it.\n\n## Phase 01 \u2014 foundation\n\n- [ ] 01.01: Confirm repository purpose, ownership, and initial architecture\n      from evidence rather than assumption.\n- [ ] 01.02: Establish the first implementable vertical slice and its\n      verification command.\n- [ ] 01.03: Record unresolved decisions as ADRs or open questions before\n      building around them.\n\n## Phase 02 \u2014 first product slice\n\n- [ ] 02.01: Define the narrow user-visible outcome.\n- [ ] 02.02: Implement the outcome behind explicit verification.\n- [ ] 02.03: Review drift, update canon, and close the phase honestly.\n\n## Evidence recorded at bootstrap\n\n{{evidence_lines}}\n\n## Open questions\n\n{{open_question_lines}}\n",
+      "merge": "managed_block",
+      "required": true,
+      "when_surfaces": []
+    },
+    {
+      "path": "{{corpus_dir}}/context/current-phase.md",
+      "content": "# Current Phase\n\n**Active phase:** 01 \u2014 foundation\n**Active task:** 01.01\n**Last verified update:** initial Project OS bootstrap; verification evidence\nmust be recorded here when the first task closes.\n\n## Non-negotiable reminders\n\n- Repository canon wins over memory and operational coordination state.\n- Declare scope before editing when using Project OS coordination.\n- Do not mark work complete without evidence.\n\n## Open questions\n\n{{open_question_lines}}\n",
+      "merge": "managed_block",
+      "required": true,
+      "when_surfaces": []
+    },
+    {
+      "path": "{{corpus_dir}}/conventions/work-protocol.md",
+      "content": "# Multi-Agent Work Protocol\n\nThis protocol is human-assigned and informational. It coordinates work by\nmaking intent inspectable; it does not lock files or control agents.\n\n1. Pick one roadmap item. If the work is not on the roadmap, propose a canon\n   update before implementing it.\n2. Declare the task reference, owning sections/catalogs, and narrowest\n   project-relative path scope you expect to edit.\n3. Check active declarations for overlapping path prefixes. Overlap is a\n   signal to stop and coordinate with the operator, not permission to race.\n4. Load the master index, the task's owning sections, catalogs, and ADRs.\n   Durable spec truth wins over memory, live state, and convenience.\n5. Keep one writer per artifact. If two tasks genuinely need the same file,\n   serialize through the operator.\n6. Make the smallest coherent change. Update canon in the same commit when\n   behavior, routes, frames, environment variables, states, or schemas move.\n7. Verify with the narrowest meaningful test first, then the repository's\n   broader verification gates.\n8. Mark completion honestly: done means verified; blocked means blocked.\n   Record evidence in the roadmap/current-phase update.\n9. Complete or cancel the operational scope declaration. Completion is a\n   coordination fact, not proof of correctness.\n\n## Handoff minimum\n\nA task handoff must name the roadmap task, objective, owning canon, exact\npath scope, verification commands, completion-update requirements, and the\nno-orchestration boundary. It must not grant authority to rewrite unrelated\ntruth.\n",
+      "merge": "managed_block",
+      "required": true,
+      "when_surfaces": []
+    },
+    {
+      "path": "{{corpus_dir}}/adr/ADR-001-project-operating-system.md",
+      "content": "# ADR-001 \u2014 Project operating corpus\n\n**Status:** accepted\n**Date:** pending operator confirmation\n\n## Decision\n\n{{project_name}} keeps a committed project operating corpus in\n`{{corpus_dir}}`. The corpus is canonical project memory: roadmap,\nsections, ADRs, catalogs, live context, and changelog are loaded explicitly\ninstead of relying on agent recollection.\n\n## Boundaries\n\n- Operational coordination is informational and never overrides canon.\n- No scheduler, lock manager, hidden memory, or agent control plane is part\n  of this operating model.\n- Existing repository truth is preserved unless a human reviews replacement.\n- Unresolved facts remain open questions rather than invented completion.\n\n## Consequences\n\nAgents can share orientation without sharing hidden state. The corpus is\nonly useful if it stays small enough to load intentionally and honest enough\nto trust; update it when behavior or sequencing changes.\n",
+      "merge": "managed_block",
+      "required": true,
+      "when_surfaces": []
+    }
+  ],
+  "bridges": [
+    {
+      "path": "CLAUDE.md",
+      "content": "# Claude project bridge\n\nCanonical agent instructions live in [`AGENTS.md`](AGENTS.md). Read that\nfile first, then follow its load order into `{{corpus_dir}}`. This bridge is\na pointer only; do not treat it as a second copy of project truth.\n",
+      "merge": "managed_block",
+      "required": true,
+      "when_surfaces": [],
+      "id": "claude"
+    },
+    {
+      "path": ".devin/skills/project-os/SKILL.md",
+      "content": "---\nname: project-os\ndescription: Load {{project_name}} project operating canon before roadmap or repair work\n---\n\n# Project operating canon\n\nRead the repository-root `AGENTS.md` first. Then follow its load order into\n`{{corpus_dir}}`. Treat repository canon as the source of truth, preserve\nexisting brownfield content, and record unresolved facts as open questions\nrather than inventing completion.\n\nThis skill is a bridge only. Do not duplicate detailed corpus content here.\n",
+      "merge": "managed_block",
+      "required": true,
+      "when_surfaces": [],
+      "id": "devin"
+    },
+    {
+      "path": ".cursor/rules/project-os.mdc",
+      "content": "---\ndescription: Load the {{project_name}} operating corpus before project work\nglobs: []\nalwaysApply: false\n---\n\n# Project operating canon bridge\n\nRead the repository-root `AGENTS.md` first, then follow its load order into\n`{{corpus_dir}}`. Repository canon is the source of truth. This rule is a\npointer only; do not duplicate detailed corpus content here.\n",
+      "merge": "managed_block",
+      "required": true,
+      "when_surfaces": [],
+      "id": "cursor"
+    },
+    {
+      "path": ".opencode/skills/project-os/SKILL.md",
+      "content": "---\nname: project-os\ndescription: Load {{project_name}} project operating canon before roadmap or repair work\n---\n\n# Project operating canon\n\nRead the repository-root `AGENTS.md` first. Then follow its load order into\n`{{corpus_dir}}`. Treat repository canon as the source of truth, preserve\nexisting brownfield content, and record unresolved facts as open questions\nrather than inventing completion.\n\nThis skill is a bridge only. Do not duplicate detailed corpus content here.\n",
+      "merge": "managed_block",
+      "required": true,
+      "when_surfaces": [],
+      "id": "opencode"
+    }
+  ]
+}

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/jedafe/terminu/internal/broker"
@@ -37,10 +38,11 @@ type profileOut struct {
 	ResumeCmd []string          `json:"resume_cmd"`
 	Shell     string            `json:"shell"`
 	Variants  []profileVariant  `json:"variants"`
+	ProjectID string            `json:"project_id,omitempty"`
 }
 
 func rowToProfile(row gen.LaunchProfile) profileOut {
-	p := profileOut{ID: row.ID, Name: row.Name, Tool: row.Tool, Cwd: row.Cwd, Shell: row.Shell}
+	p := profileOut{ID: row.ID, Name: row.Name, Tool: row.Tool, Cwd: row.Cwd, Shell: row.Shell, ProjectID: row.ProjectID.String}
 	_ = json.Unmarshal([]byte(row.Argv), &p.Argv)
 	_ = json.Unmarshal([]byte(row.Env), &p.Env)
 	if row.ResumeCmd != "" {
@@ -190,11 +192,15 @@ func validateProfile(in profileIn) (name string, argv []string, envJSON, cwd, re
 }
 
 func (s *Server) createProfile(w http.ResponseWriter, r *http.Request) {
-	var in profileIn
-	if err := decodeControl(r, &in); err != nil {
+	var body struct {
+		profileIn
+		ProjectID json.RawMessage `json:"project_id"`
+	}
+	if err := decodeControl(r, &body); err != nil {
 		writeDecodeErr(w, err, "invalid JSON")
 		return
 	}
+	in := body.profileIn
 	name, argv, envJSON, cwd, resumeJSON, shell, variantsJSON, err := validateProfile(in)
 	if err != nil {
 		writeErr(w, 400, "bad_request", err.Error())
@@ -216,11 +222,50 @@ func (s *Server) createProfile(w http.ResponseWriter, r *http.Request) {
 	if argv == nil {
 		argv = []string{} // column stores a JSON array — never "null"
 	}
+	projectID := ""
+	if len(body.ProjectID) > 0 && string(body.ProjectID) != "null" {
+		var raw string
+		if err := json.Unmarshal(body.ProjectID, &raw); err != nil {
+			writeErr(w, 400, "bad_request", "project_id must be a string or null")
+			return
+		}
+		projectID, err = s.validateProjectAssociation(r.Context(), raw)
+		if writeProjectAssociationErr(w, err) {
+			return
+		}
+		if err != nil {
+			s.internalErr(w, err)
+			return
+		}
+	}
 	ab, _ := json.Marshal(argv)
-	row, err := s.q.CreateProfile(r.Context(), gen.CreateProfileParams{
-		Name: name, Tool: tool, Argv: string(ab), Env: envJSON,
-		Cwd: cwd, ResumeCmd: resumeJSON, Shell: shell, Variants: variantsJSON,
-	})
+	var row gen.LaunchProfile
+	create := func() error {
+		var cerr error
+		row, cerr = s.q.CreateProfile(r.Context(), gen.CreateProfileParams{
+			Name: name, Tool: tool, Argv: string(ab), Env: envJSON,
+			Cwd: cwd, ResumeCmd: resumeJSON, Shell: shell, Variants: variantsJSON,
+			ProjectID: sql.NullString{String: projectID, Valid: projectID != ""},
+		})
+		return cerr
+	}
+	if projectID != "" {
+		op := broker.Op{
+			Actor: principal(r), Action: "project.update", Target: "project:" + projectID,
+			Argv: []string{projectID, "launch_profile"}, Risk: broker.RiskControlled,
+		}
+		err = s.br.Execute(r.Context(), op, create)
+	} else {
+		err = create()
+	}
+	if broker.IsAuditError(err) {
+		writeAuditErr(w)
+		return
+	}
+	if errors.Is(err, broker.ErrRestricted) {
+		writeErr(w, 403, "action_restricted", "role may not modify project profile grouping")
+		return
+	}
 	if err != nil {
 		s.internalErr(w, err)
 		return
@@ -243,13 +288,38 @@ func (s *Server) patchProfile(w http.ResponseWriter, r *http.Request) {
 		s.internalErr(w, err)
 		return
 	}
-	var in profileIn
-	if err := decodeControl(r, &in); err != nil {
+	var body struct {
+		profileIn
+		ProjectID json.RawMessage `json:"project_id"`
+	}
+	if err := decodeControl(r, &body); err != nil {
 		writeDecodeErr(w, err, "invalid JSON")
 		return
 	}
+	in := body.profileIn
 	// PATCH merges: fields the client didn't send keep their value.
 	out := rowToProfile(cur)
+	projectID := cur.ProjectID
+	if len(body.ProjectID) > 0 {
+		if string(body.ProjectID) == "null" {
+			projectID = sql.NullString{}
+		} else {
+			var raw string
+			if err := json.Unmarshal(body.ProjectID, &raw); err != nil {
+				writeErr(w, 400, "bad_request", "project_id must be a string or null")
+				return
+			}
+			validated, verr := s.validateProjectAssociation(r.Context(), raw)
+			if writeProjectAssociationErr(w, verr) {
+				return
+			}
+			if verr != nil {
+				s.internalErr(w, verr)
+				return
+			}
+			projectID = sql.NullString{String: validated, Valid: validated != ""}
+		}
+	}
 	// What the pre-patch argv auto-derived — a stored tool still equal
 	// to it was never customized, so it follows the new argv below.
 	oldDerived := toolOf(out)
@@ -297,10 +367,31 @@ func (s *Server) patchProfile(w http.ResponseWriter, r *http.Request) {
 	if in.Tool == nil && (out.Tool == "" || (oldDerived != "" && out.Tool == oldDerived)) {
 		out.Tool = toolOf(out)
 	}
-	if err := s.q.UpdateProfile(r.Context(), gen.UpdateProfileParams{
-		Name: name, Tool: out.Tool, Argv: string(ab), Env: envJSON,
-		Cwd: cwd, ResumeCmd: resumeJSON, Shell: shell, Variants: variantsJSON, ID: id,
-	}); err != nil {
+	update := func() error {
+		return s.q.UpdateProfile(r.Context(), gen.UpdateProfileParams{
+			Name: name, Tool: out.Tool, Argv: string(ab), Env: envJSON,
+			Cwd: cwd, ResumeCmd: resumeJSON, Shell: shell, Variants: variantsJSON,
+			ProjectID: projectID, ID: id,
+		})
+	}
+	if len(body.ProjectID) > 0 {
+		op := broker.Op{
+			Actor: principal(r), Action: "project.update", Target: "project_profile:" + strconv.FormatInt(id, 10),
+			Argv: []string{strconv.FormatInt(id, 10), projectID.String}, Risk: broker.RiskControlled,
+		}
+		err = s.br.Execute(r.Context(), op, update)
+	} else {
+		err = update()
+	}
+	if broker.IsAuditError(err) {
+		writeAuditErr(w)
+		return
+	}
+	if errors.Is(err, broker.ErrRestricted) {
+		writeErr(w, 403, "action_restricted", "role may not modify project profile grouping")
+		return
+	}
+	if err != nil {
 		s.internalErr(w, err)
 		return
 	}
@@ -364,6 +455,7 @@ func (s *Server) launchProfile(w http.ResponseWriter, r *http.Request) {
 		Cols      int    `json:"cols"`
 		Rows      int    `json:"rows"`
 		Target    string `json:"target"`
+		ProjectID string `json:"project_id"`
 	}
 	if err := decodeControl(r, &body); err != nil {
 		writeDecodeErr(w, err, "invalid JSON")
@@ -409,9 +501,27 @@ func (s *Server) launchProfile(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 403, "action_restricted", "role may not launch agents")
 		return
 	}
+	projectID := ""
+	if s.projectsEnabled() {
+		// Stored defaults are inert while the feature gate is off; launching
+		// must not create fresh hidden grouping on a deployment where Project
+		// OS is absent.
+		projectID = prof.ProjectID
+	}
+	if strings.TrimSpace(body.ProjectID) != "" {
+		var verr error
+		projectID, verr = s.validateProjectAssociation(r.Context(), body.ProjectID)
+		if writeProjectAssociationErr(w, verr) {
+			return
+		}
+		if verr != nil {
+			s.internalErr(w, verr)
+			return
+		}
+	}
 	req := domain.SpawnRequest{
 		Name: name, Cwd: cwd, Env: prof.Env, Target: target,
-		Cols: body.Cols, Rows: body.Rows,
+		Cols: body.Cols, Rows: body.Rows, ProjectID: projectID,
 		Tool: prof.Tool, // §05: profile binding arms detection from first byte
 	}
 	if len(argv) > 0 {

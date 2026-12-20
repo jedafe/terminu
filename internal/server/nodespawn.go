@@ -54,6 +54,15 @@ func (s *Server) spawnNodeSession(w http.ResponseWriter, r *http.Request, req do
 		s.writeSpawnError(w, err)
 		return
 	}
+	projectID, err := s.validateProjectAssociation(r.Context(), req.ProjectID)
+	if writeProjectAssociationErr(w, err) {
+		return
+	}
+	if err != nil {
+		s.internalErr(w, err)
+		return
+	}
+	req.ProjectID = projectID
 
 	// Node-side meanings rule (§15): empty shell/cwd stay empty — the
 	// node resolves its own defaults; central never substitutes local
@@ -89,6 +98,7 @@ func (s *Server) spawnNodeSession(w http.ResponseWriter, r *http.Request, req do
 		Cols:   cols, Rows: rows,
 		Tool:      req.Tool,
 		Argv:      argv,
+		ProjectID: req.ProjectID,
 		CreatedAt: time.Now().UTC(),
 	}
 

@@ -141,22 +141,26 @@ func run() error {
 	srv.SetSSH(sshMgr)
 	srv.SetSecrets(secretStore)
 
+	// §07/§16 share exactly one confined local-provider construction. Project
+	// OS may use the declared roots even when the file-manager UI is off;
+	// neither feature widens the filesystem boundary to undeclared paths.
+	var localProv *files.Local
+	if (cfg.FilesEnabled || cfg.ProjectsEnabled) && strings.TrimSpace(cfg.FileLocalRoots) != "" {
+		roots, err := files.ParseLocalRoots(cfg.FileLocalRoots)
+		if err != nil {
+			return fmt.Errorf("file local roots: %w", err)
+		}
+		localProv, err = files.NewLocal(roots)
+		if err != nil {
+			return fmt.Errorf("file local provider: %w", err)
+		}
+	}
+
 	// §07 file manager — default-off master switch. Providers build only
 	// when their configuration exists; the engine wires regardless of
 	// which instances exist because transfers key to instance ids, not
 	// provider kinds.
 	if cfg.FilesEnabled {
-		var localProv *files.Local
-		if strings.TrimSpace(cfg.FileLocalRoots) != "" {
-			roots, err := files.ParseLocalRoots(cfg.FileLocalRoots)
-			if err != nil {
-				return fmt.Errorf("file local roots: %w", err)
-			}
-			localProv, err = files.NewLocal(roots)
-			if err != nil {
-				return fmt.Errorf("file local provider: %w", err)
-			}
-		}
 		var s3Prov *files.S3
 		if strings.TrimSpace(cfg.FileS3Endpoint) != "" {
 			var err error
@@ -170,6 +174,13 @@ func run() error {
 		if err := srv.EnableFileEngine(bus, cfg.FileTransferChunkKB, cfg.FileTransferMaxInFlight, cfg.FileTransferStagedMaxMB); err != nil {
 			return fmt.Errorf("file engine: %w", err)
 		}
+	}
+
+	// §16 Project OS — same local confinement, narrower write semantics. A
+	// nil provider is honest empty-registry operation rather than failure.
+	if cfg.ProjectsEnabled {
+		srv.SetProjects(localProv, cfg.ProjectScanMaxFiles, cfg.ProjectScanMaxFileKB,
+			cfg.ProjectScanMaxTotalKB, cfg.ProjectCorpusFileMaxKB)
 	}
 
 	// §15: the central node-control plane — machine channels, enrollment,

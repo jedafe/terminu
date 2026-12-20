@@ -74,6 +74,13 @@ type Event struct {
 	Direction  string `json:"direction,omitempty"`
 	Done       int64  `json:"done,omitempty"`
 	Total      *int64 `json:"total,omitempty"`
+
+	// project.scope / project.health frames (catalog): lossy Project OS
+	// hints only. Clients refetch REST truth; neither frame carries corpus
+	// content or enforcement meaning.
+	ProjectID string `json:"project_id,omitempty"`
+	ScopeID   string `json:"scope_id,omitempty"`
+	RunID     string `json:"run_id,omitempty"`
 }
 
 // EventBus fans events to every subscriber — read-only broadcast socket.

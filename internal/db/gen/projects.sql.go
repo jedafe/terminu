@@ -49,27 +49,29 @@ const createProject = `-- name: CreateProject :one
 INSERT INTO projects (
     id, name, purpose, stage, repo_state, rigor, corpus_dir, instance,
     root_path, root_key, stack_json, agents_json, surfaces_json, bridges_json,
-    created_by
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-RETURNING id, name, purpose, stage, repo_state, rigor, corpus_dir, instance, root_path, root_key, stack_json, agents_json, surfaces_json, bridges_json, created_by, created_at, updated_at
+    evidence_json, open_questions_json, created_by
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+RETURNING id, name, purpose, stage, repo_state, rigor, corpus_dir, instance, root_path, root_key, stack_json, agents_json, surfaces_json, bridges_json, created_by, created_at, updated_at, evidence_json, open_questions_json
 `
 
 type CreateProjectParams struct {
-	ID           string `json:"id"`
-	Name         string `json:"name"`
-	Purpose      string `json:"purpose"`
-	Stage        string `json:"stage"`
-	RepoState    string `json:"repo_state"`
-	Rigor        string `json:"rigor"`
-	CorpusDir    string `json:"corpus_dir"`
-	Instance     string `json:"instance"`
-	RootPath     string `json:"root_path"`
-	RootKey      string `json:"root_key"`
-	StackJson    string `json:"stack_json"`
-	AgentsJson   string `json:"agents_json"`
-	SurfacesJson string `json:"surfaces_json"`
-	BridgesJson  string `json:"bridges_json"`
-	CreatedBy    string `json:"created_by"`
+	ID                string `json:"id"`
+	Name              string `json:"name"`
+	Purpose           string `json:"purpose"`
+	Stage             string `json:"stage"`
+	RepoState         string `json:"repo_state"`
+	Rigor             string `json:"rigor"`
+	CorpusDir         string `json:"corpus_dir"`
+	Instance          string `json:"instance"`
+	RootPath          string `json:"root_path"`
+	RootKey           string `json:"root_key"`
+	StackJson         string `json:"stack_json"`
+	AgentsJson        string `json:"agents_json"`
+	SurfacesJson      string `json:"surfaces_json"`
+	BridgesJson       string `json:"bridges_json"`
+	EvidenceJson      string `json:"evidence_json"`
+	OpenQuestionsJson string `json:"open_questions_json"`
+	CreatedBy         string `json:"created_by"`
 }
 
 // Ref: .teos/sections/16-project-os.md
@@ -89,6 +91,8 @@ func (q *Queries) CreateProject(ctx context.Context, arg CreateProjectParams) (P
 		arg.AgentsJson,
 		arg.SurfacesJson,
 		arg.BridgesJson,
+		arg.EvidenceJson,
+		arg.OpenQuestionsJson,
 		arg.CreatedBy,
 	)
 	var i Project
@@ -110,6 +114,8 @@ func (q *Queries) CreateProject(ctx context.Context, arg CreateProjectParams) (P
 		&i.CreatedBy,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.EvidenceJson,
+		&i.OpenQuestionsJson,
 	)
 	return i, err
 }
@@ -346,7 +352,7 @@ func (q *Queries) GetProfileByProjectTool(ctx context.Context, arg GetProfileByP
 }
 
 const getProject = `-- name: GetProject :one
-SELECT id, name, purpose, stage, repo_state, rigor, corpus_dir, instance, root_path, root_key, stack_json, agents_json, surfaces_json, bridges_json, created_by, created_at, updated_at FROM projects WHERE id = ?
+SELECT id, name, purpose, stage, repo_state, rigor, corpus_dir, instance, root_path, root_key, stack_json, agents_json, surfaces_json, bridges_json, created_by, created_at, updated_at, evidence_json, open_questions_json FROM projects WHERE id = ?
 `
 
 func (q *Queries) GetProject(ctx context.Context, id string) (Project, error) {
@@ -370,6 +376,8 @@ func (q *Queries) GetProject(ctx context.Context, id string) (Project, error) {
 		&i.CreatedBy,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.EvidenceJson,
+		&i.OpenQuestionsJson,
 	)
 	return i, err
 }
@@ -574,7 +582,7 @@ func (q *Queries) ListProjectScopes(ctx context.Context, projectID string) ([]Pr
 }
 
 const listProjects = `-- name: ListProjects :many
-SELECT id, name, purpose, stage, repo_state, rigor, corpus_dir, instance, root_path, root_key, stack_json, agents_json, surfaces_json, bridges_json, created_by, created_at, updated_at FROM projects ORDER BY updated_at DESC, name
+SELECT id, name, purpose, stage, repo_state, rigor, corpus_dir, instance, root_path, root_key, stack_json, agents_json, surfaces_json, bridges_json, created_by, created_at, updated_at, evidence_json, open_questions_json FROM projects ORDER BY updated_at DESC, name
 `
 
 func (q *Queries) ListProjects(ctx context.Context) ([]Project, error) {
@@ -604,6 +612,8 @@ func (q *Queries) ListProjects(ctx context.Context) ([]Project, error) {
 			&i.CreatedBy,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+			&i.EvidenceJson,
+			&i.OpenQuestionsJson,
 		); err != nil {
 			return nil, err
 		}
@@ -720,22 +730,25 @@ const updateProjectMetadata = `-- name: UpdateProjectMetadata :one
 UPDATE projects SET
     name = ?, purpose = ?, stage = ?, repo_state = ?, rigor = ?,
     stack_json = ?, agents_json = ?, surfaces_json = ?, bridges_json = ?,
+    evidence_json = ?, open_questions_json = ?,
     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
 WHERE id = ?
-RETURNING id, name, purpose, stage, repo_state, rigor, corpus_dir, instance, root_path, root_key, stack_json, agents_json, surfaces_json, bridges_json, created_by, created_at, updated_at
+RETURNING id, name, purpose, stage, repo_state, rigor, corpus_dir, instance, root_path, root_key, stack_json, agents_json, surfaces_json, bridges_json, created_by, created_at, updated_at, evidence_json, open_questions_json
 `
 
 type UpdateProjectMetadataParams struct {
-	Name         string `json:"name"`
-	Purpose      string `json:"purpose"`
-	Stage        string `json:"stage"`
-	RepoState    string `json:"repo_state"`
-	Rigor        string `json:"rigor"`
-	StackJson    string `json:"stack_json"`
-	AgentsJson   string `json:"agents_json"`
-	SurfacesJson string `json:"surfaces_json"`
-	BridgesJson  string `json:"bridges_json"`
-	ID           string `json:"id"`
+	Name              string `json:"name"`
+	Purpose           string `json:"purpose"`
+	Stage             string `json:"stage"`
+	RepoState         string `json:"repo_state"`
+	Rigor             string `json:"rigor"`
+	StackJson         string `json:"stack_json"`
+	AgentsJson        string `json:"agents_json"`
+	SurfacesJson      string `json:"surfaces_json"`
+	BridgesJson       string `json:"bridges_json"`
+	EvidenceJson      string `json:"evidence_json"`
+	OpenQuestionsJson string `json:"open_questions_json"`
+	ID                string `json:"id"`
 }
 
 func (q *Queries) UpdateProjectMetadata(ctx context.Context, arg UpdateProjectMetadataParams) (Project, error) {
@@ -749,6 +762,8 @@ func (q *Queries) UpdateProjectMetadata(ctx context.Context, arg UpdateProjectMe
 		arg.AgentsJson,
 		arg.SurfacesJson,
 		arg.BridgesJson,
+		arg.EvidenceJson,
+		arg.OpenQuestionsJson,
 		arg.ID,
 	)
 	var i Project
@@ -770,6 +785,8 @@ func (q *Queries) UpdateProjectMetadata(ctx context.Context, arg UpdateProjectMe
 		&i.CreatedBy,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.EvidenceJson,
+		&i.OpenQuestionsJson,
 	)
 	return i, err
 }

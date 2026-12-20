@@ -325,6 +325,21 @@ func (p *Local) resolve(path string, followTerminal bool) (confinedPath, error) 
 	return cp, nil
 }
 
+// HostPath resolves an instance path to the evaluated host-absolute path
+// the confined chain currently names. Project OS uses this only internally
+// when materializing local launch profiles; filesystem reads/writes still
+// go through provider operations, never through the returned path.
+func (p *Local) HostPath(path string) (string, error) {
+	cp, err := p.resolve(path, true)
+	if err != nil {
+		return "", err
+	}
+	if cp.evalRel == "." {
+		return cp.root, nil
+	}
+	return filepath.Join(cp.root, cp.evalRel), nil
+}
+
 // TransferPath is the confined operation spelling: local resolution
 // itself validates and acts on the cleaned form, so transfer rows carry
 // that same form. Unlike remote posix, no semantic information is lost —

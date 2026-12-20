@@ -60,6 +60,10 @@ type Server struct {
 	// feature and routes answer honest not-found.
 	files *fileSurface
 
+	// projects is the §16 surface — wired by SetProjects. It shares the
+	// confined local provider rather than opening project roots directly.
+	projects *projectSurface
+
 	// authzCadence overrides the websocket re-resolution cadence in tests;
 	// zero uses the catalogued wsAuthzCadence constant.
 	authzCadence time.Duration
@@ -428,6 +432,23 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("DELETE /api/ssh/trust/{hostPort}", s.requireAuth(s.revokeSSHTrust))
 	// §07 file manager — the routes exist unconditionally but answer
 	// honest not-found while the master switch is off.
+	s.mux.HandleFunc("GET /api/projects", s.requireAuth(s.listProjects))
+	s.mux.HandleFunc("POST /api/projects", s.requireAuth(s.createProject))
+	s.mux.HandleFunc("GET /api/projects/profiles", s.requireAuth(s.listProjectProfiles))
+	s.mux.HandleFunc("POST /api/projects/inspect", s.requireAuth(s.inspectProject))
+	s.mux.HandleFunc("POST /api/projects/plan", s.requireAuth(s.planProject))
+	s.mux.HandleFunc("GET /api/projects/{id}", s.requireAuth(s.projectDetail))
+	s.mux.HandleFunc("PATCH /api/projects/{id}", s.requireAuth(s.patchProject))
+	s.mux.HandleFunc("DELETE /api/projects/{id}", s.requireAuth(s.deleteProject))
+	s.mux.HandleFunc("POST /api/projects/{id}/corpus/plan", s.requireAuth(s.planProjectCorpus))
+	s.mux.HandleFunc("POST /api/projects/{id}/corpus/write", s.requireAuth(s.writeProjectCorpus))
+	s.mux.HandleFunc("GET /api/projects/{id}/health", s.requireAuth(s.projectHealth))
+	s.mux.HandleFunc("POST /api/projects/{id}/scan", s.requireAuth(s.scanProject))
+	s.mux.HandleFunc("GET /api/projects/{id}/scopes", s.requireAuth(s.listProjectScopes))
+	s.mux.HandleFunc("POST /api/projects/{id}/scopes", s.requireAuth(s.createProjectScope))
+	s.mux.HandleFunc("PATCH /api/projects/{id}/scopes/{scope_id}", s.requireAuth(s.patchProjectScope))
+	s.mux.HandleFunc("DELETE /api/projects/{id}/scopes/{scope_id}", s.requireAuth(s.deleteProjectScope))
+
 	s.mux.HandleFunc("GET /api/files/instances", s.requireAuth(s.listFileInstances))
 	s.mux.HandleFunc("GET /api/files/bookmarks", s.requireAuth(s.listFileBookmarks))
 	s.mux.HandleFunc("POST /api/files/bookmarks", s.requireAuth(s.createFileBookmark))
@@ -648,6 +669,9 @@ func (s *Server) me(w http.ResponseWriter, r *http.Request) {
 		// §07 — same bootstrapping disclosure: the file manager is
 		// default-off and the client never renders the affordance blind.
 		"files_enabled": s.files != nil && s.files.engine != nil,
+		// §16 — Project OS is default-off and local-root dependent; the
+		// shell uses this bootstrapping bit rather than probing mutations.
+		"projects_enabled": s.projectsEnabled(),
 		// The chunk cap is the upload protocol's client-visible half:
 		// hardcoding it client-side would silently break uploads the
 		// moment an operator tunes TU_FILE_TRANSFER_CHUNK_KB — the
@@ -750,6 +774,15 @@ func (s *Server) spawnSession(w http.ResponseWriter, r *http.Request) {
 		s.writeSpawnError(w, err)
 		return
 	}
+	projectID, err := s.validateProjectAssociation(r.Context(), req.ProjectID)
+	if writeProjectAssociationErr(w, err) {
+		return
+	}
+	if err != nil {
+		s.internalErr(w, err)
+		return
+	}
+	req.ProjectID = projectID
 	plan, err := s.mgr.PlanSpawn(req)
 	if err != nil {
 		s.writeSpawnError(w, err)
@@ -859,7 +892,8 @@ func (s *Server) agentPrompt(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) patchSession(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Name *string `json:"name"`
+		Name      *string         `json:"name"`
+		ProjectID json.RawMessage `json:"project_id"`
 	}
 	if err := decodeControl(r, &body); err != nil {
 		writeDecodeErr(w, err, "invalid JSON")
@@ -870,7 +904,55 @@ func (s *Server) patchSession(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "session_not_found", "no such session")
 		return
 	}
-	if body.Name != nil {
+	projectTouched := len(body.ProjectID) > 0
+	projectID := ""
+	if projectTouched && string(body.ProjectID) != "null" {
+		var raw string
+		if err := json.Unmarshal(body.ProjectID, &raw); err != nil {
+			writeErr(w, 400, "bad_request", "project_id must be a string or null")
+			return
+		}
+		var err error
+		projectID, err = s.validateProjectAssociation(r.Context(), raw)
+		if writeProjectAssociationErr(w, err) {
+			return
+		}
+		if err != nil {
+			s.internalErr(w, err)
+			return
+		}
+	}
+	if projectTouched {
+		// Association is §16 operational metadata. The broker row proves the
+		// grouping mutation even though it carries no process authority.
+		op := broker.Op{
+			Actor: principal(r), Action: "project.update", Target: "session:" + id,
+			Argv: []string{id, projectID}, Risk: broker.RiskControlled,
+		}
+		err := s.br.Execute(r.Context(), op, func() error {
+			if body.Name != nil {
+				if err := s.mgr.Rename(r.Context(), id, *body.Name); err != nil {
+					return err
+				}
+			}
+			return s.q.UpdateSessionProject(r.Context(), gen.UpdateSessionProjectParams{
+				ProjectID: sql.NullString{String: projectID, Valid: projectID != ""}, ID: id,
+			})
+		})
+		if broker.IsAuditError(err) {
+			writeAuditErr(w)
+			return
+		}
+		if errors.Is(err, broker.ErrRestricted) {
+			writeErr(w, 403, "action_restricted", "role may not modify session project grouping")
+			return
+		}
+		if err != nil {
+			s.internalErr(w, err)
+			return
+		}
+		s.bus.Pub(session.Event{Type: "session.changed", SessionID: id})
+	} else if body.Name != nil {
 		if err := s.mgr.Rename(r.Context(), id, *body.Name); err != nil {
 			s.internalErr(w, err)
 			return
@@ -1185,7 +1267,7 @@ func (s *Server) listWorkspaces(w http.ResponseWriter, r *http.Request) {
 	for _, x := range rows {
 		out = append(out, domain.Workspace{
 			ID: x.ID, Name: x.Name, Layout: x.Layout,
-			LastSession: x.LastOpenSession.String, UpdatedAt: parseT(x.UpdatedAt),
+			LastSession: x.LastOpenSession.String, UpdatedAt: parseT(x.UpdatedAt), ProjectID: x.ProjectID.String,
 		})
 	}
 	writeJSON(w, 200, out)
@@ -1193,9 +1275,10 @@ func (s *Server) listWorkspaces(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) putWorkspace(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Name        string `json:"name"`
-		Layout      string `json:"layout"`
-		LastSession string `json:"last_open_session"`
+		Name        string          `json:"name"`
+		Layout      string          `json:"layout"`
+		LastSession string          `json:"last_open_session"`
+		ProjectID   json.RawMessage `json:"project_id"`
 	}
 	if err := decodeControl(r, &body); err != nil {
 		writeDecodeErr(w, err, "invalid JSON")
@@ -1214,10 +1297,65 @@ func (s *Server) putWorkspace(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "bad_request", "layout must be JSON")
 		return
 	}
-	if err := s.q.UpsertWorkspace(r.Context(), gen.UpsertWorkspaceParams{
-		ID: id, Name: body.Name, Layout: body.Layout,
-		LastOpenSession: nullString(body.LastSession),
-	}); err != nil {
+	var existing gen.Workspace
+	exists := false
+	if row, err := s.q.GetWorkspace(r.Context(), id); err == nil {
+		existing, exists = row, true
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		s.internalErr(w, err)
+		return
+	}
+	projectID := ""
+	if exists {
+		projectID = existing.ProjectID.String
+	}
+	projectTouched := len(body.ProjectID) > 0
+	if projectTouched {
+		if string(body.ProjectID) == "null" {
+			projectID = ""
+		} else {
+			var raw string
+			if err := json.Unmarshal(body.ProjectID, &raw); err != nil {
+				writeErr(w, 400, "bad_request", "project_id must be a string or null")
+				return
+			}
+			var verr error
+			projectID, verr = s.validateProjectAssociation(r.Context(), raw)
+			if writeProjectAssociationErr(w, verr) {
+				return
+			}
+			if verr != nil {
+				s.internalErr(w, verr)
+				return
+			}
+		}
+	}
+	upsert := func() error {
+		return s.q.UpsertWorkspace(r.Context(), gen.UpsertWorkspaceParams{
+			ID: id, Name: body.Name, Layout: body.Layout,
+			LastOpenSession: nullString(body.LastSession),
+			ProjectID:       sql.NullString{String: projectID, Valid: projectID != ""},
+		})
+	}
+	associationMutation := projectTouched && (!exists || existing.ProjectID.Valid != (projectID != "") || existing.ProjectID.String != projectID)
+	if associationMutation {
+		op := broker.Op{
+			Actor: principal(r), Action: "project.update", Target: "workspace:" + strconv.FormatInt(id, 10),
+			Argv: []string{strconv.FormatInt(id, 10), projectID}, Risk: broker.RiskControlled,
+		}
+		err = s.br.Execute(r.Context(), op, upsert)
+	} else {
+		err = upsert()
+	}
+	if broker.IsAuditError(err) {
+		writeAuditErr(w)
+		return
+	}
+	if errors.Is(err, broker.ErrRestricted) {
+		writeErr(w, 403, "action_restricted", "role may not modify workspace project grouping")
+		return
+	}
+	if err != nil {
 		if strings.Contains(err.Error(), "UNIQUE") {
 			writeErr(w, 400, "bad_request", "workspace name already exists")
 			return

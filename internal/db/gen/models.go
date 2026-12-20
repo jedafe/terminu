@@ -233,23 +233,25 @@ type NodeOp struct {
 }
 
 type Project struct {
-	ID           string `json:"id"`
-	Name         string `json:"name"`
-	Purpose      string `json:"purpose"`
-	Stage        string `json:"stage"`
-	RepoState    string `json:"repo_state"`
-	Rigor        string `json:"rigor"`
-	CorpusDir    string `json:"corpus_dir"`
-	Instance     string `json:"instance"`
-	RootPath     string `json:"root_path"`
-	RootKey      string `json:"root_key"`
-	StackJson    string `json:"stack_json"`
-	AgentsJson   string `json:"agents_json"`
-	SurfacesJson string `json:"surfaces_json"`
-	BridgesJson  string `json:"bridges_json"`
-	CreatedBy    string `json:"created_by"`
-	CreatedAt    string `json:"created_at"`
-	UpdatedAt    string `json:"updated_at"`
+	ID                string `json:"id"`
+	Name              string `json:"name"`
+	Purpose           string `json:"purpose"`
+	Stage             string `json:"stage"`
+	RepoState         string `json:"repo_state"`
+	Rigor             string `json:"rigor"`
+	CorpusDir         string `json:"corpus_dir"`
+	Instance          string `json:"instance"`
+	RootPath          string `json:"root_path"`
+	RootKey           string `json:"root_key"`
+	StackJson         string `json:"stack_json"`
+	AgentsJson        string `json:"agents_json"`
+	SurfacesJson      string `json:"surfaces_json"`
+	BridgesJson       string `json:"bridges_json"`
+	CreatedBy         string `json:"created_by"`
+	CreatedAt         string `json:"created_at"`
+	UpdatedAt         string `json:"updated_at"`
+	EvidenceJson      string `json:"evidence_json"`
+	OpenQuestionsJson string `json:"open_questions_json"`
 }
 
 type ProjectHealthRun struct {

@@ -4,8 +4,8 @@
 INSERT INTO projects (
     id, name, purpose, stage, repo_state, rigor, corpus_dir, instance,
     root_path, root_key, stack_json, agents_json, surfaces_json, bridges_json,
-    created_by
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    evidence_json, open_questions_json, created_by
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 RETURNING *;
 
 -- name: GetProject :one
@@ -21,6 +21,7 @@ SELECT * FROM projects ORDER BY updated_at DESC, name;
 UPDATE projects SET
     name = ?, purpose = ?, stage = ?, repo_state = ?, rigor = ?,
     stack_json = ?, agents_json = ?, surfaces_json = ?, bridges_json = ?,
+    evidence_json = ?, open_questions_json = ?,
     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
 WHERE id = ?
 RETURNING *;

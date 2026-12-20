@@ -44,6 +44,11 @@ type Config struct {
 	AgentsCatalog               string
 	PromptBuilderEnabled        bool
 	PromptBuilderMCPConfigMaxKB int
+	ProjectsEnabled             bool
+	ProjectScanMaxFiles         int
+	ProjectScanMaxFileKB        int
+	ProjectScanMaxTotalKB       int
+	ProjectCorpusFileMaxKB      int
 	DockerSocket                string
 	SFTPEnabled                 bool
 	SFTPPort                    int
@@ -226,6 +231,11 @@ func Load() (*Config, error) {
 		WSMaxFrameKB:                64,
 		WSCompression:               "message",
 		PromptBuilderMCPConfigMaxKB: 256,
+		ProjectsEnabled:             false,
+		ProjectScanMaxFiles:         2000,
+		ProjectScanMaxFileKB:        256,
+		ProjectScanMaxTotalKB:       8192,
+		ProjectCorpusFileMaxKB:      256,
 		SSHConnectTimeoutSec:        10,
 		SSHKeepaliveSec:             30,
 		SSHPSIntervalSec:            5,
@@ -298,6 +308,11 @@ func Load() (*Config, error) {
 	c.AgentsCatalog = getenv("TU_AGENTS_CATALOG", c.AgentsCatalog)
 	c.PromptBuilderEnabled = getbool("TU_PROMPT_BUILDER_ENABLED", c.PromptBuilderEnabled)
 	c.PromptBuilderMCPConfigMaxKB = getint("TU_PROMPT_BUILDER_MCP_CONFIG_MAX_KB", c.PromptBuilderMCPConfigMaxKB)
+	c.ProjectsEnabled = getbool("TU_PROJECTS_ENABLED", c.ProjectsEnabled)
+	c.ProjectScanMaxFiles = getint("TU_PROJECT_SCAN_MAX_FILES", c.ProjectScanMaxFiles)
+	c.ProjectScanMaxFileKB = getint("TU_PROJECT_SCAN_MAX_FILE_KB", c.ProjectScanMaxFileKB)
+	c.ProjectScanMaxTotalKB = getint("TU_PROJECT_SCAN_MAX_TOTAL_KB", c.ProjectScanMaxTotalKB)
+	c.ProjectCorpusFileMaxKB = getint("TU_PROJECT_CORPUS_FILE_MAX_KB", c.ProjectCorpusFileMaxKB)
 	c.DockerSocket = getenv("TU_DOCKER_SOCKET", c.DockerSocket)
 	c.SFTPEnabled = getbool("TU_SFTP_ENABLED", c.SFTPEnabled)
 	c.SFTPPort = getint("TU_SFTP_PORT", c.SFTPPort)
@@ -398,6 +413,9 @@ func Load() (*Config, error) {
 	}
 	if c.PromptBuilderMCPConfigMaxKB < 1 {
 		return nil, fmt.Errorf("TU_PROMPT_BUILDER_MCP_CONFIG_MAX_KB must be positive, got %d", c.PromptBuilderMCPConfigMaxKB)
+	}
+	if c.ProjectScanMaxFiles < 1 || c.ProjectScanMaxFileKB < 1 || c.ProjectScanMaxTotalKB < 1 || c.ProjectCorpusFileMaxKB < 1 {
+		return nil, fmt.Errorf("TU_PROJECT_* scan/corpus limits must be positive")
 	}
 	if c.SSHConnectTimeoutSec < 1 {
 		return nil, fmt.Errorf("TU_SSH_CONNECT_TIMEOUT_S must be positive, got %d", c.SSHConnectTimeoutSec)
@@ -531,6 +549,16 @@ func (c *Config) setToml(key, val string) {
 		c.PromptBuilderEnabled = val == "true"
 	case "prompt.builder_mcp_config_max_kb":
 		c.PromptBuilderMCPConfigMaxKB, _ = strconv.Atoi(val)
+	case "projects.enabled":
+		c.ProjectsEnabled = val == "true"
+	case "project.scan_max_files":
+		c.ProjectScanMaxFiles, _ = strconv.Atoi(val)
+	case "project.scan_max_file_kb":
+		c.ProjectScanMaxFileKB, _ = strconv.Atoi(val)
+	case "project.scan_max_total_kb":
+		c.ProjectScanMaxTotalKB, _ = strconv.Atoi(val)
+	case "project.corpus_file_max_kb":
+		c.ProjectCorpusFileMaxKB, _ = strconv.Atoi(val)
 	case "docker.socket":
 		c.DockerSocket = val
 	case "sftp.enabled":

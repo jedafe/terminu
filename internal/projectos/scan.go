@@ -1,0 +1,544 @@
+package projectos
+
+import (
+	"context"
+	"fmt"
+	"path"
+	"regexp"
+	"sort"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/jedafe/terminu/internal/files"
+)
+
+type ScopeDeclaration struct {
+	ID        string   `json:"id"`
+	SessionID string   `json:"session_id"`
+	TaskRef   string   `json:"task_ref"`
+	Paths     []string `json:"paths"`
+}
+
+type scanArtifact struct {
+	kind    string
+	content string
+	modTime time.Time
+	size    int64
+}
+
+var skipScanDirs = set(".git", "node_modules", "vendor", "dist", "build", "target", "coverage", ".next", ".turbo")
+
+// Scan is a deterministic bounded repository-health observation. It does not
+// execute code, follow symlinks, call an LLM, infer prose intent, or mutate
+// repository files.
+func Scan(ctx context.Context, prov files.StorageProvider, rootPath string, raw Input, scopes []ScopeDeclaration, limits ScanLimits) (ScanResult, error) {
+	in := raw.normalized()
+	if err := ValidateMetadata(in); err != nil {
+		return ScanResult{}, err
+	}
+	if limits.MaxFiles <= 0 || limits.MaxFileBytes <= 0 || limits.MaxTotalBytes <= 0 {
+		return ScanResult{}, fmt.Errorf("scan limits must be positive")
+	}
+	rootMeta, err := prov.Stat(ctx, rootPath)
+	if err != nil {
+		return ScanResult{}, err
+	}
+	if rootMeta.Kind != files.KindDir {
+		return ScanResult{}, fmt.Errorf("project root is not a directory")
+	}
+	st := &scanState{
+		prov: prov, root: rootPath, limits: limits,
+		artifacts: map[string]scanArtifact{},
+	}
+	st.walk(ctx, "")
+	res := ScanResult{FileCount: st.files, ByteCount: st.bytes, Capped: st.capped, Findings: []Finding{}}
+	if st.capped {
+		res.Findings = append(res.Findings, Finding{
+			Code: "scan_budget_exceeded", Severity: "info", Path: "",
+			Message:  "scan stopped at a configured file or byte budget",
+			Evidence: fmt.Sprintf("%d entries and %d bytes consumed", st.files, st.bytes),
+			Repair:   "narrow generated/vendor output, raise the catalogued budget deliberately, or accept incomplete scan truth",
+		})
+	}
+	checkCorpusShape(in, st, &res)
+	checkEntrypoint(st, &res)
+	checkMarkdownAndRefs(in, st, &res)
+	checkCatalogDuplicates(in, st, &res)
+	checkBridges(in, st, &res)
+	checkCurrentPhase(in, st, &res)
+	checkScopeOverlap(scopes, &res)
+	sortFindings(res.Findings)
+	res.RepairPrompt = repairPrompt(in, res.Findings)
+	return res, nil
+}
+
+type scanState struct {
+	prov      files.StorageProvider
+	root      string
+	limits    ScanLimits
+	artifacts map[string]scanArtifact
+	files     int64
+	bytes     int64
+	capped    bool
+}
+
+func (s *scanState) consumeEntry() bool {
+	if s.capped {
+		return false
+	}
+	if s.files+1 > s.limits.MaxFiles {
+		s.capped = true
+		return false
+	}
+	s.files++
+	return true
+}
+
+func (s *scanState) walk(ctx context.Context, relDir string) {
+	if s.capped || ctx.Err() != nil {
+		return
+	}
+	fullDir := joinInstance(s.root, relDir)
+	entries, err := s.prov.List(ctx, fullDir)
+	if err != nil {
+		return
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Name < entries[j].Name })
+	for _, ent := range entries {
+		if s.capped || ctx.Err() != nil {
+			return
+		}
+		rel := ent.Name
+		if relDir != "" {
+			rel = relDir + "/" + ent.Name
+		}
+		if !s.consumeEntry() {
+			return
+		}
+		s.artifacts[rel] = scanArtifact{kind: ent.Kind, modTime: ent.ModTime, size: ent.Size}
+		if ent.Kind == files.KindDir {
+			if skipScanDirs[ent.Name] {
+				continue
+			}
+			s.walk(ctx, rel)
+			continue
+		}
+		if ent.Kind != files.KindFile || !textCandidate(rel) || ent.Size > s.limits.MaxFileBytes {
+			continue
+		}
+		remaining := s.limits.MaxTotalBytes - s.bytes
+		if remaining <= 0 {
+			s.capped = true
+			return
+		}
+		allow := min64(s.limits.MaxFileBytes, remaining)
+		if ent.Size > allow {
+			s.capped = true
+			return
+		}
+		body, truncated, err := readLimited(ctx, s.prov, joinInstance(s.root, rel), allow)
+		if err != nil || truncated || !utf8.Valid(body) {
+			continue
+		}
+		s.bytes += int64(len(body))
+		art := s.artifacts[rel]
+		art.content = string(body)
+		s.artifacts[rel] = art
+	}
+}
+
+func min64(a, b int64) int64 {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+func artifact(st *scanState, rel string) (scanArtifact, bool) {
+	a, ok := st.artifacts[rel]
+	return a, ok
+}
+
+func checkCorpusShape(in Input, st *scanState, res *ScanResult) {
+	if st.capped {
+		return
+	}
+	if a, ok := artifact(st, in.CorpusDir); !ok || a.kind != files.KindDir {
+		res.Findings = append(res.Findings, Finding{
+			Code: "corpus_dir_missing", Severity: "high", Path: in.CorpusDir,
+			Message:  "declared corpus directory is absent",
+			Evidence: in.CorpusDir + " was not observed as a directory",
+			Repair:   "run the corpus repair plan and review the diff before writing",
+		})
+	}
+	if in.Rigor == RigorLite {
+		return
+	}
+	master := in.CorpusDir + "/PROJECT-OS.md"
+	if _, ok := artifact(st, master); !ok {
+		res.Findings = append(res.Findings, Finding{
+			Code: "master_index_missing", Severity: "high", Path: master,
+			Message:  "standard/deep corpus master index is absent",
+			Evidence: "rigor is " + in.Rigor,
+			Repair:   "restore or regenerate the master index through the reviewed corpus plan",
+		})
+	}
+}
+
+func checkEntrypoint(st *scanState, res *ScanResult) {
+	a, ok := artifact(st, "AGENTS.md")
+	if !ok || a.kind != files.KindFile {
+		if !st.capped {
+			res.Findings = append(res.Findings, Finding{
+				Code: "entrypoint_missing", Severity: "high", Path: "AGENTS.md",
+				Message:  "root AGENTS.md entrypoint is absent",
+				Evidence: "no regular AGENTS.md was observed at the project root",
+				Repair:   "create a small always-on agent entrypoint that points into the corpus",
+			})
+		}
+		return
+	}
+	if a.content == "" {
+		return
+	}
+	lines := strings.Count(a.content, "\n") + 1
+	if int64(len(a.content)) > 16*1024 || lines > 200 {
+		res.Findings = append(res.Findings, Finding{
+			Code: "entrypoint_oversize", Severity: "medium", Path: "AGENTS.md",
+			Message:  "always-on entrypoint exceeds the small-context budget",
+			Evidence: fmt.Sprintf("%d bytes, %d lines; budget is 16384 bytes and 200 lines", len(a.content), lines),
+			Repair:   "move detail into corpus documents and leave only the load order plus non-negotiable protocol",
+		})
+	}
+}
+
+var markdownLinkRe = regexp.MustCompile(`\[[^]\n]*\]\(([^)\s]+)`)
+var refRe = regexp.MustCompile(`(?i)\bref:\s*([^\s)\]]+)`)
+var taskTokenRe = regexp.MustCompile(`\b\d+\.\d+\b`)
+var checkedTaskRe = regexp.MustCompile(`^\s*- \[[xX]\]\s*(\d+\.\d+)`)
+
+func checkMarkdownAndRefs(in Input, st *scanState, res *ScanResult) {
+	if st.capped {
+		return
+	}
+	keys := make([]string, 0, len(st.artifacts))
+	for rel := range st.artifacts {
+		keys = append(keys, rel)
+	}
+	sort.Strings(keys)
+	master := in.CorpusDir + "/PROJECT-OS.md"
+	if in.Rigor == RigorLite {
+		master = in.CorpusDir + "/ROADMAP.md"
+	}
+	for _, rel := range keys {
+		a := st.artifacts[rel]
+		if a.kind != files.KindFile || a.content == "" {
+			continue
+		}
+		if rel == master && strings.HasSuffix(strings.ToLower(rel), ".md") {
+			for _, m := range markdownLinkRe.FindAllStringSubmatch(a.content, -1) {
+				link := strings.TrimSpace(m[1])
+				if ignorableLink(link) {
+					continue
+				}
+				target := resolveProjectLink(rel, link)
+				if target == "" {
+					continue
+				}
+				if _, ok := st.artifacts[target]; !ok {
+					res.Findings = append(res.Findings, Finding{
+						Code: "broken_master_link", Severity: "high", Path: rel,
+						Message:  "relative master-index link does not resolve",
+						Evidence: link + " resolves to missing project path " + target,
+						Repair:   "create the target document or correct the link; do not remove the index entry silently",
+					})
+				}
+			}
+		}
+		for _, m := range refRe.FindAllStringSubmatch(a.content, -1) {
+			ref := strings.Trim(strings.TrimSpace(m[1]), ".,;'\"")
+			if ignorableLink(ref) || !strings.Contains(ref, "/") {
+				continue
+			}
+			target := resolveProjectLink(rel, ref)
+			if target == "" || (!strings.HasPrefix(target, in.CorpusDir+"/") && target != in.CorpusDir && !strings.HasPrefix(target, ".") && !strings.Contains(target, "/")) {
+				continue
+			}
+			if _, ok := st.artifacts[target]; !ok {
+				res.Findings = append(res.Findings, Finding{
+					Code: "broken_reference", Severity: "medium", Path: rel,
+					Message:  "Ref: project path does not resolve",
+					Evidence: ref + " resolves to missing project path " + target,
+					Repair:   "correct the reference or create the referenced corpus file",
+				})
+			}
+		}
+	}
+}
+
+func ignorableLink(link string) bool {
+	low := strings.ToLower(link)
+	return link == "" || strings.HasPrefix(link, "#") || strings.HasPrefix(low, "http://") || strings.HasPrefix(low, "https://") || strings.HasPrefix(low, "mailto:") || strings.HasPrefix(low, "tel:")
+}
+
+func resolveProjectLink(fromRel, link string) string {
+	link = strings.Split(strings.Split(link, "#")[0], "?")[0]
+	if link == "" {
+		return ""
+	}
+	var target string
+	if strings.HasPrefix(link, "/") {
+		target = path.Clean(strings.TrimPrefix(link, "/"))
+	} else {
+		target = path.Clean(path.Join(path.Dir(fromRel), link))
+	}
+	if target == "." || strings.HasPrefix(target, "../") || target == ".." {
+		return ""
+	}
+	return target
+}
+
+func checkCatalogDuplicates(in Input, st *scanState, res *ScanResult) {
+	if st.capped {
+		return
+	}
+	prefix := in.CorpusDir + "/conventions/"
+	keys := make([]string, 0, len(st.artifacts))
+	for rel := range st.artifacts {
+		keys = append(keys, rel)
+	}
+	sort.Strings(keys)
+	for _, rel := range keys {
+		a := st.artifacts[rel]
+		if a.kind != files.KindFile || a.content == "" || !strings.HasPrefix(rel, prefix) || !strings.Contains(strings.ToLower(path.Base(rel)), "catalog") {
+			continue
+		}
+		seen := map[string]int{}
+		for idx, line := range strings.Split(a.content, "\n") {
+			line = strings.TrimSpace(line)
+			if !strings.HasPrefix(line, "|") || strings.Contains(line, "---") {
+				continue
+			}
+			cells := strings.Split(line, "|")
+			if len(cells) < 3 {
+				continue
+			}
+			key := strings.Trim(strings.TrimSpace(cells[1]), "`")
+			if key == "" || strings.EqualFold(key, "variable") || strings.EqualFold(key, "method") || strings.EqualFold(key, "type") || strings.HasPrefix(key, "_") {
+				continue
+			}
+			if first, exists := seen[key]; exists {
+				res.Findings = append(res.Findings, Finding{
+					Code: "catalog_duplicate", Severity: "medium", Path: rel,
+					Message:  "catalog contains a duplicate first-column entry",
+					Evidence: fmt.Sprintf("%s first appears at line %d and repeats at line %d", key, first, idx+1),
+					Repair:   "merge or rename the duplicate row so clients have one canonical registry entry",
+				})
+			} else {
+				seen[key] = idx + 1
+			}
+		}
+	}
+}
+
+func checkBridges(in Input, st *scanState, res *ScanResult) {
+	if st.capped {
+		return
+	}
+	for _, id := range in.Bridges {
+		rel := BridgePath(id)
+		if rel == "" {
+			continue
+		}
+		a, ok := artifact(st, rel)
+		if !ok || a.kind != files.KindFile {
+			res.Findings = append(res.Findings, Finding{
+				Code: "bridge_drift", Severity: "medium", Path: rel,
+				Message:  "selected compatibility bridge is missing",
+				Evidence: "bridge id " + id + " is declared in project metadata",
+				Repair:   "regenerate the bridge through the reviewed corpus plan or remove the bridge declaration",
+			})
+			continue
+		}
+		if a.content != "" && !strings.Contains(a.content, "AGENTS.md") {
+			res.Findings = append(res.Findings, Finding{
+				Code: "bridge_drift", Severity: "medium", Path: rel,
+				Message:  "compatibility bridge no longer points at canonical agent instructions",
+				Evidence: "AGENTS.md is absent from the bridge text",
+				Repair:   "restore the pointer shape; do not duplicate detailed canon into the vendor file",
+			})
+		}
+	}
+}
+
+func checkCurrentPhase(in Input, st *scanState, res *ScanResult) {
+	if st.capped {
+		return
+	}
+	curPath := in.CorpusDir + "/context/current-phase.md"
+	roadPath := in.CorpusDir + "/ROADMAP.md"
+	cur, ok := artifact(st, curPath)
+	if !ok || cur.kind != files.KindFile {
+		res.Findings = append(res.Findings, Finding{
+			Code: "current_phase_missing", Severity: "medium", Path: curPath,
+			Message:  "live current-phase tracker is absent",
+			Evidence: curPath + " was not observed as a regular file",
+			Repair:   "restore the live tracker and record active task plus verification evidence honestly",
+		})
+		return
+	}
+	road, roadOK := artifact(st, roadPath)
+	if !roadOK || road.content == "" || cur.content == "" {
+		return
+	}
+	staleEvidence := []string{}
+	if !cur.modTime.IsZero() && !road.modTime.IsZero() && road.modTime.After(cur.modTime.Add(time.Minute)) {
+		staleEvidence = append(staleEvidence, "ROADMAP.md modified after current-phase.md")
+	}
+	checked := map[string]bool{}
+	evidenceMissing := []string{}
+	for idx, line := range strings.Split(road.content, "\n") {
+		m := checkedTaskRe.FindStringSubmatch(line)
+		if len(m) == 0 {
+			continue
+		}
+		checked[m[1]] = true
+		low := strings.ToLower(line)
+		if !strings.Contains(low, "evidence") && !strings.Contains(low, "verified") && !strings.Contains(low, "ref:") && !strings.Contains(low, "commit") {
+			evidenceMissing = append(evidenceMissing, fmt.Sprintf("%s at roadmap line %d", m[1], idx+1))
+		}
+	}
+	for _, tok := range taskTokenRe.FindAllString(cur.content, -1) {
+		if checked[tok] {
+			staleEvidence = append(staleEvidence, "completed task "+tok+" appears in live current-phase state")
+		}
+	}
+	if len(staleEvidence) > 0 {
+		res.Findings = append(res.Findings, Finding{
+			Code: "current_phase_stale", Severity: "low", Path: curPath,
+			Message:  "current-phase state appears stale or contradictory",
+			Evidence: strings.Join(staleEvidence, "; "),
+			Repair:   "update the live tracker to the real active task and record completion evidence before continuing",
+		})
+	}
+	if len(evidenceMissing) > 0 {
+		shown := evidenceMissing
+		if len(shown) > 4 {
+			shown = shown[:4]
+		}
+		res.Findings = append(res.Findings, Finding{
+			Code: "completed_without_evidence", Severity: "low", Path: roadPath,
+			Message:  "completed roadmap item lacks evidence text",
+			Evidence: strings.Join(shown, "; "),
+			Repair:   "attach verification evidence or mark the item incomplete honestly",
+		})
+	}
+}
+
+func checkScopeOverlap(scopes []ScopeDeclaration, res *ScanResult) {
+	type one struct {
+		scope ScopeDeclaration
+		path  string
+	}
+	active := []one{}
+	for _, sc := range scopes {
+		for _, p := range sc.Paths {
+			p = normalizeScopePath(p)
+			if p != "" {
+				active = append(active, one{scope: sc, path: p})
+			}
+		}
+	}
+	sort.Slice(active, func(i, j int) bool {
+		if active[i].path == active[j].path {
+			return active[i].scope.SessionID < active[j].scope.SessionID
+		}
+		return active[i].path < active[j].path
+	})
+	reported := map[string]bool{}
+	for i := 0; i < len(active); i++ {
+		for j := i + 1; j < len(active); j++ {
+			a, b := active[i], active[j]
+			if a.scope.SessionID == b.scope.SessionID || !pathsOverlap(a.path, b.path) {
+				continue
+			}
+			key := a.scope.ID + ":" + b.scope.ID + ":" + a.path + ":" + b.path
+			if reported[key] {
+				continue
+			}
+			reported[key] = true
+			res.Findings = append(res.Findings, Finding{
+				Code: "scope_overlap", Severity: "high", Path: a.path,
+				Message:  "active human-assigned scopes overlap on path prefixes",
+				Evidence: fmt.Sprintf("session %s declares %s; session %s declares %s", a.scope.SessionID, a.path, b.scope.SessionID, b.path),
+				Repair:   "coordinate through the operator, narrow one declaration, or complete/cancel the stale scope; no automatic lock is implied",
+			})
+		}
+	}
+}
+
+// NormalizeScopePaths canonicalizes project-relative human declarations.
+// Empty after normalization means unscoped/unknown, never a root-wide claim.
+func NormalizeScopePaths(paths []string) []string {
+	seen := map[string]bool{}
+	out := []string{}
+	for _, p := range paths {
+		p = normalizeScopePath(p)
+		if p == "" || seen[p] {
+			continue
+		}
+		seen[p] = true
+		out = append(out, p)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func normalizeScopePath(p string) string {
+	p = strings.TrimSpace(strings.ReplaceAll(p, "\\", "/"))
+	p = strings.TrimPrefix(p, "./")
+	p = path.Clean(p)
+	if p == "." || p == "/" || strings.HasPrefix(p, "/") || strings.HasPrefix(p, "../") || p == ".." {
+		return ""
+	}
+	return strings.TrimSuffix(p, "/")
+}
+
+func pathsOverlap(a, b string) bool {
+	return a == b || strings.HasPrefix(a, b+"/") || strings.HasPrefix(b, a+"/")
+}
+
+func sortFindings(findings []Finding) {
+	rank := map[string]int{"high": 0, "medium": 1, "low": 2, "info": 3}
+	sort.SliceStable(findings, func(i, j int) bool {
+		if rank[findings[i].Severity] != rank[findings[j].Severity] {
+			return rank[findings[i].Severity] < rank[findings[j].Severity]
+		}
+		if findings[i].Code != findings[j].Code {
+			return findings[i].Code < findings[j].Code
+		}
+		return findings[i].Path < findings[j].Path
+	})
+}
+
+func repairPrompt(in Input, findings []Finding) string {
+	if len(findings) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("You are repairing the committed Project OS corpus for ")
+	b.WriteString(in.Name)
+	b.WriteString(". Treat repository canon as truth, preserve existing content outside managed blocks, and do not invent missing facts. Inspect the cited files, verify each finding deterministically, propose exact minimal edits, and wait for human review before applying replacements. Update roadmap/current-phase evidence honestly if you repair drift.\n\nFindings:\n")
+	limit := len(findings)
+	if limit > 10 {
+		limit = 10
+	}
+	for _, f := range findings[:limit] {
+		fmt.Fprintf(&b, "- [%s] %s at %s: %s Evidence: %s Repair direction: %s\n", f.Severity, f.Code, emptyDefault(f.Path, "project root"), f.Message, f.Evidence, f.Repair)
+	}
+	if len(findings) > limit {
+		fmt.Fprintf(&b, "- %d additional findings omitted here; inspect the Project OS health surface.\n", len(findings)-limit)
+	}
+	return b.String()
+}

@@ -298,6 +298,7 @@ func (m *Manager) PlanSpawn(req domain.SpawnRequest) (*SpawnPlan, error) {
 		Cols:   cols, Rows: rows,
 		Tool:      req.Tool,
 		Argv:      append([]string(nil), cmdArgv...),
+		ProjectID: req.ProjectID,
 		CreatedAt: time.Now().UTC(),
 	}
 	if tgt.Kind == "ssh" {
@@ -342,7 +343,7 @@ func (m *Manager) InsertNodeSession(ctx context.Context, rec *domain.Session) er
 		TargetKind: rec.Target.Kind, TargetID: rec.Target.ID,
 		Cwd: rec.Cwd, Shell: rec.Shell,
 		State: string(rec.State), Cols: int64(rec.Cols), Rows: int64(rec.Rows),
-		Tool: rec.Tool, Argv: argvJSON(rec.Argv),
+		Tool: rec.Tool, Argv: argvJSON(rec.Argv), ProjectID: nullProjectID(rec.ProjectID),
 	}); err != nil {
 		return err
 	}
@@ -384,7 +385,7 @@ func (m *Manager) SpawnPlanned(ctx context.Context, plan *SpawnPlan) (*domain.Se
 		TargetKind: rec.Target.Kind, TargetID: rec.Target.ID,
 		Cwd: rec.Cwd, Shell: rec.Shell,
 		State: string(rec.State), Cols: int64(cols), Rows: int64(rows),
-		Tool: rec.Tool, Argv: argvJSON(rec.Argv),
+		Tool: rec.Tool, Argv: argvJSON(rec.Argv), ProjectID: nullProjectID(rec.ProjectID),
 	}); err != nil {
 		return nil, err
 	}
@@ -1171,6 +1172,13 @@ func (m *Manager) CloseAll() {
 	}
 }
 
+func nullProjectID(id string) sql.NullString {
+	if id == "" {
+		return sql.NullString{}
+	}
+	return sql.NullString{String: id, Valid: true}
+}
+
 func (m *Manager) rowToSession(r gen.Session) domain.Session {
 	var ec *int
 	if r.ExitCode.Valid {
@@ -1200,7 +1208,7 @@ func (m *Manager) rowToSession(r gen.Session) domain.Session {
 		State: domain.SessionState(r.State), ExitCode: ec,
 		WorkspaceID: wid, Cols: int(r.Cols), Rows: int(r.Rows),
 		CreatedAt: cAt, DetachedAt: dAt, EndedAt: eAt,
-		Tool: r.Tool, Argv: argvParse(r.Argv),
+		Tool: r.Tool, Argv: argvParse(r.Argv), ProjectID: r.ProjectID.String,
 	}
 	s.Detached = m.isDetached(dAt)
 	return s
