@@ -200,21 +200,46 @@ func evalDeepestDepth(path string, linkDepth int) (string, error) {
 	return cur, nil
 }
 
+// confinedPath is one resolved instance path in every form the two
+// confinement layers need. lexical is the host-absolute cleaned path the
+// portable fallback operates on; root is the evaluated root it is confined
+// to. evalRel is the root-relative symlink-EVALUATED target spelling —
+// the form the kernel layer resolves atomically beneath the root
+// descriptor. evalParentRel and base split the object-level form: parent
+// chain evaluated and pinned, terminal component acted on as an object.
+type confinedPath struct {
+	lexical       string
+	root          string
+	evalRel       string
+	evalParentRel string
+	base          string
+}
+
 // resolve maps an instance-relative path to its confined lexical form.
 // followTerminal selects object-level (false: delete/rename/stat) versus
 // chain-level (true: read/write/list/mkdir) confinement per the rules
-// above. The returned path is the LEXICAL form — operations must use it,
-// because the operating system's own resolution is what the check
-// validated.
-func (p *Local) resolve(path string, followTerminal bool) (string, error) {
+// above. lexical is the non-Linux fallback's operating form. evalRel,
+// evalParentRel, and base are the kernel enforcement layer's forms:
+// root-relative EVALUATED spellings (symlink-free in the stable state,
+// because userspace already resolved the chain with correct
+// host-absolute semantics) that openat2 RESOLVE_BENEATH re-resolves
+// atomically from the root descriptor. BENEATH — never IN_ROOT: IN_ROOT
+// would clamp escaping resolution into silent wrong-path service, the
+// exact lie the contract forbids, and would break legitimate
+// inside-pointing absolute symlinks the evaluation layer already
+// resolved honestly. Resolution and use become one syscall on Linux,
+// so the evaluation/use gap closes; elsewhere the portable path keeps
+// the documented priced race.
+func (p *Local) resolve(path string, followTerminal bool) (confinedPath, error) {
+	var zero confinedPath
 	if !strings.HasPrefix(path, "/") {
-		return "", fmt.Errorf("path %q is not rooted", path)
+		return zero, fmt.Errorf("path %q is not rooted", path)
 	}
 	rest := strings.TrimPrefix(path, "/")
 	alias, rel, _ := strings.Cut(rest, "/")
 	root, ok := p.roots[alias]
 	if !ok {
-		return "", fmt.Errorf("%w: no such root %q", ErrNotExist, alias)
+		return zero, fmt.Errorf("%w: no such root %q", ErrNotExist, alias)
 	}
 	// Lexical traversal is rejection, never correction: a ".." pop above
 	// the declared root is an escape ATTEMPT, and cleaning it away would
@@ -228,19 +253,28 @@ func (p *Local) resolve(path string, followTerminal bool) (string, error) {
 		case "..":
 			depth--
 			if depth < 0 {
-				return "", fmt.Errorf("%w: %s", ErrEscapesRoot, path)
+				return zero, fmt.Errorf("%w: %s", ErrEscapesRoot, path)
 			}
 		default:
 			depth++
 		}
 	}
-	lexical := filepath.Join(root, filepath.Clean("/"+rel))
+	cleaned := filepath.Clean("/" + rel)
+	lexical := filepath.Join(root, cleaned)
+	cp := confinedPath{lexical: lexical, root: root}
 	atRoot := rel == "" || filepath.Clean(rel) == "."
-	if atRoot && !followTerminal {
-		// The object-level operation names the root boundary itself; the
-		// root is trivially inside itself, and evaluating its parent
-		// would reject the boundary by construction.
-		return lexical, nil
+	if atRoot {
+		// The boundary itself: the relative forms are the root's own "." —
+		// object mutations of it are refused upstream; List/Stat resolve
+		// the root object directly.
+		cp.evalRel = "."
+		cp.evalParentRel = "."
+		cp.base = "."
+		if !followTerminal {
+			return cp, nil
+		}
+	} else {
+		cp.base = filepath.Base(lexical)
 	}
 	checkTarget := lexical
 	if !followTerminal {
@@ -248,7 +282,7 @@ func (p *Local) resolve(path string, followTerminal bool) (string, error) {
 	}
 	evaluated, err := evalDeepest(checkTarget)
 	if err != nil {
-		return "", fmt.Errorf("%w: %v", ErrNotExist, err)
+		return zero, fmt.Errorf("%w: %v", ErrNotExist, err)
 	}
 	// The prefix shape breaks at the filesystem root: "/" + separator is
 	// "//", which nothing starts with — every path would fail-closed and
@@ -256,9 +290,38 @@ func (p *Local) resolve(path string, followTerminal bool) (string, error) {
 	// at / is trivially total: every evaluated absolute path is inside.
 	rooted := root == string(os.PathSeparator)
 	if !rooted && evaluated != root && !strings.HasPrefix(evaluated, root+string(os.PathSeparator)) {
-		return "", fmt.Errorf("%w: %s", ErrEscapesRoot, path)
+		return zero, fmt.Errorf("%w: %s", ErrEscapesRoot, path)
 	}
-	return lexical, nil
+	// The kernel enforcement layer consumes root-relative EVALUATED forms:
+	// userspace has already resolved every symlink with correct
+	// host-absolute semantics, so the kernel never has to choose a meaning
+	// for them — RESOLVE_BENEATH then atomically proves nothing escaped
+	// between evaluation and use. evalRel is the full evaluated target for
+	// chain-following operations; evalParentRel + base are the confined
+	// parent and the terminal object name for object-level operations,
+	// which must act on the terminal object itself, never through its link.
+	strip := func(abs string) string {
+		if rooted {
+			r := strings.TrimPrefix(abs, "/")
+			if r == "" {
+				return "."
+			}
+			return r
+		}
+		if abs == root {
+			return "."
+		}
+		return strings.TrimPrefix(strings.TrimPrefix(abs, root), "/")
+	}
+	if followTerminal {
+		cp.evalRel = strip(evaluated)
+	} else if !atRoot {
+		// For object-level operations checkTarget was the parent already:
+		// evaluation pinned the chain the object lives in, and the object
+		// itself is acted on by name — never through its terminal link.
+		cp.evalParentRel = strip(evaluated)
+	}
+	return cp, nil
 }
 
 // TransferPath is the confined operation spelling: local resolution
@@ -410,16 +473,16 @@ func (p *Local) List(ctx context.Context, path string) ([]FileEntry, error) {
 		}
 		return out, nil
 	}
-	lexical, err := p.resolve(path, true)
+	cp, err := p.resolve(path, true)
 	if err != nil {
 		return nil, err
 	}
 	// Enumeration is chunked, never whole-directory: os.ReadDir would
 	// materialize every dirent before the cap can apply, which is exactly
 	// the memory shape the cap exists to bound. ReadDir batches stream.
-	dir, err := os.Open(lexical)
+	dir, err := openDirFd(cp)
 	if err != nil {
-		return nil, mapErr(err)
+		return nil, err
 	}
 	defer dir.Close()
 	var out []FileEntry
@@ -432,7 +495,7 @@ func (p *Local) List(ctx context.Context, path string) ([]FileEntry, error) {
 				// a failed listing.
 				continue
 			}
-			out = append(out, entryOf(de.Name(), info, lexical))
+			out = append(out, entryOf(de.Name(), info, cp.lexical))
 			if len(out) > ListSoftCap {
 				break
 			}
@@ -459,15 +522,15 @@ func (p *Local) Stat(ctx context.Context, path string) (FileMeta, error) {
 	if splitInstancePath(path) {
 		return FileMeta{}, fmt.Errorf("%w: synthetic root has no metadata", ErrUnsupported)
 	}
-	lexical, err := p.resolve(path, false)
+	cp, err := p.resolve(path, false)
 	if err != nil {
 		return FileMeta{}, err
 	}
-	info, err := os.Lstat(lexical)
+	info, err := statObjectFd(cp)
 	if err != nil {
 		return FileMeta{}, mapErr(err)
 	}
-	e := entryOf(filepath.Base(lexical), info, filepath.Dir(lexical))
+	e := entryOf(filepath.Base(cp.lexical), info, filepath.Dir(cp.lexical))
 	return FileMeta{Kind: e.Kind, Size: e.Size, ModTime: e.ModTime, Target: e.Target, Identity: localFileIdentity(info)}, nil
 }
 
@@ -483,11 +546,11 @@ func (p *Local) StatFollow(ctx context.Context, path string) (FileMeta, error) {
 	if splitInstancePath(path) {
 		return FileMeta{}, fmt.Errorf("%w: synthetic root has no metadata", ErrUnsupported)
 	}
-	lexical, err := p.resolve(path, true)
+	cp, err := p.resolve(path, true)
 	if err != nil {
 		return FileMeta{}, err
 	}
-	info, err := os.Stat(lexical)
+	info, err := statFollowFd(cp)
 	if err != nil {
 		return FileMeta{}, mapErr(err)
 	}
@@ -504,26 +567,11 @@ func (p *Local) Read(ctx context.Context, path string, off int64) (io.ReadCloser
 	if off < 0 {
 		return nil, fmt.Errorf("negative offset %d", off)
 	}
-	lexical, err := p.resolve(path, true)
+	cp, err := p.resolve(path, true)
 	if err != nil {
 		return nil, err
 	}
-	st, err := os.Stat(lexical)
-	if err != nil {
-		return nil, mapErr(err)
-	}
-	if st.IsDir() {
-		return nil, fmt.Errorf("%w: directory is not a byte stream", ErrUnsupported)
-	}
-	f, err := os.Open(lexical)
-	if err != nil {
-		return nil, mapErr(err)
-	}
-	if _, err := f.Seek(off, io.SeekStart); err != nil {
-		f.Close()
-		return nil, err
-	}
-	return f, nil
+	return openReadFd(cp, off)
 }
 
 // Write is positional. A write at offset 0 replaces content (O_TRUNC
@@ -545,17 +593,13 @@ func (p *Local) Write(ctx context.Context, path string, off int64, r io.Reader) 
 	if p.atInstanceRoot(path) {
 		return fmt.Errorf("%w: the confinement boundary is not writable", ErrUnsupported)
 	}
-	lexical, err := p.resolve(path, true)
+	cp, err := p.resolve(path, true)
 	if err != nil {
 		return err
 	}
-	flags := os.O_WRONLY | os.O_CREATE
-	if off == 0 {
-		flags |= os.O_TRUNC
-	}
-	f, err := os.OpenFile(lexical, flags, 0644)
+	f, err := openWriteFd(cp, off)
 	if err != nil {
-		return mapErr(err)
+		return err
 	}
 	defer f.Close()
 	if off > 0 {
@@ -574,11 +618,11 @@ func (p *Local) Mkdir(ctx context.Context, path string) error {
 	if splitInstancePath(path) {
 		return fmt.Errorf("%w: synthetic root is not creatable", ErrUnsupported)
 	}
-	lexical, err := p.resolve(path, true)
+	cp, err := p.resolve(path, true)
 	if err != nil {
 		return err
 	}
-	return mapErr(os.Mkdir(lexical, 0755))
+	return mkdirFd(cp)
 }
 
 func (p *Local) Rename(ctx context.Context, from, to string) error {
@@ -591,11 +635,11 @@ func (p *Local) Rename(ctx context.Context, from, to string) error {
 	if p.atInstanceRoot(from) || p.atInstanceRoot(to) {
 		return fmt.Errorf("%w: the confinement boundary is not renamable", ErrUnsupported)
 	}
-	lexFrom, err := p.resolve(from, false)
+	cpFrom, err := p.resolve(from, false)
 	if err != nil {
 		return err
 	}
-	lexTo, err := p.resolve(to, false)
+	cpTo, err := p.resolve(to, false)
 	if err != nil {
 		return err
 	}
@@ -603,15 +647,7 @@ func (p *Local) Rename(ctx context.Context, from, to string) error {
 	// checked before the kernel's silently-replacing rename semantics
 	// can run. The check/act gap is operator-facing honesty, not a
 	// security boundary — confinement is already proven for both halves.
-	if _, err := os.Lstat(lexTo); err == nil {
-		return fmt.Errorf("%w: rename target exists", ErrExist)
-	} else if !os.IsNotExist(err) {
-		return mapErr(err)
-	}
-	if _, err := os.Lstat(lexFrom); err != nil {
-		return mapErr(err)
-	}
-	return mapErr(os.Rename(lexFrom, lexTo))
+	return renameFd(cpFrom, cpTo)
 }
 
 // Delete removes the object AT the path, never what it points at —
@@ -628,15 +664,9 @@ func (p *Local) Delete(ctx context.Context, path string, recursive bool) error {
 	if p.atInstanceRoot(path) {
 		return fmt.Errorf("%w: the confinement boundary is not deletable", ErrUnsupported)
 	}
-	lexical, err := p.resolve(path, false)
+	cp, err := p.resolve(path, false)
 	if err != nil {
 		return err
 	}
-	if _, err := os.Lstat(lexical); err != nil {
-		return mapErr(err)
-	}
-	if recursive {
-		return mapErr(os.RemoveAll(lexical))
-	}
-	return mapErr(os.Remove(lexical))
+	return deleteFd(cp, recursive)
 }
