@@ -34,13 +34,13 @@ type Manager struct {
 
 	mu        sync.Mutex
 	channels  map[string]*channel // node ID → active channel
-	enrollLog map[string][]time.Time
+	enrollLog *attemptLog
 
 	// replaceLog bounds authenticated replacement cadence per node —
 	// copied state directories must not flap forever. replaceDenyLog
 	// bounds the audit cardinality of rejections separately.
-	replaceLog     map[string][]time.Time
-	replaceDenyLog map[string][]time.Time
+	replaceLog     *attemptLog
+	replaceDenyLog *attemptLog
 
 	// insert classification invocations — correlation registry for the
 	// catalogued classify round trip (ADR-015 amendment)
@@ -51,7 +51,7 @@ type Manager struct {
 	// bound per-IP limiting cannot provide.
 	halfOpenMu sync.Mutex
 	halfOpen   map[string]int // source key → in-flight handshake count
-	halfOpenAt map[string][]time.Time
+	halfOpenAt *attemptLog
 
 	// events fans operator-visible node facts into /ws/events. Wired by
 	// the server — nil in unit tests, which assert DB truth instead.
@@ -81,11 +81,11 @@ func New(cfg *config.Config, q *gen.Queries, db *sql.DB) *Manager {
 		q:              q,
 		db:             db,
 		channels:       map[string]*channel{},
-		enrollLog:      map[string][]time.Time{},
-		replaceLog:     map[string][]time.Time{},
-		replaceDenyLog: map[string][]time.Time{},
+		enrollLog:      newAttemptLog(),
+		replaceLog:     newAttemptLog(),
+		replaceDenyLog: newAttemptLog(),
 		halfOpen:       map[string]int{},
-		halfOpenAt:     map[string][]time.Time{},
+		halfOpenAt:     newAttemptLog(),
 		mirrors:        map[string]*Mirror{},
 		now:            time.Now,
 	}
@@ -197,7 +197,11 @@ func (m *Manager) ServeChannel(ctx context.Context, ws wsConn, sourceKey string)
 func (m *Manager) EnrollAdmission(sourceKey string) bool {
 	m.halfOpenMu.Lock()
 	defer m.halfOpenMu.Unlock()
-	return rateLimitSlot(m.enrollLog, sourceKey, m.cfg.NodeEnrollAttemptsPerMin, m.now())
+	now := m.now()
+	// sibling logs share this mutex — sweeping both on either traffic
+	// keeps residue bounded even when one shape goes quiet
+	m.halfOpenAt.sweepLocked(now)
+	return m.enrollLog.slot(sourceKey, m.cfg.NodeEnrollAttemptsPerMin, now)
 }
 
 // RevokeChannel closes any active channel for a node whose trust just
@@ -225,21 +229,61 @@ func (m *Manager) Close() {
 	}
 }
 
-// rateLimitSlot implements the per-key fixed-window attempt discipline
-// shared by enrollment, half-open upgrades, and replacements.
-func rateLimitSlot(log map[string][]time.Time, key string, perMin int, now time.Time) bool {
+// attemptLog is one fixed-window attempt discipline with memory honesty:
+// per-key pruning alone only heals keys that are retried, so a source
+// never seen again would leave dead residue forever — on the public
+// enrollment endpoint that is memory growth an unauthenticated network
+// controls. The whole-map sweep rides ordinary admission traffic at most
+// once per minute rather than a janitor goroutine: memory stays bounded
+// by one window's attempt volume.
+type attemptLog struct {
+	entries map[string][]time.Time
+	swept   time.Time
+}
+
+func newAttemptLog() *attemptLog {
+	return &attemptLog{entries: map[string][]time.Time{}}
+}
+
+// sweepLocked drops entries aged out of the one-minute window and the
+// keys thereby emptied, at most once per minute of traffic.
+func (l *attemptLog) sweepLocked(now time.Time) {
+	if now.Sub(l.swept) < time.Minute {
+		return
+	}
+	l.swept = now
 	cutoff := now.Add(-time.Minute)
-	kept := log[key][:0]
-	for _, t := range log[key] {
+	for k, f := range l.entries {
+		kept := f[:0]
+		for _, t := range f {
+			if t.After(cutoff) {
+				kept = append(kept, t)
+			}
+		}
+		if len(kept) == 0 {
+			delete(l.entries, k)
+		} else {
+			l.entries[k] = kept
+		}
+	}
+}
+
+// slot implements the per-key fixed-window attempt discipline shared by
+// enrollment, half-open upgrades, and replacements.
+func (l *attemptLog) slot(key string, perMin int, now time.Time) bool {
+	l.sweepLocked(now)
+	cutoff := now.Add(-time.Minute)
+	kept := l.entries[key][:0]
+	for _, t := range l.entries[key] {
 		if t.After(cutoff) {
 			kept = append(kept, t)
 		}
 	}
-	log[key] = kept
+	l.entries[key] = kept
 	if len(kept) >= perMin {
 		return false
 	}
-	log[key] = append(log[key], now)
+	l.entries[key] = append(l.entries[key], now)
 	return true
 }
 
@@ -255,7 +299,8 @@ func (m *Manager) admission(sourceKey string) error {
 	if total >= m.cfg.NodeMachineHalfOpenMax {
 		return fmt.Errorf("global half-open cap reached")
 	}
-	if !rateLimitSlot(m.halfOpenAt, sourceKey, m.cfg.NodeMachineHalfOpenPerMin, m.now()) {
+	m.enrollLog.sweepLocked(m.now())
+	if !m.halfOpenAt.slot(sourceKey, m.cfg.NodeMachineHalfOpenPerMin, m.now()) {
 		return fmt.Errorf("per-source half-open cadence exceeded")
 	}
 	return nil
@@ -307,8 +352,10 @@ func (m *Manager) MirrorFor(sessionID string) *Mirror {
 func (m *Manager) activation(ch *channel) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if !rateLimitSlot(m.replaceLog, ch.nodeID, m.cfg.NodeChannelReplacePerMin, m.now()) {
-		if rateLimitSlot(m.replaceDenyLog, ch.nodeID, 1, m.now()) {
+	m.replaceDenyLog.sweepLocked(m.now())
+	if !m.replaceLog.slot(ch.nodeID, m.cfg.NodeChannelReplacePerMin, m.now()) {
+		m.replaceLog.sweepLocked(m.now())
+		if m.replaceDenyLog.slot(ch.nodeID, 1, m.now()) {
 			m.auditChannelReplace(ch, nil, "deny:rate_limited")
 		}
 		return fmt.Errorf("replacement cadence exceeded")
