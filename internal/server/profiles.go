@@ -191,8 +191,8 @@ func validateProfile(in profileIn) (name string, argv []string, envJSON, cwd, re
 
 func (s *Server) createProfile(w http.ResponseWriter, r *http.Request) {
 	var in profileIn
-	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
-		writeErr(w, 400, "bad_request", "invalid JSON")
+	if err := decodeControl(r, &in); err != nil {
+		writeDecodeErr(w, err, "invalid JSON")
 		return
 	}
 	name, argv, envJSON, cwd, resumeJSON, shell, variantsJSON, err := validateProfile(in)
@@ -244,8 +244,8 @@ func (s *Server) patchProfile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var in profileIn
-	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
-		writeErr(w, 400, "bad_request", "invalid JSON")
+	if err := decodeControl(r, &in); err != nil {
+		writeDecodeErr(w, err, "invalid JSON")
 		return
 	}
 	// PATCH merges: fields the client didn't send keep their value.
@@ -365,8 +365,8 @@ func (s *Server) launchProfile(w http.ResponseWriter, r *http.Request) {
 		Rows      int    `json:"rows"`
 		Target    string `json:"target"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeErr(w, 400, "bad_request", "invalid JSON")
+	if err := decodeControl(r, &body); err != nil {
+		writeDecodeErr(w, err, "invalid JSON")
 		return
 	}
 	row, err := s.q.GetProfile(r.Context(), body.ProfileID)

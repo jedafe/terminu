@@ -8,7 +8,6 @@ package server
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -443,8 +442,8 @@ func (s *Server) mkdirFile(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Path string `json:"path"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Path == "" {
-		writeErr(w, http.StatusBadRequest, "bad_request", "path required")
+	if err := decodeControl(r, &req); err != nil || req.Path == "" {
+		writeDecodeErr(w, err, "path required")
 		return
 	}
 	instance := r.PathValue("instance")
@@ -482,8 +481,8 @@ func (s *Server) renameFile(w http.ResponseWriter, r *http.Request) {
 		From string `json:"from"`
 		To   string `json:"to"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.From == "" || req.To == "" {
-		writeErr(w, http.StatusBadRequest, "bad_request", "from and to required")
+	if err := decodeControl(r, &req); err != nil || req.From == "" || req.To == "" {
+		writeDecodeErr(w, err, "from and to required")
 		return
 	}
 	instance := r.PathValue("instance")
@@ -581,8 +580,8 @@ func (s *Server) createFileBookmark(w http.ResponseWriter, r *http.Request) {
 		Path     string `json:"path"`
 		Label    string `json:"label"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Instance == "" || req.Path == "" {
-		writeErr(w, http.StatusBadRequest, "bad_request", "instance and path required")
+	if err := decodeControl(r, &req); err != nil || req.Instance == "" || req.Path == "" {
+		writeDecodeErr(w, err, "instance and path required")
 		return
 	}
 	// Bookmarking a path in an unknown instance would be a lie the UI
@@ -641,8 +640,8 @@ func (s *Server) createFileTransfer(w http.ResponseWriter, r *http.Request) {
 		Path      string `json:"path"`
 		Total     *int64 `json:"total,omitempty"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Instance == "" || req.Path == "" {
-		writeErr(w, http.StatusBadRequest, "bad_request", "instance and path required")
+	if err := decodeControl(r, &req); err != nil || req.Instance == "" || req.Path == "" {
+		writeDecodeErr(w, err, "instance and path required")
 		return
 	}
 	id := uuid.NewString()

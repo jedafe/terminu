@@ -7,7 +7,6 @@ package server
 
 import (
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -170,8 +169,8 @@ func (s *Server) trustSSHProfile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var in sshTrustIn
-	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
-		writeErr(w, 400, "bad_request", "malformed json")
+	if err := decodeControl(r, &in); err != nil {
+		writeDecodeErr(w, err, "malformed json")
 		return
 	}
 	parsed, _, _, _, err := ssh.ParseAuthorizedKey([]byte(in.Key))

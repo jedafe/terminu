@@ -705,8 +705,8 @@ func (s *Server) launchCatalogEntry(w http.ResponseWriter, r *http.Request) {
 		Cols    int    `json:"cols"`
 		Rows    int    `json:"rows"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
-		writeErr(w, 400, "bad_request", "invalid JSON")
+	if err := decodeControl(r, &body); err != nil && !errors.Is(err, io.EOF) {
+		writeDecodeErr(w, err, "invalid JSON")
 		return
 	}
 	entries, err := s.loadAgentCatalog()
@@ -784,8 +784,8 @@ func (s *Server) installCatalogEntry(w http.ResponseWriter, r *http.Request) {
 		Cols   int    `json:"cols"`
 		Rows   int    `json:"rows"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
-		writeErr(w, 400, "bad_request", "invalid JSON")
+	if err := decodeControl(r, &body); err != nil && !errors.Is(err, io.EOF) {
+		writeDecodeErr(w, err, "invalid JSON")
 		return
 	}
 	entries, err := s.loadAgentCatalog()

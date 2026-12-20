@@ -7,7 +7,6 @@ package server
 
 import (
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -187,8 +186,8 @@ func (s *Server) sshUnwired(w http.ResponseWriter) bool {
 
 func (s *Server) createSSHProfile(w http.ResponseWriter, r *http.Request) {
 	var in sshProfileIn
-	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
-		writeErr(w, 400, "bad_request", "malformed json")
+	if err := decodeControl(r, &in); err != nil {
+		writeDecodeErr(w, err, "malformed json")
 		return
 	}
 	if s.sshUnwired(w) {
@@ -242,8 +241,8 @@ func (s *Server) patchSSHProfile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var in sshProfileIn
-	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
-		writeErr(w, 400, "bad_request", "malformed json")
+	if err := decodeControl(r, &in); err != nil {
+		writeDecodeErr(w, err, "malformed json")
 		return
 	}
 	if s.sshUnwired(w) {

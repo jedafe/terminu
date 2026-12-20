@@ -567,8 +567,8 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		Username string `json:"username"`
 		Password string `json:"password"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeErr(w, 400, "bad_request", "invalid JSON")
+	if err := decodeControl(r, &body); err != nil {
+		writeDecodeErr(w, err, "invalid JSON")
 		return
 	}
 	uKey := "u:" + strings.ToLower(strings.TrimSpace(body.Username))
@@ -682,8 +682,8 @@ func (s *Server) writeSpawnError(w http.ResponseWriter, err error) {
 
 func (s *Server) spawnSession(w http.ResponseWriter, r *http.Request) {
 	var req domain.SpawnRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, 400, "bad_request", "invalid JSON")
+	if err := decodeControl(r, &req); err != nil {
+		writeDecodeErr(w, err, "invalid JSON")
 		return
 	}
 	// The catalog contract here is {target, cwd, shell} — Argv/Env on
@@ -830,8 +830,8 @@ func (s *Server) patchSession(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Name *string `json:"name"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeErr(w, 400, "bad_request", "invalid JSON")
+	if err := decodeControl(r, &body); err != nil {
+		writeDecodeErr(w, err, "invalid JSON")
 		return
 	}
 	id := r.PathValue("id")
@@ -1166,8 +1166,8 @@ func (s *Server) putWorkspace(w http.ResponseWriter, r *http.Request) {
 		Layout      string `json:"layout"`
 		LastSession string `json:"last_open_session"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeErr(w, 400, "bad_request", "invalid JSON")
+	if err := decodeControl(r, &body); err != nil {
+		writeDecodeErr(w, err, "invalid JSON")
 		return
 	}
 	id, err := parseID(r.PathValue("id"))
