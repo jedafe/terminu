@@ -521,6 +521,7 @@ func mustList(m *session.Manager) []domain.Session {
 type loginThrottle struct {
 	mu    sync.Mutex
 	fails map[string][]time.Time
+	swept time.Time
 }
 
 const (
@@ -529,10 +530,38 @@ const (
 	throttleIPMax  = 50 // per source IP — flood backstop, not the gate
 )
 
+// sweepLocked drops every entry aged out of the window and every key
+// thereby emptied. The per-key pruning inside limited() only heals keys
+// that are retried — an attacker spraying distinct usernames would
+// otherwise leave dead residue forever, growing memory without bound on
+// an unauthenticated endpoint. The sweep rides ordinary throttle traffic
+// at most once per minute rather than a janitor goroutine the deployment
+// has to run: memory stays bounded by one window's attack volume.
+func (t *loginThrottle) sweepLocked(now time.Time) {
+	if now.Sub(t.swept) < time.Minute {
+		return
+	}
+	t.swept = now
+	for k, f := range t.fails {
+		keep := f[:0]
+		for _, ts := range f {
+			if now.Sub(ts) < throttleWindow {
+				keep = append(keep, ts)
+			}
+		}
+		if len(keep) == 0 {
+			delete(t.fails, k)
+		} else {
+			t.fails[k] = keep
+		}
+	}
+}
+
 func (t *loginThrottle) limited(key string) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	now := time.Now()
+	t.sweepLocked(now)
 	f := t.fails[key]
 	keep := f[:0]
 	for _, ts := range f {
@@ -553,7 +582,9 @@ func (t *loginThrottle) limited(key string) bool {
 
 func (t *loginThrottle) fail(key string) {
 	t.mu.Lock()
-	t.fails[key] = append(t.fails[key], time.Now())
+	now := time.Now()
+	t.sweepLocked(now)
+	t.fails[key] = append(t.fails[key], now)
 	t.mu.Unlock()
 }
 
