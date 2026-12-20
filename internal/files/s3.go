@@ -550,7 +550,7 @@ func (s *S3) TransferPath(path string) string { return path }
 // byte strings, so /b/./x and /b/x are genuinely different objects —
 // collapsing them would dedupe apart keys that share no bytes. The
 // invariant this feeds is per-key-exact here, which is exact per object.
-func (s *S3) CanonicalPath(path string) string {
+func (s *S3) CanonicalPath(_ context.Context, path string) string {
 	return path
 }
 

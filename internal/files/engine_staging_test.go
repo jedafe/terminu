@@ -126,7 +126,9 @@ func (f *flakyWrite) Delete(ctx context.Context, path string, recursive bool) er
 	return f.inner.Delete(ctx, path, recursive)
 }
 func (f *flakyWrite) RequiresUploadStaging() bool      { return true }
-func (f *flakyWrite) CanonicalPath(path string) string { return f.inner.CanonicalPath(path) }
+func (f *flakyWrite) CanonicalPath(ctx context.Context, path string) string {
+	return f.inner.CanonicalPath(ctx, path)
+}
 func (f *flakyWrite) TransferPath(path string) string  { return f.inner.TransferPath(path) }
 
 func TestFlushFailureRetryReflushesFromSpool(t *testing.T) {
@@ -221,7 +223,9 @@ func (b *blockingWrite) Delete(ctx context.Context, path string, recursive bool)
 	return b.inner.Delete(ctx, path, recursive)
 }
 func (b *blockingWrite) RequiresUploadStaging() bool      { return true }
-func (b *blockingWrite) CanonicalPath(path string) string { return b.inner.CanonicalPath(path) }
+func (b *blockingWrite) CanonicalPath(ctx context.Context, path string) string {
+	return b.inner.CanonicalPath(ctx, path)
+}
 func (b *blockingWrite) TransferPath(path string) string  { return b.inner.TransferPath(path) }
 
 // TestCancelDuringFlushNeverLies — the P6 contract: a cancel arriving

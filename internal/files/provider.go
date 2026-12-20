@@ -60,17 +60,24 @@ type StorageProvider interface {
 	// confined cleaned form because the local provider itself operates
 	// on that form after resolution.
 	TransferPath(path string) string
-	// CanonicalPath is the conservative dedupe-key truth. Posix-shaped
-	// providers clean lexically — /a/./b, /a//b, and /a/c/../b share a
-	// key. The ".." case is deliberately conservative: it may conflict
-	// two spellings that symlink semantics would make distinct (safe
-	// refusal), but it never misses the ordinary case where they are
-	// one file (the corruption direction). Object storage keys are
-	// literal — /a/./b is a genuinely different object — so s3 answers
-	// identity. The residual is priced with the provider's own:
-	// symlink-shaped aliasing beyond ".." conservatism is semantic,
-	// not lexical, and no lexical key can see it.
-	CanonicalPath(path string) string
+	// CanonicalPath is the resolution-aware dedupe-key truth. Keys are
+	// semantic, not lexical: providers resolve symlinks as far as their
+	// namespace honestly allows, so two spellings that would move the
+	// same bytes share a key and the live-target invariant actually
+	// catches them. Local evaluates the confined chain with host-
+	// absolute semantics (the same machinery resolution enforces);
+	// sftp asks the wire for canonicalization best-effort, walking up
+	// to the deepest realpath-able ancestor for not-yet-existing
+	// targets; object storage keys are literal — /a/./b is a genuinely
+	// different object — so s3 answers identity. Every resolution
+	// failure degrades to the lexical key: a spelling that cannot be
+	// resolved cannot transfer either, so the degradation never hides
+	// a live alias, it only declines to disprove one. The residual is
+	// priced and documented: keys freeze the namespace at computation
+	// time, and a symlink flipped between key computation and use is
+	// visible to no keying scheme — confinement (never correctness of
+	// bytes-in-flight) is what the kernel layer guarantees.
+	CanonicalPath(ctx context.Context, path string) string
 }
 
 type FileEntry struct {

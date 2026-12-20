@@ -169,7 +169,7 @@ func (e *Engine) CreateUpload(ctx context.Context, id, instance, path string, to
 	// — remote posix ".." resolves AFTER symlink substitution, so rewriting
 	// the spelling would route bytes to a different file than the operator
 	// named.
-	keyPath := prov.CanonicalPath(path)
+	keyPath := prov.CanonicalPath(ctx, path)
 	path = prov.TransferPath(path)
 	if e.cfg.MaxStagedBytes > 0 && total > 0 {
 		if staging, serr := e.providerNeedsStaging(prov); serr == nil && staging && total > e.cfg.MaxStagedBytes {
@@ -241,7 +241,7 @@ func (e *Engine) CreateDownload(ctx context.Context, id, instance, path string) 
 	if err != nil {
 		return gen.FileTransfer{}, err
 	}
-	keyPath := prov.CanonicalPath(path)
+	keyPath := prov.CanonicalPath(ctx, path)
 	path = prov.TransferPath(path)
 	// Transfers describe the bytes the read path will actually move, so
 	// metadata follows terminal symlinks — a symlink-to-regular-file

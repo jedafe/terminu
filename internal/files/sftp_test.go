@@ -25,14 +25,23 @@ import (
 func sftpPipeProvider(t *testing.T, root string) *SFTP {
 	t.Helper()
 	dial := func(ctx context.Context) (*sftp.Client, error) {
-		clientConn, serverConn := net.Pipe()
+		clientConn, proxyClientEnd := net.Pipe()
+		proxyServerEnd, serverConn := net.Pipe()
 		server, err := sftp.NewServer(serverConn)
 		if err != nil {
 			clientConn.Close()
 			serverConn.Close()
+			proxyClientEnd.Close()
+			proxyServerEnd.Close()
 			return nil, err
 		}
 		go server.Serve()
+		// pkg/sftp's server answers realpath lexically — it is a
+		// transport fixture, not a posix oracle. Real servers
+		// canonicalize genuinely, and the dedupe-key tests depend on
+		// that truth, so a frame proxy answers realpath with host
+		// resolution while every other operation flows verbatim.
+		go realpathProxy(proxyClientEnd, proxyServerEnd)
 		t.Cleanup(func() { server.Close() })
 		return sftp.NewClientPipe(clientConn, clientConn)
 	}

@@ -328,7 +328,10 @@ func (p *Local) resolve(path string, followTerminal bool) (confinedPath, error) 
 // itself validates and acts on the cleaned form, so transfer rows carry
 // that same form. Unlike remote posix, no semantic information is lost —
 // the provider never passes a raw x/../ spelling through to the kernel.
-func (p *Local) TransferPath(path string) string { return p.CanonicalPath(path) }
+func (p *Local) TransferPath(path string) string {
+	key, _ := canonicalLocalLexicalKey(path)
+	return key
+}
 
 // CanonicalPath — the instance spelling is posix-shaped regardless of
 // host OS. The cleaning must mirror RESOLUTION semantics, not plain
@@ -340,14 +343,65 @@ func (p *Local) TransferPath(path string) string { return p.CanonicalPath(path) 
 // namespace instead: consistent, never squats, and exact for every
 // spelling that can actually transfer. Symlink aliasing is the priced
 // residual, same as the resolution contract itself.
-func (p *Local) CanonicalPath(path string) string {
+func (p *Local) CanonicalPath(_ context.Context, path string) string {
+	lexicalKey, escapeShaped := canonicalLocalLexicalKey(path)
+	if escapeShaped {
+		// Escape-shaped spelling keyed as its raw self — it can never
+		// transfer, so no semantic resolution is owed.
+		return lexicalKey
+	}
 	if !strings.HasPrefix(path, "/") {
-		return path
+		return lexicalKey
+	}
+	rest := strings.TrimPrefix(path, "/")
+	alias, rel, _ := strings.Cut(rest, "/")
+	root, ok := p.roots[alias]
+	if !ok || rel == "" {
+		// Unknown aliases and boundary spellings carry no resolvable
+		// chain — the lexical key is all the truth there is.
+		return lexicalKey
+	}
+	// Semantic layer: the same evaluation machinery resolution enforces,
+	// run over the cleaned confined spelling. Two spellings whose bytes
+	// flow to one object resolve to one evaluated path and therefore
+	// share a key — the aliasing the lexical scheme was blind to.
+	cleaned := filepath.Clean("/" + rel)
+	evaluated, err := evalDeepest(filepath.Join(root, cleaned))
+	if err != nil {
+		return lexicalKey
+	}
+	sep := string(os.PathSeparator)
+	if root != sep && evaluated != root && !strings.HasPrefix(evaluated, root+sep) {
+		// Resolves outside the root — an escape-shaped-through-symlinks
+		// spelling can never transfer, so it keys lexically: distinct,
+		// consistent, harmless.
+		return lexicalKey
+	}
+	var evalRel string
+	if root == sep {
+		evalRel = strings.TrimPrefix(evaluated, sep)
+	} else {
+		evalRel = strings.TrimPrefix(strings.TrimPrefix(evaluated, root), sep)
+	}
+	if evalRel == "" {
+		return "/" + alias
+	}
+	return "/" + alias + "/" + filepath.ToSlash(evalRel)
+}
+
+// canonicalLocalLexicalKey is the pre-semantic dedupe truth: posix
+// cleaning over the instance spelling, with escape-shaped spellings
+// keyed as their raw selves so a dead row can never squat on a live
+// target's key. It survives as the degradation shape whenever semantic
+// resolution cannot answer.
+func canonicalLocalLexicalKey(path string) (string, bool) {
+	if !strings.HasPrefix(path, "/") {
+		return path, false
 	}
 	rest := strings.TrimPrefix(path, "/")
 	alias, rel, _ := strings.Cut(rest, "/")
 	if rel == "" {
-		return "/" + alias
+		return "/" + alias, false
 	}
 	// Escape-shaped spellings (a ".." pop above the boundary) are escape
 	// rejections in resolution — they can never transfer. Cleaning them
@@ -362,7 +416,7 @@ func (p *Local) CanonicalPath(path string) string {
 		case "..":
 			depth--
 			if depth < 0 {
-				return path
+				return path, true
 			}
 		default:
 			depth++
@@ -370,9 +424,9 @@ func (p *Local) CanonicalPath(path string) string {
 	}
 	cleaned := pathCleanPOSIX("/" + rel)
 	if cleaned == "/" {
-		return "/" + alias
+		return "/" + alias, false
 	}
-	return "/" + alias + cleaned
+	return "/" + alias + cleaned, false
 }
 
 // atInstanceRoot reports whether the path names a declared root's

@@ -446,12 +446,12 @@ func TestCanonicalPathAliasCorner(t *testing.T) {
 		{"/proj/../proj2/x", "/proj/../proj2/x"},
 	}
 	for _, c := range cases {
-		if got := prov.CanonicalPath(c.in); got != c.want {
+		if got := prov.CanonicalPath(context.Background(), c.in); got != c.want {
 			t.Errorf("CanonicalPath(%q) = %q, want %q", c.in, got, c.want)
 		}
 	}
 	// the key invariant: legitimate /proj2/x and the escape spelling differ
-	if prov.CanonicalPath("/proj/../proj2/x") == prov.CanonicalPath("/proj2/x") {
+	if prov.CanonicalPath(context.Background(), "/proj/../proj2/x") == prov.CanonicalPath(context.Background(), "/proj2/x") {
 		t.Error("escape spelling squats on the legitimate cross-alias key")
 	}
 }
@@ -465,15 +465,15 @@ func TestCanonicalEscapeSpellingsNeverSquat(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, escape := range []string{"/proj/a/../../x", "/proj/../x", "/proj/a/b/../../../x"} {
-		if prov.CanonicalPath(escape) == prov.CanonicalPath("/proj/x") {
+		if prov.CanonicalPath(context.Background(), escape) == prov.CanonicalPath(context.Background(), "/proj/x") {
 			t.Errorf("escape spelling %q squats on the legitimate key", escape)
 		}
-		if prov.CanonicalPath(escape) != escape {
-			t.Errorf("escape spelling %q keys as %q, want raw-self", escape, prov.CanonicalPath(escape))
+		if prov.CanonicalPath(context.Background(), escape) != escape {
+			t.Errorf("escape spelling %q keys as %q, want raw-self", escape, prov.CanonicalPath(context.Background(), escape))
 		}
 	}
 	// deep-but-legal pops still collapse correctly
-	if got := prov.CanonicalPath("/proj/a/b/../../x"); got != "/proj/x" {
+	if got := prov.CanonicalPath(context.Background(), "/proj/a/b/../../x"); got != "/proj/x" {
 		t.Errorf("legal pop = %q, want /proj/x", got)
 	}
 }

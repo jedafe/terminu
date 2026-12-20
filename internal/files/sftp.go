@@ -19,7 +19,8 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path"
+	pathpkg "path"
+	"strings"
 
 	"github.com/pkg/sftp"
 )
@@ -82,13 +83,59 @@ func mapSFTPError(err error) error {
 // verbatim; CanonicalPath remains the conservative dedupe key.
 func (p *SFTP) TransferPath(path string) string { return path }
 
-// CanonicalPath is the conservative dedupe key. Lexical cleaning collapses
-// even ".." because in the ordinary no-terminal-symlink case those
-// spellings are one file and missing that alias corrupts bytes. When a
-// symlink makes them distinct, the result is a safe false conflict, never
-// a false route: operation spelling is TransferPath, not this key.
-func (p *SFTP) CanonicalPath(path string) string {
-	return pathCleanPOSIX(path)
+// CanonicalPath is the resolution-aware dedupe key, best-effort by wire
+// truth. SSH_FXP_REALPATH is the server's own canonicalization — it
+// resolves symlinks with correct remote semantics, including the
+// ".."-after-substitution ordering no client-side lexical scheme can
+// model. Because most servers answer ENOENT for not-yet-existing
+// targets, resolution walks up to the deepest realpath-able ancestor
+// and rejoins the tail — exactly the upload-aliasing case, where the
+// file does not exist yet but its parent chain does. Any failure
+// degrades to the lexical key: unresolvable spellings cannot transfer,
+// so degradation never hides a live alias, it only declines to
+// disprove one. Keys freeze the remote namespace at computation time —
+// a symlink flipped remotely between keying and use is visible to no
+// keying scheme, and that residual is priced in the interface contract.
+func (p *SFTP) CanonicalPath(ctx context.Context, path string) string {
+	lexical := pathCleanPOSIX(path)
+	resolved, err := p.realpathDeepest(ctx, path)
+	if err != nil || resolved == "" {
+		return lexical
+	}
+	return resolved
+}
+
+// realpathDeepest canonicalizes as much of the spelling as the server
+// honestly can: the full path first, then progressively shorter parent
+// chains, rejoining the unresolved tail. The walk is depth-bounded
+// against pathological spellings; root itself always realpaths, so the
+// loop terminates truthfully even for wholly-nonexistent trees.
+func (p *SFTP) realpathDeepest(ctx context.Context, path string) (string, error) {
+	var resolved string
+	err := p.withClient(ctx, func(c *sftp.Client) error {
+		probe := path
+		tail := []string{}
+		for depth := 0; depth < 64; depth++ {
+			rp, err := c.RealPath(probe)
+			if err == nil {
+				for i := len(tail) - 1; i >= 0; i-- {
+					rp = strings.TrimSuffix(rp, "/") + "/" + tail[i]
+				}
+				resolved = rp
+				return nil
+			}
+			parent := pathpkg.Dir(probe)
+			if parent == probe {
+				// Unwalkable — even "/" refused, which no honest server
+				// does; treat as unresolvable rather than spinning.
+				return err
+			}
+			tail = append(tail, pathpkg.Base(probe))
+			probe = parent
+		}
+		return fmt.Errorf("realpath walk exhausted")
+	})
+	return resolved, err
 }
 
 // sftpMeta maps wire stat truth. SFTPv3 carries no inode or object-version
@@ -149,7 +196,7 @@ func (p *SFTP) List(ctx context.Context, path string) ([]FileEntry, error) {
 // pathJoinRemote joins POSIX paths — never filepath, which is
 // host-OS-shaped and wrong for remote POSIX truth.
 func pathJoinRemote(dir, name string) string {
-	return path.Join(dir, name)
+	return pathpkg.Join(dir, name)
 }
 
 // Stat is object truth — lstat semantics, consistent with the local
