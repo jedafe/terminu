@@ -271,15 +271,38 @@ func TestSanitizeUnicodePolicyMatrix(t *testing.T) {
 		{"arabic text", "ls \u0627\u0644\u0639\u0631\u0628\u064a\u0629", ""},
 		{"devanagari", "ls \u0928\u092e\u0938\u094d\u0924\u0947", ""},
 		{"ascii punctuation and symbols", "git log --oneline | head -5 && echo 'ok'", ""},
-		// Admitted — the priced exception family (ADR-015 §3: real
-		// rendering role, no printable substitute, deception channel thin
-		// because shell-critical syntax is ASCII).
+		// Admitted — the priced exception family in rendering-legitimate
+		// context (ADR-015 §3: admission is contextual since the residual-
+		// elimination narrowing — a joiner or selector has a rendering
+		// role only inside a valid sequence).
 		{"zwj emoji sequence", "ls \U0001f468\u200d\U0001f4bb-file", ""},
 		{"zwnj persian shaping", "ls \u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645", ""},
-		{"free-standing zwnj admitted", "ls\u200c", ""},
 		{"emoji variation selector", "ls \u2764\ufe0f-file", ""},
-		{"text variation selector", "ls \u0030\ufe0e", ""},
 		{"cjk supplementary variation selector", "ls \u8fa3\U000e0100-file", ""},
+		{"heart-on-fire vs-zwj chain", "ls \u2764\ufe0f\u200d\U0001f525", ""}, // base+VS16+ZWJ+base — the neighbor test looks through the selector
+		{"complete keycap sequence", "ls 1\ufe0f\u20e3-file", ""},            // digit+FE0F+U+20E3 renders VISIBLY — no invisibility to abuse
+		{"complete keycap hash", "ls #\ufe0f\u20e3", ""},
+		{"family emoji multi-zwj chain", "\U0001f468\u200d\U0001f469\u200d\U0001f467\u200d\U0001f466", ""}, // family: man+ZWJ+woman+ZWJ+girl+ZWJ+boy
+		{"indic consonant conjunct", "\u0915\u094d\u200d\u0937", ""},            // ka+virama+ZWJ+ssa — Devanagari shaping reality
+		{"flag regional indicators", "\U0001f1fa\U0001f1f8", ""},
+		{"complete keycap star", "ls *\ufe0f\u20e3", ""},
+		// Refused — the narrowed deception channel: exception runes with
+		// no rendering context are invisible bytes inside reviewable text.
+		{"zwj inside ascii token", "ls\u200d-la", DenyPayloadNonprintable},
+		{"zwj trailing payload", "ls\u200d", DenyPayloadNonprintable},
+		{"zwj leading payload", "\u200dls", DenyPayloadNonprintable},
+		{"free-standing zwnj", "ls\u200c", DenyPayloadNonprintable},
+		{"zwj one-ascii-neighbor", "\u2764\u200dx", DenyPayloadNonprintable},
+		{"zwj zwnj adjacency", "\U0001f468\u200d\u200d\U0001f4bb", DenyPayloadNonprintable},
+		{"zwnj inside ascii token", "ls\u200c-la", DenyPayloadNonprintable},
+		{"vs after ascii letter", "ls-la\ufe0f", DenyPayloadNonprintable},
+		{"vs after ascii digit without keycap", "ls 1\ufe0f-file", DenyPayloadNonprintable},
+		{"vs16 at payload end after digit", "cp a 2\ufe0f", DenyPayloadNonprintable},
+		{"text selector after ascii", "ls \u0030\ufe0e", DenyPayloadNonprintable},
+		{"vs at payload start", "\ufe0fls", DenyPayloadNonprintable},
+		{"vs after vs", "\u2764\ufe0f\ufe0f", DenyPayloadNonprintable},
+		{"supplementary vs after ascii", "ls a\U000e0100", DenyPayloadNonprintable},
+		{"keycap selector after space", "ls \ufe0f\u20e3", DenyPayloadNonprintable},
 	} {
 		if got := Sanitize(tc.payload); got != tc.want {
 			t.Errorf("%s: got %q, want %q", tc.name, got, tc.want)

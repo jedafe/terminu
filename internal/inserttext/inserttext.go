@@ -80,9 +80,12 @@ const (
 	// characters, unassigned/noncharacter codepoints. The ADR-015 §3
 	// operator-review invariant: what the operator reads on the line must
 	// be byte-identical in effect to what the shell executes, and these
-	// classes exist precisely to break that identity. The narrow
-	// rendering-legitimate exceptions — ZWJ/ZWNJ and the variation
-	// selectors — are admitted deliberately and priced in the ADR.
+	// classes exist precisely to break that identity. The rendering-
+	// legitimate exception runes — ZWJ/ZWNJ and the variation selectors —
+	// are admitted ONLY inside their rendering-legitimate sequences;
+	// context-free uses are invisible bytes and deny through this same
+	// vocabulary, because the operator-facing fact is identical either
+	// way: the payload carries characters the review cannot see.
 	DenyPayloadNonprintable Denial = "payload_nonprintable"
 	// DenyPayloadTooLargeForContext is the canonical-input kernel line
 	// capacity denial: the payload passed the general byte policy but
@@ -308,9 +311,22 @@ func Sanitize(payload string) Denial {
 	if !utf8.ValidString(payload) {
 		return DenyPayloadInvalidUTF8
 	}
-	for _, r := range payload {
+	runes := []rune(payload)
+	for i, r := range runes {
 		if unicode.IsControl(r) {
 			return DenyPayloadControlBytes
+		}
+		if isExceptionFamilyRune(r) {
+			// Exception-family runes are context-gated BEFORE base truth:
+			// variation selectors are category-Mn marks, which IsPrint
+			// admits outright — routing them through base truth would
+			// leave the invisibility channel the narrowing exists to
+			// close wide open (and did, silently, in the blanket
+			// design's dead exception branch).
+			if !exceptionAdmittedInContext(runes, i) {
+				return DenyPayloadNonprintable
+			}
+			continue
 		}
 		if !printablePayloadRune(r) {
 			return DenyPayloadNonprintable
@@ -319,23 +335,9 @@ func Sanitize(payload string) Denial {
 	return ""
 }
 
-// printablePayloadRune is the ADR-015 §3 Unicode policy on one rune. The
-// base truth is Unicode's own printability classification — letters,
-// marks, numbers, punctuation, symbols, and ASCII space (the only
-// permitted space, which closes the tokenization-deception class of
-// non-breaking and Unicode spaces by construction). Exactly one exception
-// family is admitted past it: the runes with a real rendering role that no
-// printable codepoint can substitute — ZWJ/ZWNJ (emoji sequences, script
-// shaping) and the variation selectors (emoji presentation, CJK ideograph
-// variants). Everything else non-printable — bidi/reordering controls,
-// zero-width formatting, line/paragraph separators, tag characters,
-// unassigned and noncharacter codepoints — refuses, because the feature's
-// safety ends with the operator reading the inserted line and these
-// classes exist to make what is read differ from what executes.
-func printablePayloadRune(r rune) bool {
-	if unicode.IsPrint(r) {
-		return true
-	}
+// isExceptionFamilyRune names the rendering-legitimate exception family
+// whose admission is contextual rather than classification-based.
+func isExceptionFamilyRune(r rune) bool {
 	switch {
 	case r == '\u200c' || r == '\u200d':
 		return true
@@ -345,4 +347,81 @@ func printablePayloadRune(r rune) bool {
 		return true
 	}
 	return false
+}
+
+// exceptionAdmittedInContext is the ADR-015 §3 narrowing: the rendering-
+// legitimate exception runes are admitted only inside the sequences that
+// give them a rendering role. A joiner or selector floating inside
+// otherwise-ASCII shell syntax is invisible bytes the operator cannot
+// review — the exact deception channel the Unicode policy exists to
+// close — so context-free uses refuse exactly as any other nonprintable
+// does. The rune at index i is already known non-printable by the
+// caller; this answers only whether it is one of the exception family
+// AND sits in its rendering-legitimate context.
+func exceptionAdmittedInContext(runes []rune, i int) bool {
+	r := runes[i]
+	switch {
+	case r == '\u200c' || r == '\u200d':
+		// Joiners join: both neighbors must be printable non-ASCII,
+		// looking through intervening variation selectors to the base —
+		// base+VS16+ZWJ+base is ordinary emoji reality (❤️‍🔥). ASCII
+		// adjacency, payload boundaries, and joiner-adjacent-joiner
+		// shapes have no rendering role in any script.
+		return neighborBaseIsPrintableNonASCII(runes, i, -1) && neighborBaseIsPrintableNonASCII(runes, i, +1)
+	case r >= '\ufe00' && r <= '\ufe0f', r >= '\U000e0100' && r <= '\U000e01ef':
+		// Selectors select: the immediately preceding rune must be a
+		// printable non-ASCII base. The one ASCII exception is the
+		// complete keycap sequence — digit/#/* + FE0F + U+20E3 — which
+		// renders VISIBLY as a keycap emoji and so carries no
+		// invisibility of its own.
+		if i == 0 {
+			return false
+		}
+		prev := runes[i-1]
+		// A selector is never a base: IsPrint admits selectors themselves
+		// (category Mn), so the family must be excluded explicitly or
+		// selector chains would self-legitimize.
+		if unicode.IsPrint(prev) && prev > 0x7f && !isExceptionFamilyRune(prev) {
+			return true
+		}
+		if r == '\ufe0f' && (prev >= '0' && prev <= '9' || prev == '#' || prev == '*') {
+			return i+1 < len(runes) && runes[i+1] == '\u20e3'
+		}
+		return false
+	}
+	return false
+}
+
+// neighborBaseIsPrintableNonASCII walks from index i in direction step
+// past any variation selectors to the nearest base rune and answers
+// whether that base exists, is printable, and is non-ASCII. Selectors
+// are transparent because they attach to the base, not to the joiner —
+// their own admission is validated separately at their own index.
+func neighborBaseIsPrintableNonASCII(runes []rune, i, step int) bool {
+	for j := i + step; j >= 0 && j < len(runes); j += step {
+		r := runes[j]
+		if r >= '\ufe00' && r <= '\ufe0f' || r >= '\U000e0100' && r <= '\U000e01ef' {
+			continue
+		}
+		return unicode.IsPrint(r) && r > 0x7f
+	}
+	return false
+}
+
+// printablePayloadRune is the ADR-015 §3 Unicode policy's base truth on
+// one rune: Unicode's own printability classification — letters, marks,
+// numbers, punctuation, symbols, and ASCII space (the only permitted
+// space, which closes the tokenization-deception class of non-breaking
+// and Unicode spaces by construction). The rendering-legitimate exception
+// family — ZWJ/ZWNJ and the variation selectors — is NOT admitted here:
+// since the residual-elimination narrowing their admission is contextual
+// (exceptionAdmittedInContext), because a joiner or selector only has a
+// rendering role inside a valid sequence and is invisible bytes
+// everywhere else. Everything else non-printable — bidi/reordering
+// controls, zero-width formatting, line/paragraph separators, tag
+// characters, unassigned and noncharacter codepoints — refuses, because
+// the feature's safety ends with the operator reading the inserted line
+// and these classes exist to make what is read differ from what executes.
+func printablePayloadRune(r rune) bool {
+	return unicode.IsPrint(r)
 }

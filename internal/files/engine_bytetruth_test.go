@@ -206,7 +206,15 @@ func TestDownloadSourceReplacedBeforeStreamFailsHonestly(t *testing.T) {
 	// Replacement before the first byte: identity evidence (inode/mtime)
 	// differs from creation-time truth even though the length matches.
 	// Same-length replacement is the adversarial minimum-detection case.
-	if err := os.WriteFile(filepath.Join(fx.root, "src"), []byte("wxyz"), 0644); err != nil {
+	// The swap is a genuine rename replacement — a new inode — never an
+	// in-place rewrite, which would ride detection on nanosecond mtime
+	// coincidence and flake exactly when the two writes share a clock
+	// tick.
+	tmp := filepath.Join(fx.root, "src.replacement")
+	if err := os.WriteFile(tmp, []byte("wxyz"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmp, filepath.Join(fx.root, "src")); err != nil {
 		t.Fatal(err)
 	}
 	var buf bytes.Buffer
