@@ -378,6 +378,9 @@ func (s *Server) writeFile(w http.ResponseWriter, r *http.Request) {
 	// Replace semantics: write-at-zero is replacement across every provider.
 	// Brokered controlled — argv carries the byte count, never content.
 	instance := r.PathValue("instance")
+	if !s.guardTransferInterleaving(w, r, instance, path) {
+		return
+	}
 	op := broker.Op{
 		Actor: principal(r), Action: "file.write", Target: instance,
 		Argv: []string{instance, path, strconv.Itoa(len(body))},
@@ -455,6 +458,12 @@ func (s *Server) renameFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	instance := r.PathValue("instance")
+	// Both spellings guard: the source resurrects chunk-by-chunk when an
+	// upload keeps writing after the move; the target collides with
+	// bytes already in flight toward it.
+	if !s.guardTransferInterleaving(w, r, instance, req.From) || !s.guardTransferInterleaving(w, r, instance, req.To) {
+		return
+	}
 	op := broker.Op{
 		Actor: principal(r), Action: "file.rename", Target: instance,
 		Argv: []string{instance, req.From, req.To},
@@ -495,6 +504,9 @@ func (s *Server) deleteFile(w http.ResponseWriter, r *http.Request) {
 	// posting; this audit row is the confirmed intent record — the same
 	// shape as node revocation.
 	instance := r.PathValue("instance")
+	if !s.guardTransferInterleaving(w, r, instance, path) {
+		return
+	}
 	op := broker.Op{
 		Actor: principal(r), Action: "file.delete", Target: instance,
 		Argv: []string{instance, path, strconv.FormatBool(recursive)},
@@ -686,6 +698,32 @@ func (s *Server) createFileTransfer(w http.ResponseWriter, r *http.Request) {
 // decorative. Download control is read-tier observation, viewer-legal
 // exactly as direct file reads are. The row load doubles the engine's
 // own read at trivial cost; byte truth never depends on it.
+// guardTransferInterleaving refuses a direct mutation when a live
+// chunked transfer targets the same path. The byte-salad shape the
+// live-target index prevents transfer-vs-transfer applies identically
+// transfer-vs-direct: a write-at-zero truncation under an advanced
+// upload cursor holes the file; a delete's target reappears chunk by
+// chunk; a rename's source resurrects as the upload keeps writing.
+// Priced TOCTOU: the inverse race (transfer created microseconds after
+// the check) is a milliseconds-wide window against hours-long dominant
+// shapes, and the consequence is the same incoherence the operator
+// could equally well create by hand — the guard exists for the
+// realistic case, not the adversarial microsecond.
+func (s *Server) guardTransferInterleaving(w http.ResponseWriter, r *http.Request, instance, path string) bool {
+	n, err := s.q.CountLiveFileTransfersByTarget(r.Context(), gen.CountLiveFileTransfersByTargetParams{
+		Instance: instance, Path: path,
+	})
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "internal", "live-transfer probe failed")
+		return false
+	}
+	if n > 0 {
+		writeErr(w, http.StatusConflict, "transfer_conflict", "a live transfer targets this path — cancel or finish it before mutating directly")
+		return false
+	}
+	return true
+}
+
 func (s *Server) checkTransferAct(w http.ResponseWriter, r *http.Request, verb string) (gen.FileTransfer, bool) {
 	row, err := s.q.GetFileTransfer(r.Context(), r.PathValue("id"))
 	if err != nil {
@@ -708,6 +746,87 @@ func (s *Server) checkTransferAct(w http.ResponseWriter, r *http.Request, verb s
 		return row, false
 	}
 	return row, true
+}
+
+// transferActOp rebuilds the control op for the brokered execution —
+// the control act is user-initiated and the forensic record must carry
+// WHO, not just the daemon's terminal-state evidence. Without this row
+// a cancel is forensically anonymous: the outcome seam attributes every
+// terminal state to the system principal by design, so the operator who
+// clicked cancel would be invisible in their own audit log.
+func (s *Server) transferActOp(r *http.Request, row gen.FileTransfer, verb string) broker.Op {
+	risk := broker.RiskInformational
+	action := "file.download"
+	if row.Direction == "upload" {
+		risk = broker.RiskControlled
+		action = "file.write"
+	}
+	return broker.Op{
+		Actor: principal(r), Action: action, Target: row.Instance,
+		Argv: []string{row.Instance, row.Direction, row.Path, verb, row.ID},
+		Risk: risk,
+	}
+}
+
+// transferTSFormat matches the file_transfers.updated_at column shape
+// ('%Y-%m-%dT%H:%M:%fZ') — the cutoff comparison is textual, and only
+// consistent-width ISO compares correctly as a string.
+const transferTSFormat = "2006-01-02T15:04:05.000Z"
+
+// PruneTerminalTransfersOnce applies one transfer-queue retention pass:
+// terminal rows older than the window delete, their staging spools
+// sweep in-step (never leaked-until-boot), and the pass writes one
+// self-auditing evidence row — including a zero-count pass, because
+// the evidence that retention ran is itself the contract, same shape
+// as the probe-audit janitor. Live rows are untouchable: a live row is
+// resumable truth, and the permanent evidence is the audit log — the
+// queue row is operational convenience.
+func (s *Server) PruneTerminalTransfersOnce(ctx context.Context, retentionDays int) error {
+	cutoff := time.Now().UTC().AddDate(0, 0, -retentionDays).Format(transferTSFormat)
+	n, err := s.q.PruneTerminalFileTransfers(ctx, cutoff)
+	if err != nil {
+		return fmt.Errorf("prune terminal transfers: %w", err)
+	}
+	// Rows die first, spools follow in the same pass — nothing resumes
+	// into a row that no longer exists, so the spool is leaked disk the
+	// moment its row goes.
+	if s.files != nil && s.files.engine != nil {
+		s.files.engine.SweepOrphanSpools(ctx)
+	}
+	return s.br.Audit(ctx, broker.Op{
+		Actor:  auth.SystemPrincipal,
+		Action: "audit.prune",
+		Target: "file_transfers",
+		Argv:   []string{"terminal_transfers", "before", cutoff, "deleted", strconv.FormatInt(n, 10)},
+		Risk:   broker.RiskControlled,
+	}, "ok")
+}
+
+// StartTransferRetention runs the retention cadence: one pass at
+// startup, then daily — the exact probe-retention shape. Zero days is
+// strict append-only and the loop never starts.
+func (s *Server) StartTransferRetention(ctx context.Context, retentionDays int, logf func(string, ...any)) {
+	if retentionDays == 0 {
+		logf("transfer-queue retention disabled — strict append-only")
+		return
+	}
+	go func() {
+		if err := s.PruneTerminalTransfersOnce(ctx, retentionDays); err != nil {
+			logf("transfer retention pass failed: %v", err)
+		}
+		ticker := time.NewTicker(24 * time.Hour)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if err := s.PruneTerminalTransfersOnce(ctx, retentionDays); err != nil {
+					logf("transfer retention pass failed: %v", err)
+				}
+			}
+		}
+	}()
 }
 
 func (s *Server) getFileTransfer(w http.ResponseWriter, r *http.Request) {
@@ -775,11 +894,20 @@ func (s *Server) cancelFileTransfer(w http.ResponseWriter, r *http.Request) {
 	if !s.requireFiles(w) {
 		return
 	}
-	if _, ok := s.checkTransferAct(w, r, "cancel"); !ok {
+	row, ok := s.checkTransferAct(w, r, "cancel")
+	if !ok {
 		return
 	}
-	if err := s.files.engine.Cancel(r.Context(), r.PathValue("id")); err != nil {
-		if providerError(w, err) {
+	op := s.transferActOp(r, row, "cancel")
+	execErr := s.br.Execute(r.Context(), op, func() error {
+		return s.files.engine.Cancel(r.Context(), r.PathValue("id"))
+	})
+	if execErr != nil {
+		if errors.Is(execErr, broker.ErrRestricted) {
+			writeErr(w, http.StatusForbidden, "action_restricted", "transfer control requires operator role")
+			return
+		}
+		if providerError(w, execErr) {
 			return
 		}
 		writeErr(w, http.StatusNotFound, "transfer_not_found", "unknown transfer")
@@ -792,11 +920,20 @@ func (s *Server) retryFileTransfer(w http.ResponseWriter, r *http.Request) {
 	if !s.requireFiles(w) {
 		return
 	}
-	if _, ok := s.checkTransferAct(w, r, "retry"); !ok {
+	row, ok := s.checkTransferAct(w, r, "retry")
+	if !ok {
 		return
 	}
-	if err := s.files.engine.Retry(r.Context(), r.PathValue("id")); err != nil {
-		if providerError(w, err) {
+	op := s.transferActOp(r, row, "retry")
+	execErr := s.br.Execute(r.Context(), op, func() error {
+		return s.files.engine.Retry(r.Context(), r.PathValue("id"))
+	})
+	if execErr != nil {
+		if errors.Is(execErr, broker.ErrRestricted) {
+			writeErr(w, http.StatusForbidden, "action_restricted", "transfer control requires operator role")
+			return
+		}
+		if providerError(w, execErr) {
 			return
 		}
 		writeErr(w, http.StatusNotFound, "transfer_not_found", "unknown transfer")

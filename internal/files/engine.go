@@ -721,25 +721,34 @@ func (e *Engine) RecoverAtBoot(ctx context.Context) (int, error) {
 			e.emit(frameFor(row))
 		}
 	}
-	// Orphan sweep: spools whose rows reached done. Spools of
-	// error/cancelled rows survive deliberately — retry resumes into them.
+	e.SweepOrphanSpools(ctx)
+	return recovered, nil
+}
+
+// SweepOrphanSpools removes staging spools that nothing can resume
+// into: rows that reached done, and rows that no longer exist (pruned).
+// Spools of error/cancelled rows survive deliberately — retry resumes
+// into them. Best-effort throughout: a sweep failure strands disk, never
+// byte truth. Exported so retention passes sweep in-step with their
+// pruning instead of leaking spools until the next boot.
+func (e *Engine) SweepOrphanSpools(ctx context.Context) {
 	entries, err := os.ReadDir(e.cfg.StagingDir)
-	if err == nil {
-		for _, ent := range entries {
-			id := strings.TrimPrefix(ent.Name(), "upload-")
-			if id == ent.Name() {
-				continue
-			}
-			row, err := e.q.GetFileTransfer(ctx, id)
-			if err == nil && row.State == "done" {
-				os.Remove(filepath.Join(e.cfg.StagingDir, ent.Name()))
-			}
-			// Pruned rows leave nothing to resume into — the spool is
-			// leaked disk, not byte truth.
-			if errors.Is(err, sql.ErrNoRows) {
-				os.Remove(filepath.Join(e.cfg.StagingDir, ent.Name()))
-			}
+	if err != nil {
+		return
+	}
+	for _, ent := range entries {
+		id := strings.TrimPrefix(ent.Name(), "upload-")
+		if id == ent.Name() {
+			continue
+		}
+		row, err := e.q.GetFileTransfer(ctx, id)
+		if err == nil && row.State == "done" {
+			os.Remove(filepath.Join(e.cfg.StagingDir, ent.Name()))
+		}
+		// Pruned rows leave nothing to resume into — the spool is
+		// leaked disk, not byte truth.
+		if errors.Is(err, sql.ErrNoRows) {
+			os.Remove(filepath.Join(e.cfg.StagingDir, ent.Name()))
 		}
 	}
-	return recovered, nil
 }

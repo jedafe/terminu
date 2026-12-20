@@ -28,6 +28,14 @@ SELECT * FROM file_transfers WHERE id = ?;
 -- name: ListFileTransfers :many
 SELECT * FROM file_transfers ORDER BY created_at DESC;
 
+-- name: CountLiveFileTransfersByTarget :one
+-- The mutation-interleaving guard: direct writes/renames/deletes must
+-- not interleave with a live chunked transfer of the same target - the
+-- byte-salad shape the unique index prevents transfer-vs-transfer
+-- applies exactly the same transfer-vs-direct.
+SELECT COUNT(*) FROM file_transfers
+WHERE instance = ? AND path = ? AND state IN ('queued','active');
+
 -- name: ListLiveFileTransfers :many
 -- The engine's recovery read: work that was live across a restart is
 -- interrupted truth, never silently resumed - recovery re-queues it as
@@ -72,7 +80,7 @@ UPDATE file_transfers SET state = 'queued', generation = generation + 1,
     error = '', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
 WHERE id = ? AND state IN ('error','cancelled');
 
--- name: PruneTerminalFileTransfers :exec
+-- name: PruneTerminalFileTransfers :execrows
 -- Bounded queue history: terminal rows age out so the table does not
 -- grow without limit; the audit log remains the permanent evidence.
 DELETE FROM file_transfers WHERE state IN ('done','error','cancelled')

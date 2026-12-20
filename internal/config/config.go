@@ -69,6 +69,7 @@ type Config struct {
 	TargetPinProbeMaxInFlight   int
 	PinProbeOutputMaxKB         int
 	AuditProbeRetentionDays     int
+	FileTransferRetentionDays   int
 	LogLevel                    string
 	SecretsKey                  string
 	SecretsKeyRotateFrom        string
@@ -231,6 +232,7 @@ func Load() (*Config, error) {
 		TargetPinProbeMaxInFlight:   4,
 		PinProbeOutputMaxKB:         64,
 		AuditProbeRetentionDays:     90,
+		FileTransferRetentionDays:   7,
 		RateReadPerMin:              300,
 		RateMutatePerMin:            120,
 		NodeEnrollTTLSec:            900,
@@ -319,6 +321,7 @@ func Load() (*Config, error) {
 	c.TargetPinProbeMaxInFlight = getint("TU_TARGET_PIN_PROBE_MAX_IN_FLIGHT", c.TargetPinProbeMaxInFlight)
 	c.PinProbeOutputMaxKB = getint("TU_PIN_PROBE_OUTPUT_MAX_KB", c.PinProbeOutputMaxKB)
 	c.AuditProbeRetentionDays = getint("TU_AUDIT_PROBE_RETENTION_DAYS", c.AuditProbeRetentionDays)
+	c.FileTransferRetentionDays = getint("TU_FILE_TRANSFER_RETENTION_DAYS", c.FileTransferRetentionDays)
 	c.LogLevel = getenv("TU_LOG_LEVEL", c.LogLevel)
 	c.SecretsKey = getenv("TU_SECRETS_KEY", c.SecretsKey)
 	c.SecretsKeyRotateFrom = getenv("TU_SECRETS_KEY_ROTATE_FROM", c.SecretsKeyRotateFrom)
@@ -404,6 +407,9 @@ func Load() (*Config, error) {
 	}
 	if c.SSHInsertProbeTimeoutMS < 1 {
 		return nil, fmt.Errorf("TU_SSH_INSERT_PROBE_TIMEOUT_MS must be positive, got %d", c.SSHInsertProbeTimeoutMS)
+	}
+	if c.FileTransferRetentionDays < 0 {
+		return nil, fmt.Errorf("TU_FILE_TRANSFER_RETENTION_DAYS must be >= 0 (0 keeps every terminal row — strict append-only)")
 	}
 	if c.AuditProbeRetentionDays < 0 {
 		return nil, fmt.Errorf("TU_AUDIT_PROBE_RETENTION_DAYS must be zero (strict append-only) or positive, got %d", c.AuditProbeRetentionDays)

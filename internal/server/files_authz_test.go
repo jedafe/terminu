@@ -2,12 +2,15 @@ package server
 
 import (
 	"context"
+	"database/sql"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jedafe/terminu/internal/auth"
 	"github.com/jedafe/terminu/internal/db/gen"
@@ -185,5 +188,157 @@ func TestMePublishesChunkDiscovery(t *testing.T) {
 	_, offBody := off.getJSON(t, "/api/auth/me")
 	if v, _ := offBody["files_chunk_bytes"].(float64); v != 0 {
 		t.Fatalf("disabled rig must publish zero (no honest ceiling exists), got %v", v)
+	}
+}
+
+// TestDirectMutationTransferInterleaving — the byte-salad guard: direct
+// mutations must refuse while a live transfer targets the path, because
+// write-at-zero truncation under an advanced upload cursor holes the
+// file exactly as transfer-vs-transfer interleaving would.
+func TestDirectMutationTransferInterleaving(t *testing.T) {
+	rig := newFileRig(t, true)
+	// live upload in flight
+	code, body := rig.postJSON(t, "/api/files/transfers", `{"instance":"local","direction":"upload","path":"/proj/guard.bin","total":8}`)
+	if code != 200 {
+		t.Fatalf("create upload: %d %v", code, body)
+	}
+	id, _ := body["id"].(string)
+	res := rig.do(t, "PUT", "/api/files/transfers/"+id+"/chunk", strings.NewReader("abcd"), map[string]string{"X-Chunk-Offset": "0"})
+	res.Body.Close()
+	if res.StatusCode != 200 {
+		t.Fatalf("chunk admit: %d", res.StatusCode)
+	}
+
+	// direct write — refused with the registered conflict shape
+	res = rig.do(t, "PUT", "/api/files/instances/local/write?path="+url.QueryEscape("/proj/guard.bin"), strings.NewReader("xx"), nil)
+	if res.StatusCode != 409 {
+		t.Fatalf("direct write during live transfer = %d, want 409", res.StatusCode)
+	}
+	res.Body.Close()
+	// delete — same guard
+	res = rig.do(t, "DELETE", "/api/files/instances/local?path="+url.QueryEscape("/proj/guard.bin"), nil, nil)
+	if res.StatusCode != 409 {
+		t.Fatalf("delete during live transfer = %d, want 409", res.StatusCode)
+	}
+	res.Body.Close()
+	// rename — both spellings guard
+	res = rig.do(t, "POST", "/api/files/instances/local/rename", strings.NewReader(`{"from":"/proj/guard.bin","to":"/proj/moved.bin"}`), nil)
+	if res.StatusCode != 409 {
+		t.Fatalf("rename-source during live transfer = %d, want 409", res.StatusCode)
+	}
+	res.Body.Close()
+
+	// cancel the transfer — the guard releases with the live state
+	res = rig.do(t, "POST", "/api/files/transfers/"+id+"/cancel", nil, nil)
+	res.Body.Close()
+	if res.StatusCode != 200 {
+		t.Fatalf("cancel: %d", res.StatusCode)
+	}
+	res = rig.do(t, "PUT", "/api/files/instances/local/write?path="+url.QueryEscape("/proj/guard.bin"), strings.NewReader("xx"), nil)
+	if res.StatusCode != 200 {
+		t.Fatalf("direct write after cancel = %d, want 200 — the guard must release", res.StatusCode)
+	}
+	res.Body.Close()
+}
+
+// TestControlActionsAuditActor — cancel/retry are user-initiated control
+// acts: the forensic record must carry WHO acted, not only the daemon's
+// system-principal outcome evidence.
+func TestControlActionsAuditActor(t *testing.T) {
+	rig := newFileRig(t, true)
+	code, body := rig.postJSON(t, "/api/files/transfers", `{"instance":"local","direction":"upload","path":"/proj/actor.bin","total":16}`)
+	if code != 200 {
+		t.Fatalf("create: %d", code)
+	}
+	id, _ := body["id"].(string)
+	res := rig.do(t, "POST", "/api/files/transfers/"+id+"/cancel", nil, nil)
+	res.Body.Close()
+	if res.StatusCode != 200 {
+		t.Fatalf("cancel: %d", res.StatusCode)
+	}
+	rows, err := rig.q.ListAudit(context.Background(), 200)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, row := range rows {
+		if row.Actor != "" && row.Actor != "system" && strings.Contains(row.Argv, "cancel") && strings.Contains(row.Argv, id) {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("no user-principal audit row records who cancelled — the control act is forensically anonymous")
+	}
+}
+
+// TestTransferRetentionPrunes — the boundedness contract: terminal rows
+// older than the window delete, their spools sweep in-step, live rows
+// are untouchable, and the pass evidence-audits itself.
+func TestTransferRetentionPrunes(t *testing.T) {
+	rig := newFileRig(t, true)
+	ctx := context.Background()
+	// seed: one old terminal row with a spool, one young terminal row,
+	// one live row
+	mk := func(id, state string) {
+		if _, err := rig.q.CreateFileTransfer(ctx, gen.CreateFileTransferParams{
+			ID: id, Instance: "local", Direction: "upload", Path: "/proj/" + id,
+			TotalBytes: sql.NullInt64{Int64: 4, Valid: true},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := rig.q.ActivateFileTransfer(ctx, gen.ActivateFileTransferParams{ID: id, Generation: 1}); err != nil {
+			t.Fatal(err)
+		}
+		if state != "active" {
+			if _, err := rig.q.FinishFileTransfer(ctx, gen.FinishFileTransferParams{
+				State: state, Error: "", CompletedBytes: 4,
+				TotalBytes: sql.NullInt64{Int64: 4, Valid: true}, ID: id, Generation: 1,
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	mk("old-done", "done")
+	mk("young-done", "done")
+	mk("live-one", "active")
+	// age the old row beyond the window
+	old := time.Now().UTC().AddDate(0, 0, -30).Format(transferTSFormat)
+	if _, err := rig.db.ExecContext(ctx, "UPDATE file_transfers SET updated_at = ? WHERE id = 'old-done'", old); err != nil {
+		t.Fatal(err)
+	}
+	// plant a spool for the old row
+	staging := filepath.Join(rig.dir, "file-staging")
+	os.MkdirAll(staging, 0700)
+	spool := filepath.Join(staging, "upload-old-done")
+	os.WriteFile(spool, []byte("dead"), 0600)
+
+	if err := rig.inner.PruneTerminalTransfersOnce(ctx, 7); err != nil {
+		t.Fatalf("prune pass: %v", err)
+	}
+	if _, err := rig.q.GetFileTransfer(ctx, "old-done"); err == nil {
+		t.Fatal("old terminal row survived the retention window")
+	}
+	if _, err := rig.q.GetFileTransfer(ctx, "young-done"); err != nil {
+		t.Fatal("young terminal row pruned — the window is not respected")
+	}
+	if _, err := rig.q.GetFileTransfer(ctx, "live-one"); err != nil {
+		t.Fatal("LIVE row pruned — retention killed resumable truth")
+	}
+	if _, err := os.Stat(spool); !os.IsNotExist(err) {
+		t.Fatal("pruned row's spool survived — leaked-until-boot shape")
+	}
+	// evidence row
+	rows, err := rig.q.ListAudit(ctx, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evidence := false
+	for _, row := range rows {
+		if row.Action == "audit.prune" && strings.Contains(row.Target, "file_transfers") {
+			evidence = true
+		}
+	}
+	if !evidence {
+		t.Fatal("no self-auditing evidence row — the retention contract is invisible")
 	}
 }

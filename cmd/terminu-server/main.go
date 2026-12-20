@@ -202,6 +202,12 @@ func run() error {
 		cfg.AuditProbeRetentionDays, retentionLog)
 	broker.StartProbeRetention(janitorCtx, q, br, "ssh.pin_identity_scrape",
 		cfg.AuditProbeRetentionDays, retentionLog)
+	// The transfer queue carries the same boundedness contract: terminal
+	// rows age out on the catalogued window, spools sweep in-step, and
+	// every pass evidence-audits itself. Table maintenance, not engine
+	// work — it runs whether or not the file manager is enabled, because
+	// rows can outlive the configuration that produced them.
+	srv.StartTransferRetention(janitorCtx, cfg.FileTransferRetentionDays, retentionLog)
 
 	sig := make(chan os.Signal, 2)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)

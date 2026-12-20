@@ -285,6 +285,22 @@ there is no undo`)) return;
 	}
 	async function retryTransfer(id: string) {
 		error = '';
+		// Byte truth is checked BEFORE opening the generation: a retried
+		// row goes live immediately, and a live row no bytes can ever
+		// reach is a zombie — worse, it holds the live-target index, so
+		// re-selecting the same file would conflict against it. The
+		// honest sequence is truth first, generation second.
+		const row = transfers.find((t) => t.id === id);
+		const pending = pendingUploads.get(id);
+		if (
+			row?.direction === 'upload' &&
+			!pending &&
+			(row.completed_bytes ?? 0) < (row.total_bytes ?? 0)
+		) {
+			error =
+				'upload byte truth lives in the client — the original file selection is gone. cancel this transfer, then re-select the file to upload it fresh.';
+			return;
+		}
 		try {
 			await api.fileTransferRetry(id);
 		} catch (e) {
@@ -292,24 +308,13 @@ there is no undo`)) return;
 			await refreshTransfers();
 			return;
 		}
-		// Upload retry only opens a new generation — the BYTES still have
-		// to flow, and they are client truth. Resume chunking from the
-		// server cursor when the file reference survives in this page;
-		// otherwise the honest answer is that byte truth died with it.
-		const row = transfers.find((t) => t.id === id);
-		const pending = pendingUploads.get(id);
-		if (row?.direction === 'upload') {
-			if (pending) {
-				const res = await api.fileTransfers();
-				const fresh = res.transfers.find((t) => t.id === id);
-				try {
-					await chunkUpload(id, pending, fresh?.completed_bytes ?? 0);
-				} catch (e) {
-					error = `resume ${pending.name}: ` + (e instanceof Error ? e.message : String(e));
-				}
-			} else if ((row.completed_bytes ?? 0) < (row.total_bytes ?? 0)) {
-				error =
-					'upload byte truth lives in the client — the original file selection is gone. re-select the file to upload it again.';
+		if (row?.direction === 'upload' && pending) {
+			const res = await api.fileTransfers();
+			const fresh = res.transfers.find((t) => t.id === id);
+			try {
+				await chunkUpload(id, pending, fresh?.completed_bytes ?? 0);
+			} catch (e) {
+				error = `resume ${pending.name}: ` + (e instanceof Error ? e.message : String(e));
 			}
 		}
 		await refreshTransfers();

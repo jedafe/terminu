@@ -52,6 +52,27 @@ func (q *Queries) CancelFileTransfer(ctx context.Context, arg CancelFileTransfer
 	return result.RowsAffected()
 }
 
+const countLiveFileTransfersByTarget = `-- name: CountLiveFileTransfersByTarget :one
+SELECT COUNT(*) FROM file_transfers
+WHERE instance = ? AND path = ? AND state IN ('queued','active')
+`
+
+type CountLiveFileTransfersByTargetParams struct {
+	Instance string `json:"instance"`
+	Path     string `json:"path"`
+}
+
+// The mutation-interleaving guard: direct writes/renames/deletes must
+// not interleave with a live chunked transfer of the same target - the
+// byte-salad shape the unique index prevents transfer-vs-transfer
+// applies exactly the same transfer-vs-direct.
+func (q *Queries) CountLiveFileTransfersByTarget(ctx context.Context, arg CountLiveFileTransfersByTargetParams) (int64, error) {
+	row := q.db.QueryRowContext(ctx, countLiveFileTransfersByTarget, arg.Instance, arg.Path)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
 const createFileBookmark = `-- name: CreateFileBookmark :one
 
 INSERT INTO file_bookmarks (id, instance, path, label, position)
@@ -347,16 +368,19 @@ func (q *Queries) ListLiveFileTransfers(ctx context.Context) ([]FileTransfer, er
 	return items, nil
 }
 
-const pruneTerminalFileTransfers = `-- name: PruneTerminalFileTransfers :exec
+const pruneTerminalFileTransfers = `-- name: PruneTerminalFileTransfers :execrows
 DELETE FROM file_transfers WHERE state IN ('done','error','cancelled')
     AND updated_at < ?
 `
 
 // Bounded queue history: terminal rows age out so the table does not
 // grow without limit; the audit log remains the permanent evidence.
-func (q *Queries) PruneTerminalFileTransfers(ctx context.Context, updatedAt string) error {
-	_, err := q.db.ExecContext(ctx, pruneTerminalFileTransfers, updatedAt)
-	return err
+func (q *Queries) PruneTerminalFileTransfers(ctx context.Context, updatedAt string) (int64, error) {
+	result, err := q.db.ExecContext(ctx, pruneTerminalFileTransfers, updatedAt)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }
 
 const retryFileTransfer = `-- name: RetryFileTransfer :execrows

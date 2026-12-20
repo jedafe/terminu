@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -30,6 +31,8 @@ import (
 
 type fileRig struct {
 	srv    *httptest.Server
+	inner  *Server
+	db     *sql.DB
 	q      *gen.Queries
 	cookie string
 	root   string
@@ -68,7 +71,7 @@ func newFileRig(t *testing.T, enableFiles bool) *fileRig {
 		mux:      http.NewServeMux(),
 		throttle: loginThrottle{fails: map[string][]time.Time{}},
 	}
-	rig := &fileRig{q: q, bus: bus, dir: dir}
+	rig := &fileRig{q: q, bus: bus, dir: dir, db: d, inner: s}
 	if enableFiles {
 		root := filepath.Join(dir, "root")
 		os.MkdirAll(root, 0755)
