@@ -7,23 +7,25 @@ package gen
 
 import (
 	"context"
+	"database/sql"
 )
 
 const createProfile = `-- name: CreateProfile :one
-INSERT INTO launch_profiles (name, tool, argv, env, cwd, resume_cmd, shell, variants)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-RETURNING id, name, tool, argv, env, cwd, resume_cmd, created_at, updated_at, shell, variants
+INSERT INTO launch_profiles (name, tool, argv, env, cwd, resume_cmd, shell, variants, project_id)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+RETURNING id, name, tool, argv, env, cwd, resume_cmd, created_at, updated_at, shell, variants, project_id
 `
 
 type CreateProfileParams struct {
-	Name      string `json:"name"`
-	Tool      string `json:"tool"`
-	Argv      string `json:"argv"`
-	Env       string `json:"env"`
-	Cwd       string `json:"cwd"`
-	ResumeCmd string `json:"resume_cmd"`
-	Shell     string `json:"shell"`
-	Variants  string `json:"variants"`
+	Name      string         `json:"name"`
+	Tool      string         `json:"tool"`
+	Argv      string         `json:"argv"`
+	Env       string         `json:"env"`
+	Cwd       string         `json:"cwd"`
+	ResumeCmd string         `json:"resume_cmd"`
+	Shell     string         `json:"shell"`
+	Variants  string         `json:"variants"`
+	ProjectID sql.NullString `json:"project_id"`
 }
 
 func (q *Queries) CreateProfile(ctx context.Context, arg CreateProfileParams) (LaunchProfile, error) {
@@ -36,6 +38,7 @@ func (q *Queries) CreateProfile(ctx context.Context, arg CreateProfileParams) (L
 		arg.ResumeCmd,
 		arg.Shell,
 		arg.Variants,
+		arg.ProjectID,
 	)
 	var i LaunchProfile
 	err := row.Scan(
@@ -50,6 +53,7 @@ func (q *Queries) CreateProfile(ctx context.Context, arg CreateProfileParams) (L
 		&i.UpdatedAt,
 		&i.Shell,
 		&i.Variants,
+		&i.ProjectID,
 	)
 	return i, err
 }
@@ -64,7 +68,7 @@ func (q *Queries) DeleteProfile(ctx context.Context, id int64) error {
 }
 
 const getProfile = `-- name: GetProfile :one
-SELECT id, name, tool, argv, env, cwd, resume_cmd, created_at, updated_at, shell, variants FROM launch_profiles WHERE id = ?
+SELECT id, name, tool, argv, env, cwd, resume_cmd, created_at, updated_at, shell, variants, project_id FROM launch_profiles WHERE id = ?
 `
 
 func (q *Queries) GetProfile(ctx context.Context, id int64) (LaunchProfile, error) {
@@ -82,12 +86,13 @@ func (q *Queries) GetProfile(ctx context.Context, id int64) (LaunchProfile, erro
 		&i.UpdatedAt,
 		&i.Shell,
 		&i.Variants,
+		&i.ProjectID,
 	)
 	return i, err
 }
 
 const listProfiles = `-- name: ListProfiles :many
-SELECT id, name, tool, argv, env, cwd, resume_cmd, created_at, updated_at, shell, variants FROM launch_profiles ORDER BY tool, name
+SELECT id, name, tool, argv, env, cwd, resume_cmd, created_at, updated_at, shell, variants, project_id FROM launch_profiles ORDER BY tool, name
 `
 
 func (q *Queries) ListProfiles(ctx context.Context) ([]LaunchProfile, error) {
@@ -111,6 +116,7 @@ func (q *Queries) ListProfiles(ctx context.Context) ([]LaunchProfile, error) {
 			&i.UpdatedAt,
 			&i.Shell,
 			&i.Variants,
+			&i.ProjectID,
 		); err != nil {
 			return nil, err
 		}
@@ -127,21 +133,22 @@ func (q *Queries) ListProfiles(ctx context.Context) ([]LaunchProfile, error) {
 
 const updateProfile = `-- name: UpdateProfile :exec
 UPDATE launch_profiles SET name = ?, tool = ?, argv = ?, env = ?, cwd = ?,
-    resume_cmd = ?, shell = ?, variants = ?,
+    resume_cmd = ?, shell = ?, variants = ?, project_id = ?,
     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
 WHERE id = ?
 `
 
 type UpdateProfileParams struct {
-	Name      string `json:"name"`
-	Tool      string `json:"tool"`
-	Argv      string `json:"argv"`
-	Env       string `json:"env"`
-	Cwd       string `json:"cwd"`
-	ResumeCmd string `json:"resume_cmd"`
-	Shell     string `json:"shell"`
-	Variants  string `json:"variants"`
-	ID        int64  `json:"id"`
+	Name      string         `json:"name"`
+	Tool      string         `json:"tool"`
+	Argv      string         `json:"argv"`
+	Env       string         `json:"env"`
+	Cwd       string         `json:"cwd"`
+	ResumeCmd string         `json:"resume_cmd"`
+	Shell     string         `json:"shell"`
+	Variants  string         `json:"variants"`
+	ProjectID sql.NullString `json:"project_id"`
+	ID        int64          `json:"id"`
 }
 
 func (q *Queries) UpdateProfile(ctx context.Context, arg UpdateProfileParams) error {
@@ -154,6 +161,7 @@ func (q *Queries) UpdateProfile(ctx context.Context, arg UpdateProfileParams) er
 		arg.ResumeCmd,
 		arg.Shell,
 		arg.Variants,
+		arg.ProjectID,
 		arg.ID,
 	)
 	return err

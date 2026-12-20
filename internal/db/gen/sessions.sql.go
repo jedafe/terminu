@@ -23,23 +23,24 @@ func (q *Queries) CountLiveSessions(ctx context.Context) (int64, error) {
 }
 
 const createSession = `-- name: CreateSession :exec
-INSERT INTO sessions (id, name, target_kind, target_id, cwd, shell, state, workspace_id, cols, rows, tool, argv)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+INSERT INTO sessions (id, name, target_kind, target_id, cwd, shell, state, workspace_id, project_id, cols, rows, tool, argv)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 `
 
 type CreateSessionParams struct {
-	ID          string        `json:"id"`
-	Name        string        `json:"name"`
-	TargetKind  string        `json:"target_kind"`
-	TargetID    string        `json:"target_id"`
-	Cwd         string        `json:"cwd"`
-	Shell       string        `json:"shell"`
-	State       string        `json:"state"`
-	WorkspaceID sql.NullInt64 `json:"workspace_id"`
-	Cols        int64         `json:"cols"`
-	Rows        int64         `json:"rows"`
-	Tool        string        `json:"tool"`
-	Argv        string        `json:"argv"`
+	ID          string         `json:"id"`
+	Name        string         `json:"name"`
+	TargetKind  string         `json:"target_kind"`
+	TargetID    string         `json:"target_id"`
+	Cwd         string         `json:"cwd"`
+	Shell       string         `json:"shell"`
+	State       string         `json:"state"`
+	WorkspaceID sql.NullInt64  `json:"workspace_id"`
+	ProjectID   sql.NullString `json:"project_id"`
+	Cols        int64          `json:"cols"`
+	Rows        int64          `json:"rows"`
+	Tool        string         `json:"tool"`
+	Argv        string         `json:"argv"`
 }
 
 func (q *Queries) CreateSession(ctx context.Context, arg CreateSessionParams) error {
@@ -52,6 +53,7 @@ func (q *Queries) CreateSession(ctx context.Context, arg CreateSessionParams) er
 		arg.Shell,
 		arg.State,
 		arg.WorkspaceID,
+		arg.ProjectID,
 		arg.Cols,
 		arg.Rows,
 		arg.Tool,
@@ -93,7 +95,7 @@ func (q *Queries) DeleteSessionLog(ctx context.Context, sessionID string) error 
 }
 
 const getSession = `-- name: GetSession :one
-SELECT id, name, target_kind, target_id, cwd, shell, state, exit_code, workspace_id, cols, "rows", created_at, detached_at, ended_at, tool, argv, process_truth_at, generation_key, generation_instance, input_epoch, input_highwater, input_final_through, input_evicted_through FROM sessions WHERE id = ?
+SELECT id, name, target_kind, target_id, cwd, shell, state, exit_code, workspace_id, cols, "rows", created_at, detached_at, ended_at, tool, argv, process_truth_at, generation_key, generation_instance, input_epoch, input_highwater, input_final_through, input_evicted_through, project_id FROM sessions WHERE id = ?
 `
 
 func (q *Queries) GetSession(ctx context.Context, id string) (Session, error) {
@@ -123,12 +125,13 @@ func (q *Queries) GetSession(ctx context.Context, id string) (Session, error) {
 		&i.InputHighwater,
 		&i.InputFinalThrough,
 		&i.InputEvictedThrough,
+		&i.ProjectID,
 	)
 	return i, err
 }
 
 const listEndedAgentSessions = `-- name: ListEndedAgentSessions :many
-SELECT id, name, target_kind, target_id, cwd, shell, state, exit_code, workspace_id, cols, "rows", created_at, detached_at, ended_at, tool, argv, process_truth_at, generation_key, generation_instance, input_epoch, input_highwater, input_final_through, input_evicted_through FROM sessions
+SELECT id, name, target_kind, target_id, cwd, shell, state, exit_code, workspace_id, cols, "rows", created_at, detached_at, ended_at, tool, argv, process_truth_at, generation_key, generation_instance, input_epoch, input_highwater, input_final_through, input_evicted_through, project_id FROM sessions
 WHERE tool != '' AND state IN ('done','error')
   AND ended_at > strftime('%Y-%m-%dT%H:%M:%fZ','now','-1 hour')
 ORDER BY ended_at DESC LIMIT 20
@@ -169,6 +172,7 @@ func (q *Queries) ListEndedAgentSessions(ctx context.Context) ([]Session, error)
 			&i.InputHighwater,
 			&i.InputFinalThrough,
 			&i.InputEvictedThrough,
+			&i.ProjectID,
 		); err != nil {
 			return nil, err
 		}
@@ -184,7 +188,7 @@ func (q *Queries) ListEndedAgentSessions(ctx context.Context) ([]Session, error)
 }
 
 const listSessions = `-- name: ListSessions :many
-SELECT id, name, target_kind, target_id, cwd, shell, state, exit_code, workspace_id, cols, "rows", created_at, detached_at, ended_at, tool, argv, process_truth_at, generation_key, generation_instance, input_epoch, input_highwater, input_final_through, input_evicted_through FROM sessions ORDER BY created_at DESC
+SELECT id, name, target_kind, target_id, cwd, shell, state, exit_code, workspace_id, cols, "rows", created_at, detached_at, ended_at, tool, argv, process_truth_at, generation_key, generation_instance, input_epoch, input_highwater, input_final_through, input_evicted_through, project_id FROM sessions ORDER BY created_at DESC
 `
 
 func (q *Queries) ListSessions(ctx context.Context) ([]Session, error) {
@@ -220,6 +224,7 @@ func (q *Queries) ListSessions(ctx context.Context) ([]Session, error) {
 			&i.InputHighwater,
 			&i.InputFinalThrough,
 			&i.InputEvictedThrough,
+			&i.ProjectID,
 		); err != nil {
 			return nil, err
 		}

@@ -147,17 +147,18 @@ type Fixture struct {
 }
 
 type LaunchProfile struct {
-	ID        int64  `json:"id"`
-	Name      string `json:"name"`
-	Tool      string `json:"tool"`
-	Argv      string `json:"argv"`
-	Env       string `json:"env"`
-	Cwd       string `json:"cwd"`
-	ResumeCmd string `json:"resume_cmd"`
-	CreatedAt string `json:"created_at"`
-	UpdatedAt string `json:"updated_at"`
-	Shell     string `json:"shell"`
-	Variants  string `json:"variants"`
+	ID        int64          `json:"id"`
+	Name      string         `json:"name"`
+	Tool      string         `json:"tool"`
+	Argv      string         `json:"argv"`
+	Env       string         `json:"env"`
+	Cwd       string         `json:"cwd"`
+	ResumeCmd string         `json:"resume_cmd"`
+	CreatedAt string         `json:"created_at"`
+	UpdatedAt string         `json:"updated_at"`
+	Shell     string         `json:"shell"`
+	Variants  string         `json:"variants"`
+	ProjectID sql.NullString `json:"project_id"`
 }
 
 type Node struct {
@@ -231,6 +232,55 @@ type NodeOp struct {
 	UpdatedAt    string         `json:"updated_at"`
 }
 
+type Project struct {
+	ID           string `json:"id"`
+	Name         string `json:"name"`
+	Purpose      string `json:"purpose"`
+	Stage        string `json:"stage"`
+	RepoState    string `json:"repo_state"`
+	Rigor        string `json:"rigor"`
+	CorpusDir    string `json:"corpus_dir"`
+	Instance     string `json:"instance"`
+	RootPath     string `json:"root_path"`
+	RootKey      string `json:"root_key"`
+	StackJson    string `json:"stack_json"`
+	AgentsJson   string `json:"agents_json"`
+	SurfacesJson string `json:"surfaces_json"`
+	BridgesJson  string `json:"bridges_json"`
+	CreatedBy    string `json:"created_by"`
+	CreatedAt    string `json:"created_at"`
+	UpdatedAt    string `json:"updated_at"`
+}
+
+type ProjectHealthRun struct {
+	ID           string `json:"id"`
+	ProjectID    string `json:"project_id"`
+	TriggerKind  string `json:"trigger_kind"`
+	State        string `json:"state"`
+	FileCount    int64  `json:"file_count"`
+	ByteCount    int64  `json:"byte_count"`
+	Capped       int64  `json:"capped"`
+	FindingsJson string `json:"findings_json"`
+	RepairPrompt string `json:"repair_prompt"`
+	Error        string `json:"error"`
+	StartedAt    string `json:"started_at"`
+	FinishedAt   string `json:"finished_at"`
+}
+
+type ProjectScope struct {
+	ID          string         `json:"id"`
+	ProjectID   string         `json:"project_id"`
+	SessionID   string         `json:"session_id"`
+	TaskRef     string         `json:"task_ref"`
+	ScopeText   string         `json:"scope_text"`
+	PathsJson   string         `json:"paths_json"`
+	Status      string         `json:"status"`
+	DeclaredBy  string         `json:"declared_by"`
+	CreatedAt   string         `json:"created_at"`
+	UpdatedAt   string         `json:"updated_at"`
+	CompletedAt sql.NullString `json:"completed_at"`
+}
+
 type Session struct {
 	ID                  string         `json:"id"`
 	Name                string         `json:"name"`
@@ -255,6 +305,7 @@ type Session struct {
 	InputHighwater      int64          `json:"input_highwater"`
 	InputFinalThrough   int64          `json:"input_final_through"`
 	InputEvictedThrough sql.NullInt64  `json:"input_evicted_through"`
+	ProjectID           sql.NullString `json:"project_id"`
 }
 
 type SessionStateLog struct {
@@ -294,4 +345,5 @@ type Workspace struct {
 	Layout          string         `json:"layout"`
 	LastOpenSession sql.NullString `json:"last_open_session"`
 	UpdatedAt       string         `json:"updated_at"`
+	ProjectID       sql.NullString `json:"project_id"`
 }

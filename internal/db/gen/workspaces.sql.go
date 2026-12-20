@@ -11,7 +11,7 @@ import (
 )
 
 const getWorkspace = `-- name: GetWorkspace :one
-SELECT id, name, layout, last_open_session, updated_at FROM workspaces WHERE id = ?
+SELECT id, name, layout, last_open_session, updated_at, project_id FROM workspaces WHERE id = ?
 `
 
 func (q *Queries) GetWorkspace(ctx context.Context, id int64) (Workspace, error) {
@@ -23,12 +23,13 @@ func (q *Queries) GetWorkspace(ctx context.Context, id int64) (Workspace, error)
 		&i.Layout,
 		&i.LastOpenSession,
 		&i.UpdatedAt,
+		&i.ProjectID,
 	)
 	return i, err
 }
 
 const listWorkspaces = `-- name: ListWorkspaces :many
-SELECT id, name, layout, last_open_session, updated_at FROM workspaces ORDER BY name
+SELECT id, name, layout, last_open_session, updated_at, project_id FROM workspaces ORDER BY name
 `
 
 func (q *Queries) ListWorkspaces(ctx context.Context) ([]Workspace, error) {
@@ -46,6 +47,7 @@ func (q *Queries) ListWorkspaces(ctx context.Context) ([]Workspace, error) {
 			&i.Layout,
 			&i.LastOpenSession,
 			&i.UpdatedAt,
+			&i.ProjectID,
 		); err != nil {
 			return nil, err
 		}
@@ -61,12 +63,13 @@ func (q *Queries) ListWorkspaces(ctx context.Context) ([]Workspace, error) {
 }
 
 const upsertWorkspace = `-- name: UpsertWorkspace :exec
-INSERT INTO workspaces (id, name, layout, last_open_session)
-VALUES (?, ?, ?, ?)
+INSERT INTO workspaces (id, name, layout, last_open_session, project_id)
+VALUES (?, ?, ?, ?, ?)
 ON CONFLICT(id) DO UPDATE SET
     name = excluded.name,
     layout = excluded.layout,
     last_open_session = excluded.last_open_session,
+    project_id = excluded.project_id,
     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
 `
 
@@ -75,6 +78,7 @@ type UpsertWorkspaceParams struct {
 	Name            string         `json:"name"`
 	Layout          string         `json:"layout"`
 	LastOpenSession sql.NullString `json:"last_open_session"`
+	ProjectID       sql.NullString `json:"project_id"`
 }
 
 func (q *Queries) UpsertWorkspace(ctx context.Context, arg UpsertWorkspaceParams) error {
@@ -83,6 +87,7 @@ func (q *Queries) UpsertWorkspace(ctx context.Context, arg UpsertWorkspaceParams
 		arg.Name,
 		arg.Layout,
 		arg.LastOpenSession,
+		arg.ProjectID,
 	)
 	return err
 }
