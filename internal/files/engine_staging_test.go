@@ -125,11 +125,11 @@ func (f *flakyWrite) Rename(ctx context.Context, from, to string) error {
 func (f *flakyWrite) Delete(ctx context.Context, path string, recursive bool) error {
 	return f.inner.Delete(ctx, path, recursive)
 }
-func (f *flakyWrite) RequiresUploadStaging() bool      { return true }
+func (f *flakyWrite) RequiresUploadStaging() bool { return true }
 func (f *flakyWrite) CanonicalPath(ctx context.Context, path string) string {
 	return f.inner.CanonicalPath(ctx, path)
 }
-func (f *flakyWrite) TransferPath(path string) string  { return f.inner.TransferPath(path) }
+func (f *flakyWrite) TransferPath(path string) string { return f.inner.TransferPath(path) }
 
 func TestFlushFailureRetryReflushesFromSpool(t *testing.T) {
 	fx := newStagingFixture(t)
@@ -222,11 +222,11 @@ func (b *blockingWrite) Rename(ctx context.Context, from, to string) error {
 func (b *blockingWrite) Delete(ctx context.Context, path string, recursive bool) error {
 	return b.inner.Delete(ctx, path, recursive)
 }
-func (b *blockingWrite) RequiresUploadStaging() bool      { return true }
+func (b *blockingWrite) RequiresUploadStaging() bool { return true }
 func (b *blockingWrite) CanonicalPath(ctx context.Context, path string) string {
 	return b.inner.CanonicalPath(ctx, path)
 }
-func (b *blockingWrite) TransferPath(path string) string  { return b.inner.TransferPath(path) }
+func (b *blockingWrite) TransferPath(path string) string { return b.inner.TransferPath(path) }
 
 // TestCancelDuringFlushNeverLies — the P6 contract: a cancel arriving
 // while the final object write is in flight must never produce the

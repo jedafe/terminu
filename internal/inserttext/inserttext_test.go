@@ -280,10 +280,10 @@ func TestSanitizeUnicodePolicyMatrix(t *testing.T) {
 		{"emoji variation selector", "ls \u2764\ufe0f-file", ""},
 		{"cjk supplementary variation selector", "ls \u8fa3\U000e0100-file", ""},
 		{"heart-on-fire vs-zwj chain", "ls \u2764\ufe0f\u200d\U0001f525", ""}, // base+VS16+ZWJ+base — the neighbor test looks through the selector
-		{"complete keycap sequence", "ls 1\ufe0f\u20e3-file", ""},            // digit+FE0F+U+20E3 renders VISIBLY — no invisibility to abuse
+		{"complete keycap sequence", "ls 1\ufe0f\u20e3-file", ""},             // digit+FE0F+U+20E3 renders VISIBLY — no invisibility to abuse
 		{"complete keycap hash", "ls #\ufe0f\u20e3", ""},
 		{"family emoji multi-zwj chain", "\U0001f468\u200d\U0001f469\u200d\U0001f467\u200d\U0001f466", ""}, // family: man+ZWJ+woman+ZWJ+girl+ZWJ+boy
-		{"indic consonant conjunct", "\u0915\u094d\u200d\u0937", ""},            // ka+virama+ZWJ+ssa — Devanagari shaping reality
+		{"indic consonant conjunct", "\u0915\u094d\u200d\u0937", ""},                                       // ka+virama+ZWJ+ssa — Devanagari shaping reality
 		{"flag regional indicators", "\U0001f1fa\U0001f1f8", ""},
 		{"complete keycap star", "ls *\ufe0f\u20e3", ""},
 		// Refused — the narrowed deception channel: exception runes with

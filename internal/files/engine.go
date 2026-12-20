@@ -259,7 +259,7 @@ func (e *Engine) CreateDownload(ctx context.Context, id, instance, path, creator
 		ID: id, Instance: instance, Direction: "download", Path: path, KeyPath: keyPath,
 		TotalBytes:     sql.NullInt64{Int64: meta.Size, Valid: true},
 		SourceIdentity: sourceIdentityOf(meta),
-		CreatedBy:       creator,
+		CreatedBy:      creator,
 	})
 }
 

@@ -142,4 +142,3 @@ func frameWithType(typ byte, body []byte) []byte {
 	frame = append(frame, body...)
 	return frame
 }
-
