@@ -54,20 +54,24 @@ func (q *Queries) CancelFileTransfer(ctx context.Context, arg CancelFileTransfer
 
 const countLiveFileTransfersByTarget = `-- name: CountLiveFileTransfersByTarget :one
 SELECT COUNT(*) FROM file_transfers
-WHERE instance = ? AND path = ? AND state IN ('queued','active')
+WHERE instance = ? AND key_path = ? AND state IN ('queued','active') AND direction = 'upload'
 `
 
 type CountLiveFileTransfersByTargetParams struct {
 	Instance string `json:"instance"`
-	Path     string `json:"path"`
+	KeyPath  string `json:"key_path"`
 }
 
 // The mutation-interleaving guard: direct writes/renames/deletes must
-// not interleave with a live chunked transfer of the same target - the
+// not interleave with a live chunked UPLOAD of the same target - the
 // byte-salad shape the unique index prevents transfer-vs-transfer
-// applies exactly the same transfer-vs-direct.
+// applies exactly the same transfer-vs-direct. Downloads are deliberately
+// absent: a download never writes its target, and source mutation during
+// one is detected honestly by the row's identity validation - blocking
+// legitimate edits for the duration of a read would over-confine the
+// operator for no byte-truth benefit.
 func (q *Queries) CountLiveFileTransfersByTarget(ctx context.Context, arg CountLiveFileTransfersByTargetParams) (int64, error) {
-	row := q.db.QueryRowContext(ctx, countLiveFileTransfersByTarget, arg.Instance, arg.Path)
+	row := q.db.QueryRowContext(ctx, countLiveFileTransfersByTarget, arg.Instance, arg.KeyPath)
 	var count int64
 	err := row.Scan(&count)
 	return count, err
@@ -111,17 +115,20 @@ func (q *Queries) CreateFileBookmark(ctx context.Context, arg CreateFileBookmark
 }
 
 const createFileTransfer = `-- name: CreateFileTransfer :one
-INSERT INTO file_transfers (id, instance, direction, path, total_bytes)
-VALUES (?, ?, ?, ?, ?)
-RETURNING id, instance, direction, path, total_bytes, completed_bytes, state, generation, error, created_at, updated_at
+INSERT INTO file_transfers (id, instance, direction, path, key_path, total_bytes, upload_integrity, source_identity)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+RETURNING id, instance, direction, path, total_bytes, completed_bytes, state, generation, error, created_at, updated_at, key_path, upload_integrity, source_identity
 `
 
 type CreateFileTransferParams struct {
-	ID         string        `json:"id"`
-	Instance   string        `json:"instance"`
-	Direction  string        `json:"direction"`
-	Path       string        `json:"path"`
-	TotalBytes sql.NullInt64 `json:"total_bytes"`
+	ID              string        `json:"id"`
+	Instance        string        `json:"instance"`
+	Direction       string        `json:"direction"`
+	Path            string        `json:"path"`
+	KeyPath         string        `json:"key_path"`
+	TotalBytes      sql.NullInt64 `json:"total_bytes"`
+	UploadIntegrity string        `json:"upload_integrity"`
+	SourceIdentity  string        `json:"source_identity"`
 }
 
 func (q *Queries) CreateFileTransfer(ctx context.Context, arg CreateFileTransferParams) (FileTransfer, error) {
@@ -130,7 +137,10 @@ func (q *Queries) CreateFileTransfer(ctx context.Context, arg CreateFileTransfer
 		arg.Instance,
 		arg.Direction,
 		arg.Path,
+		arg.KeyPath,
 		arg.TotalBytes,
+		arg.UploadIntegrity,
+		arg.SourceIdentity,
 	)
 	var i FileTransfer
 	err := row.Scan(
@@ -145,6 +155,9 @@ func (q *Queries) CreateFileTransfer(ctx context.Context, arg CreateFileTransfer
 		&i.Error,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.KeyPath,
+		&i.UploadIntegrity,
+		&i.SourceIdentity,
 	)
 	return i, err
 }
@@ -197,7 +210,7 @@ func (q *Queries) FinishFileTransfer(ctx context.Context, arg FinishFileTransfer
 }
 
 const getFileTransfer = `-- name: GetFileTransfer :one
-SELECT id, instance, direction, path, total_bytes, completed_bytes, state, generation, error, created_at, updated_at FROM file_transfers WHERE id = ?
+SELECT id, instance, direction, path, total_bytes, completed_bytes, state, generation, error, created_at, updated_at, key_path, upload_integrity, source_identity FROM file_transfers WHERE id = ?
 `
 
 func (q *Queries) GetFileTransfer(ctx context.Context, id string) (FileTransfer, error) {
@@ -215,6 +228,9 @@ func (q *Queries) GetFileTransfer(ctx context.Context, id string) (FileTransfer,
 		&i.Error,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.KeyPath,
+		&i.UploadIntegrity,
+		&i.SourceIdentity,
 	)
 	return i, err
 }
@@ -288,7 +304,7 @@ func (q *Queries) ListFileBookmarksByInstance(ctx context.Context, instance stri
 }
 
 const listFileTransfers = `-- name: ListFileTransfers :many
-SELECT id, instance, direction, path, total_bytes, completed_bytes, state, generation, error, created_at, updated_at FROM file_transfers ORDER BY created_at DESC
+SELECT id, instance, direction, path, total_bytes, completed_bytes, state, generation, error, created_at, updated_at, key_path, upload_integrity, source_identity FROM file_transfers ORDER BY created_at DESC
 `
 
 func (q *Queries) ListFileTransfers(ctx context.Context) ([]FileTransfer, error) {
@@ -312,6 +328,9 @@ func (q *Queries) ListFileTransfers(ctx context.Context) ([]FileTransfer, error)
 			&i.Error,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+			&i.KeyPath,
+			&i.UploadIntegrity,
+			&i.SourceIdentity,
 		); err != nil {
 			return nil, err
 		}
@@ -327,7 +346,7 @@ func (q *Queries) ListFileTransfers(ctx context.Context) ([]FileTransfer, error)
 }
 
 const listLiveFileTransfers = `-- name: ListLiveFileTransfers :many
-SELECT id, instance, direction, path, total_bytes, completed_bytes, state, generation, error, created_at, updated_at FROM file_transfers WHERE state IN ('queued','active') ORDER BY created_at
+SELECT id, instance, direction, path, total_bytes, completed_bytes, state, generation, error, created_at, updated_at, key_path, upload_integrity, source_identity FROM file_transfers WHERE state IN ('queued','active') ORDER BY created_at
 `
 
 // The engine's recovery read: work that was live across a restart is
@@ -354,6 +373,9 @@ func (q *Queries) ListLiveFileTransfers(ctx context.Context) ([]FileTransfer, er
 			&i.Error,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+			&i.KeyPath,
+			&i.UploadIntegrity,
+			&i.SourceIdentity,
 		); err != nil {
 			return nil, err
 		}
@@ -420,6 +442,34 @@ func (q *Queries) UpdateFileTransferProgress(ctx context.Context, arg UpdateFile
 	_, err := q.db.ExecContext(ctx, updateFileTransferProgress,
 		arg.CompletedBytes,
 		arg.TotalBytes,
+		arg.ID,
+		arg.Generation,
+	)
+	return err
+}
+
+const updateFileTransferUploadProgress = `-- name: UpdateFileTransferUploadProgress :exec
+UPDATE file_transfers SET completed_bytes = ?, total_bytes = ?, upload_integrity = ?,
+    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+WHERE id = ? AND generation = ? AND state = 'active'
+`
+
+type UpdateFileTransferUploadProgressParams struct {
+	CompletedBytes  int64         `json:"completed_bytes"`
+	TotalBytes      sql.NullInt64 `json:"total_bytes"`
+	UploadIntegrity string        `json:"upload_integrity"`
+	ID              string        `json:"id"`
+	Generation      int64         `json:"generation"`
+}
+
+// Upload byte truth plus the durable hash-chain state. The chain is what
+// lets completion verify that externally mutated destination bytes never
+// masquerade as the uploaded image.
+func (q *Queries) UpdateFileTransferUploadProgress(ctx context.Context, arg UpdateFileTransferUploadProgressParams) error {
+	_, err := q.db.ExecContext(ctx, updateFileTransferUploadProgress,
+		arg.CompletedBytes,
+		arg.TotalBytes,
+		arg.UploadIntegrity,
 		arg.ID,
 		arg.Generation,
 	)

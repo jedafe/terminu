@@ -76,11 +76,35 @@ func mapSFTPError(err error) error {
 	return err
 }
 
-// CanonicalPath — remote posix truth cleans lexically exactly like the
-// local provider: the sshd resolves ./..//-shaped spellings to one
-// underlying file, so the dedupe key must collapse them too.
+// TransferPath is exact operation truth: the remote sshd resolves ".."
+// after symlink substitution, so lexical cleaning is NOT a semantics-
+// preserving rewrite. Transfer rows therefore carry the caller's spelling
+// verbatim; CanonicalPath remains the conservative dedupe key.
+func (p *SFTP) TransferPath(path string) string { return path }
+
+// CanonicalPath is the conservative dedupe key. Lexical cleaning collapses
+// even ".." because in the ordinary no-terminal-symlink case those
+// spellings are one file and missing that alias corrupts bytes. When a
+// symlink makes them distinct, the result is a safe false conflict, never
+// a false route: operation spelling is TransferPath, not this key.
 func (p *SFTP) CanonicalPath(path string) string {
 	return pathCleanPOSIX(path)
+}
+
+// sftpMeta maps wire stat truth. SFTPv3 carries no inode or object-version
+// identity, and its mtime granularity is SECONDS — size+mtime is the
+// strongest honest mutation evidence the protocol exposes, and it is
+// deliberately priced as such: a same-size rewrite inside one wire second
+// is undetectable over sftp. The engine treats the evidence as best-effort
+// exactly for what it is; operators needing hard mutation proof use local
+// or object-storage instances whose evidence is stronger.
+func sftpMeta(info os.FileInfo) FileMeta {
+	return FileMeta{
+		Kind:     kindOf(info.Mode()),
+		Size:     info.Size(),
+		ModTime:  info.ModTime(),
+		Identity: fmt.Sprintf("size:%d:mtime:%d", info.Size(), info.ModTime().UnixNano()),
+	}
 }
 
 func (p *SFTP) List(ctx context.Context, path string) ([]FileEntry, error) {
@@ -129,13 +153,28 @@ func (p *SFTP) Stat(ctx context.Context, path string) (FileMeta, error) {
 		if err != nil {
 			return mapSFTPError(err)
 		}
-		kind := kindOf(info.Mode())
-		meta = FileMeta{Kind: kind, Size: info.Size(), ModTime: info.ModTime()}
-		if kind == KindSymlink {
+		meta = sftpMeta(info)
+		if meta.Kind == KindSymlink {
 			if target, err := c.ReadLink(path); err == nil {
 				meta.Target = target
 			}
 		}
+		return nil
+	})
+	return meta, err
+}
+
+// StatFollow is transfer metadata truth for the object read/write will
+// reach after terminal symlink resolution — c.Stat, deliberately distinct
+// from the file manager's lstat-shaped object truth.
+func (p *SFTP) StatFollow(ctx context.Context, path string) (FileMeta, error) {
+	var meta FileMeta
+	err := p.withClient(ctx, func(c *sftp.Client) error {
+		info, err := c.Stat(path)
+		if err != nil {
+			return mapSFTPError(err)
+		}
+		meta = sftpMeta(info)
 		return nil
 	})
 	return meta, err

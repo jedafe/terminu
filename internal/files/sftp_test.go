@@ -11,6 +11,9 @@ import (
 	"testing"
 
 	"github.com/pkg/sftp"
+
+	"github.com/jedafe/terminu/internal/db"
+	"github.com/jedafe/terminu/internal/db/gen"
 )
 
 // Ref: .teos/sections/07-file-manager.md — SFTP provider tests run the
@@ -245,5 +248,129 @@ func TestSFTPPermissionMapping(t *testing.T) {
 	missing := mapSFTPError(&sftp.StatusError{Code: 2})
 	if !errors.Is(missing, ErrNotExist) {
 		t.Fatalf("wire missing-file error = %v, want ErrNotExist", missing)
+	}
+}
+
+// sftpEngineFixture wires the transfer engine against the pipe-served
+// SFTP provider — the same matrix shape as the local engine fixture, but
+// every byte crosses the real protocol.
+func sftpEngineFixture(t *testing.T) (*Engine, *gen.Queries, string) {
+	t.Helper()
+	base := t.TempDir()
+	root := filepath.Join(base, "root")
+	if err := os.MkdirAll(root, 0755); err != nil {
+		t.Fatal(err)
+	}
+	prov := sftpPipeProvider(t, root)
+	d, err := db.Open(context.Background(), filepath.Join(base, "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { d.Close() })
+	q := gen.New(d)
+	resolve := func(ctx context.Context, instance string) (StorageProvider, error) {
+		return prov, nil
+	}
+	eng := NewEngine(q, resolve, nil, EngineConfig{
+		ChunkBytes: 1024, MaxInFlight: 2, StagingDir: filepath.Join(base, "staging"),
+	})
+	return eng, q, root
+}
+
+// TestSFTPTransferPathPreservesDotDotSemantics — the review's routing
+// defect. Remote posix resolves ".." AFTER symlink substitution: when
+// a/c is a symlink into x/y, the spelling a/c/../b names x/b, NOT a/b.
+// Lexically rewriting the operation path routes bytes to the wrong file.
+// The transfer row must carry the caller's exact spelling and the bytes
+// must land where kernel semantics put them.
+func TestSFTPTransferPathPreservesDotDotSemantics(t *testing.T) {
+	eng, _, root := sftpEngineFixture(t)
+	ctx := context.Background()
+
+	// Layout: x/y is a real directory; a/c symlinks to it. Kernel truth:
+	// a/c/../b pops inside the symlink TARGET — x/b.
+	os.MkdirAll(filepath.Join(root, "x", "y"), 0755)
+	os.MkdirAll(filepath.Join(root, "a"), 0755)
+	if err := os.Symlink(filepath.Join(root, "x", "y"), filepath.Join(root, "a", "c")); err != nil {
+		t.Fatal(err)
+	}
+
+	// The spelling must be concatenated, never Joined — Join would clean
+	// away the very semantics under test.
+	spelling := root + "/a/c/../b"
+	row, err := eng.CreateUpload(ctx, "t1", "sftp", spelling, 4)
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if row.Path != spelling {
+		t.Fatalf("operation spelling rewritten: %q — the routing defect is back", row.Path)
+	}
+	want := root + "/a/b"
+	if row.KeyPath != want {
+		t.Fatalf("dedupe key = %q, want lexically-cleaned %q", row.KeyPath, want)
+	}
+
+	if _, err := eng.AdmitChunk(ctx, "t1", 0, strings.NewReader("data")); err != nil {
+		t.Fatalf("admit: %v", err)
+	}
+	// Bytes must land at x/b — the kernel-semantic resolution — never
+	// at the lexically collapsed a/b.
+	if got, err := os.ReadFile(filepath.Join(root, "x", "b")); err != nil || string(got) != "data" {
+		t.Fatalf("kernel-semantic target wrong: %q %v", got, err)
+	}
+	if _, err := os.Lstat(filepath.Join(root, "a", "b")); !os.IsNotExist(err) {
+		t.Fatal("bytes materialized at the lexically collapsed path — remote posix semantics violated")
+	}
+}
+
+// TestSFTPDotDotDedupeIsConservative — the two spellings a/c/../b and
+// a/b CAN be distinct files under symlink semantics, yet they share one
+// dedupe key. That direction is deliberate: a false conflict is a safe
+// refusal, while a missed alias is the corruption direction. The test
+// pins the conservative refusal so a future "smarter" key cannot quietly
+// reintroduce the aliasing hole.
+func TestSFTPDotDotDedupeIsConservative(t *testing.T) {
+	eng, _, root := sftpEngineFixture(t)
+	ctx := context.Background()
+	os.MkdirAll(filepath.Join(root, "x", "y"), 0755)
+	os.MkdirAll(filepath.Join(root, "a"), 0755)
+	if err := os.Symlink(filepath.Join(root, "x", "y"), filepath.Join(root, "a", "c")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.CreateUpload(ctx, "t1", "sftp", root+"/a/c/../b", 4); err != nil {
+		t.Fatal(err)
+	}
+	// The plain spelling keys identically even though symlink semantics
+	// would route it elsewhere — refusal, never concurrent interleaving.
+	if _, err := eng.CreateUpload(ctx, "t2", "sftp", root+"/a/b", 4); err == nil {
+		t.Fatal("conservative dedupe must refuse the second live target")
+	}
+}
+
+// TestSFTPStatFollowResolvesTerminalSymlink — transfer metadata truth:
+// Stat remains lstat-shaped object truth for the file manager while
+// StatFollow answers for the object reads/writes actually reach.
+func TestSFTPStatFollowResolvesTerminalSymlink(t *testing.T) {
+	p, root := sftpFixture(t)
+	ctx := context.Background()
+	if err := os.Symlink(filepath.Join(root, "hello.txt"), filepath.Join(root, "follow-me")); err != nil {
+		t.Fatal(err)
+	}
+	obj, err := p.Stat(ctx, filepath.Join(root, "follow-me"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if obj.Kind != KindSymlink {
+		t.Fatalf("Stat must remain object truth: %s", obj.Kind)
+	}
+	followed, err := p.StatFollow(ctx, filepath.Join(root, "follow-me"))
+	if err != nil {
+		t.Fatalf("StatFollow: %v", err)
+	}
+	if followed.Kind != KindFile || followed.Size != int64(len("hello world")) {
+		t.Fatalf("StatFollow must answer for the target: %+v", followed)
+	}
+	if followed.Identity == "" {
+		t.Fatal("wire metadata must carry mutation evidence")
 	}
 }

@@ -42,6 +42,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"syscall"
 )
@@ -87,7 +88,13 @@ type Local struct {
 
 func NewLocal(declared map[string]string) (*Local, error) {
 	roots := make(map[string]string, len(declared))
-	for alias, path := range declared {
+	aliases := make([]string, 0, len(declared))
+	for alias := range declared {
+		aliases = append(aliases, alias)
+	}
+	sort.Strings(aliases)
+	for _, alias := range aliases {
+		path := declared[alias]
 		evaluated, err := filepath.EvalSymlinks(path)
 		if err != nil {
 			return nil, fmt.Errorf("local root %q: %w", alias, err)
@@ -99,35 +106,98 @@ func NewLocal(declared map[string]string) (*Local, error) {
 		if !st.IsDir() {
 			return nil, fmt.Errorf("local root %q is not a directory", alias)
 		}
+		for _, otherAlias := range aliases {
+			if otherAlias == alias {
+				break // aliases are sorted: each unordered pair checked once
+			}
+			other := roots[otherAlias]
+			if other == "" {
+				continue
+			}
+			if pathsOverlap(evaluated, other) {
+				return nil, fmt.Errorf("local roots %q and %q overlap after symlink evaluation — one filesystem object would have two transfer spellings", alias, otherAlias)
+			}
+		}
 		roots[alias] = evaluated
 	}
 	return &Local{roots: roots}, nil
 }
 
-// evalDeepest resolves symlinks as far down the path as existence
-// allows: the deepest existing ancestor chain is fully evaluated, and
-// the non-existent remainder is re-joined lexically. This is the only
-// honest answer for write targets that do not exist yet — evaluation
-// alone cannot speak for them, and lexical cleaning alone cannot speak
-// for symlinks in the chain.
+// pathsOverlap answers whether either evaluated root contains the other.
+// Exact duplicates are the degenerate overlap. This is a namespace-integrity
+// rule, not a convenience preference: transfer dedupe keys are spellings,
+// and overlapping roots give one inode two spellings even before symlinks
+// or hardlinks enter the picture.
+func pathsOverlap(a, b string) bool {
+	if a == b {
+		return true
+	}
+	inside := func(child, parent string) bool {
+		if parent == string(os.PathSeparator) {
+			return true
+		}
+		return strings.HasPrefix(child, parent+string(os.PathSeparator))
+	}
+	return inside(a, b) || inside(b, a)
+}
+
+// evalDeepest resolves every symlink that exists anywhere in the chain,
+// including a symlink whose target is dangling. The non-existent remainder
+// is then re-joined lexically. The distinction matters at the security
+// boundary: a terminal link to a not-yet-existing outside file cannot be
+// resolved by filepath.EvalSymlinks, but the kernel still follows it when
+// a write creates the target. The link target itself is knowable, so the
+// honest confinement check resolves it rather than treating "dangling" as
+// absence.
 func evalDeepest(path string) (string, error) {
-	if resolved, err := filepath.EvalSymlinks(path); err == nil {
-		return resolved, nil
+	return evalDeepestDepth(path, 0)
+}
+
+func evalDeepestDepth(path string, linkDepth int) (string, error) {
+	if linkDepth > 40 {
+		return "", fmt.Errorf("too many symlinks resolving %q", path)
 	}
-	var tail []string
-	cur := path
-	for {
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return "", fmt.Errorf("no existing ancestor for %q", path)
-		}
-		tail = append([]string{filepath.Base(cur)}, tail...)
-		cur = parent
-		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
-			parts := append([]string{resolved}, tail...)
-			return filepath.Join(parts...), nil
-		}
+	clean := filepath.Clean(path)
+	if !filepath.IsAbs(clean) {
+		return "", fmt.Errorf("path %q is not absolute", path)
 	}
+	rest := strings.TrimPrefix(clean, string(os.PathSeparator))
+	if rest == "" {
+		return clean, nil
+	}
+	parts := strings.Split(rest, string(os.PathSeparator))
+	cur := string(os.PathSeparator)
+	for i, seg := range parts {
+		next := filepath.Join(cur, seg)
+		st, err := os.Lstat(next)
+		if err != nil {
+			if os.IsNotExist(err) {
+				// Nothing beyond this component exists right now, so no later
+				// symlink can participate in this resolution instant. Rejoin
+				// the remainder lexically — racing creation is the priced
+				// TOCTOU residual, not something lexical evaluation can close.
+				tail := append([]string{cur}, parts[i:]...)
+				return filepath.Join(tail...), nil
+			}
+			return "", err
+		}
+		if st.Mode()&os.ModeSymlink != 0 {
+			target, err := os.Readlink(next)
+			if err != nil {
+				return "", err
+			}
+			if !filepath.IsAbs(target) {
+				// Relative targets are interpreted from the directory holding
+				// the link. cur is already fully resolved, so lexical joining
+				// here does not hide another symlink transition.
+				target = filepath.Join(cur, target)
+			}
+			tail := append([]string{target}, parts[i+1:]...)
+			return evalDeepestDepth(filepath.Join(tail...), linkDepth+1)
+		}
+		cur = next
+	}
+	return cur, nil
 }
 
 // resolve maps an instance-relative path to its confined lexical form.
@@ -190,6 +260,12 @@ func (p *Local) resolve(path string, followTerminal bool) (string, error) {
 	}
 	return lexical, nil
 }
+
+// TransferPath is the confined operation spelling: local resolution
+// itself validates and acts on the cleaned form, so transfer rows carry
+// that same form. Unlike remote posix, no semantic information is lost —
+// the provider never passes a raw x/../ spelling through to the kernel.
+func (p *Local) TransferPath(path string) string { return p.CanonicalPath(path) }
 
 // CanonicalPath — the instance spelling is posix-shaped regardless of
 // host OS. The cleaning must mirror RESOLUTION semantics, not plain
@@ -296,6 +372,13 @@ func mapErr(err error) error {
 	}
 }
 
+// fallbackLocalIdentity is the portable weakest honest version evidence:
+// size plus the finest mtime the host filesystem exposes. Linux builds
+// strengthen it with device+inode in localFileIdentity.
+func fallbackLocalIdentity(info os.FileInfo) string {
+	return fmt.Sprintf("size:%d:mtime:%d", info.Size(), info.ModTime().UnixNano())
+}
+
 func entryOf(name string, info os.FileInfo, dir string) FileEntry {
 	kind := kindOf(info.Mode())
 	e := FileEntry{
@@ -369,7 +452,30 @@ func (p *Local) Stat(ctx context.Context, path string) (FileMeta, error) {
 		return FileMeta{}, mapErr(err)
 	}
 	e := entryOf(filepath.Base(lexical), info, filepath.Dir(lexical))
-	return FileMeta{Kind: e.Kind, Size: e.Size, ModTime: e.ModTime, Target: e.Target}, nil
+	return FileMeta{Kind: e.Kind, Size: e.Size, ModTime: e.ModTime, Target: e.Target, Identity: localFileIdentity(info)}, nil
+}
+
+// StatFollow is transfer metadata truth: metadata for the object the
+// positional read/write path will actually reach after terminal symlink
+// resolution. It never replaces Stat's object truth on the file-manager
+// surface; it exists because transfer byte truth must describe the bytes,
+// not the link object.
+func (p *Local) StatFollow(ctx context.Context, path string) (FileMeta, error) {
+	if err := ctx.Err(); err != nil {
+		return FileMeta{}, err
+	}
+	if splitInstancePath(path) {
+		return FileMeta{}, fmt.Errorf("%w: synthetic root has no metadata", ErrUnsupported)
+	}
+	lexical, err := p.resolve(path, true)
+	if err != nil {
+		return FileMeta{}, err
+	}
+	info, err := os.Stat(lexical)
+	if err != nil {
+		return FileMeta{}, mapErr(err)
+	}
+	return FileMeta{Kind: kindOf(info.Mode()), Size: info.Size(), ModTime: info.ModTime(), Identity: localFileIdentity(info)}, nil
 }
 
 func (p *Local) Read(ctx context.Context, path string, off int64) (io.ReadCloser, error) {

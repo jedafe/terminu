@@ -18,8 +18,8 @@ SELECT * FROM file_bookmarks WHERE instance = ? ORDER BY position, created_at;
 DELETE FROM file_bookmarks WHERE id = ?;
 
 -- name: CreateFileTransfer :one
-INSERT INTO file_transfers (id, instance, direction, path, total_bytes)
-VALUES (?, ?, ?, ?, ?)
+INSERT INTO file_transfers (id, instance, direction, path, key_path, total_bytes, upload_integrity, source_identity)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 RETURNING *;
 
 -- name: GetFileTransfer :one
@@ -30,11 +30,15 @@ SELECT * FROM file_transfers ORDER BY created_at DESC;
 
 -- name: CountLiveFileTransfersByTarget :one
 -- The mutation-interleaving guard: direct writes/renames/deletes must
--- not interleave with a live chunked transfer of the same target - the
+-- not interleave with a live chunked UPLOAD of the same target - the
 -- byte-salad shape the unique index prevents transfer-vs-transfer
--- applies exactly the same transfer-vs-direct.
+-- applies exactly the same transfer-vs-direct. Downloads are deliberately
+-- absent: a download never writes its target, and source mutation during
+-- one is detected honestly by the row's identity validation - blocking
+-- legitimate edits for the duration of a read would over-confine the
+-- operator for no byte-truth benefit.
 SELECT COUNT(*) FROM file_transfers
-WHERE instance = ? AND path = ? AND state IN ('queued','active');
+WHERE instance = ? AND key_path = ? AND state IN ('queued','active') AND direction = 'upload';
 
 -- name: ListLiveFileTransfers :many
 -- The engine's recovery read: work that was live across a restart is
@@ -53,6 +57,14 @@ WHERE id = ? AND generation = ? AND state = 'queued';
 -- Byte truth only: completed/total as the engine measured them, never
 -- client-reported progress.
 UPDATE file_transfers SET completed_bytes = ?, total_bytes = ?,
+    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+WHERE id = ? AND generation = ? AND state = 'active';
+
+-- name: UpdateFileTransferUploadProgress :exec
+-- Upload byte truth plus the durable hash-chain state. The chain is what
+-- lets completion verify that externally mutated destination bytes never
+-- masquerade as the uploaded image.
+UPDATE file_transfers SET completed_bytes = ?, total_bytes = ?, upload_integrity = ?,
     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
 WHERE id = ? AND generation = ? AND state = 'active';
 

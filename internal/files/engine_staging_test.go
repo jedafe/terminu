@@ -127,6 +127,7 @@ func (f *flakyWrite) Delete(ctx context.Context, path string, recursive bool) er
 }
 func (f *flakyWrite) RequiresUploadStaging() bool      { return true }
 func (f *flakyWrite) CanonicalPath(path string) string { return f.inner.CanonicalPath(path) }
+func (f *flakyWrite) TransferPath(path string) string  { return f.inner.TransferPath(path) }
 
 func TestFlushFailureRetryReflushesFromSpool(t *testing.T) {
 	fx := newStagingFixture(t)
@@ -221,6 +222,7 @@ func (b *blockingWrite) Delete(ctx context.Context, path string, recursive bool)
 }
 func (b *blockingWrite) RequiresUploadStaging() bool      { return true }
 func (b *blockingWrite) CanonicalPath(path string) string { return b.inner.CanonicalPath(path) }
+func (b *blockingWrite) TransferPath(path string) string  { return b.inner.TransferPath(path) }
 
 // TestCancelDuringFlushNeverLies — the P6 contract: a cancel arriving
 // while the final object write is in flight must never produce the
@@ -292,13 +294,26 @@ func TestReplayAtFullCursorRecoversWedgedFinalization(t *testing.T) {
 	}
 	// Simulate the wedge: cursor at total with the row still live —
 	// exactly the state a post-write db error would leave. The bytes at
-	// target are real because positional providers write through.
+	// target are real because positional providers write through. Cursor
+	// and integrity chain advance in one durable write in the real engine,
+	// so the wedged row must carry the chain state covering the WHOLE
+	// stream — anything less would be evidence corruption, not a wedge.
 	if err := fx.provider.Write(ctx, "/proj/wedged.bin", 512, bytes.NewReader(payload[512:])); err != nil {
 		t.Fatal(err)
 	}
-	if err := fx.q.UpdateFileTransferProgress(ctx, gen.UpdateFileTransferProgressParams{
+	chain, err := newUploadIntegrity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if chain, err = advanceUploadIntegrity(chain, payload[:512]); err != nil {
+		t.Fatal(err)
+	}
+	if chain, err = advanceUploadIntegrity(chain, payload[512:]); err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.q.UpdateFileTransferUploadProgress(ctx, gen.UpdateFileTransferUploadProgressParams{
 		CompletedBytes: total, TotalBytes: sql.NullInt64{Int64: total, Valid: true},
-		ID: "w1", Generation: 1,
+		UploadIntegrity: chain, ID: "w1", Generation: 1,
 	}); err != nil {
 		t.Fatal(err)
 	}

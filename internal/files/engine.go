@@ -162,20 +162,28 @@ func (e *Engine) CreateUpload(ctx context.Context, id, instance, path string, to
 	if err != nil {
 		return gen.FileTransfer{}, err
 	}
-	// Rows carry the canonical spelling — the live-target invariant is
-	// only as strong as its keys, and spelling-exact keys are no keys at
-	// all when /a/./b and /a//b write one underlying file. The provider
-	// is the sole authority on which spellings collapse (posix-shaped
-	// providers clean lexically; object keys are literal).
-	path = prov.CanonicalPath(path)
+	// Rows carry two path truths deliberately: key_path is the conservative
+	// dedupe key the live-target invariant indexes on, while path is the
+	// operation spelling bytes actually move through. They differ exactly
+	// where the provider's operation semantics differ from lexical cleaning
+	// — remote posix ".." resolves AFTER symlink substitution, so rewriting
+	// the spelling would route bytes to a different file than the operator
+	// named.
+	keyPath := prov.CanonicalPath(path)
+	path = prov.TransferPath(path)
 	if e.cfg.MaxStagedBytes > 0 && total > 0 {
 		if staging, serr := e.providerNeedsStaging(prov); serr == nil && staging && total > e.cfg.MaxStagedBytes {
 			return gen.FileTransfer{}, fmt.Errorf("%w: declared total exceeds the catalogued staged-transfer ceiling", ErrTooLarge)
 		}
 	}
+	integrity, err := newUploadIntegrity()
+	if err != nil {
+		return gen.FileTransfer{}, err
+	}
 	row, err := e.q.CreateFileTransfer(ctx, gen.CreateFileTransferParams{
-		ID: id, Instance: instance, Direction: "upload", Path: path,
-		TotalBytes: sql.NullInt64{Int64: total, Valid: true},
+		ID: id, Instance: instance, Direction: "upload", Path: path, KeyPath: keyPath,
+		TotalBytes:      sql.NullInt64{Int64: total, Valid: true},
+		UploadIntegrity: integrity,
 	})
 	if err != nil {
 		return gen.FileTransfer{}, err
@@ -233,8 +241,13 @@ func (e *Engine) CreateDownload(ctx context.Context, id, instance, path string) 
 	if err != nil {
 		return gen.FileTransfer{}, err
 	}
-	path = prov.CanonicalPath(path)
-	meta, err := prov.Stat(ctx, path)
+	keyPath := prov.CanonicalPath(path)
+	path = prov.TransferPath(path)
+	// Transfers describe the bytes the read path will actually move, so
+	// metadata follows terminal symlinks — a symlink-to-regular-file
+	// downloads its target's bytes, with the object-truth Stat reserved
+	// for the file-manager surface.
+	meta, err := statFollow(ctx, prov, path)
 	if err != nil {
 		return gen.FileTransfer{}, err
 	}
@@ -242,9 +255,39 @@ func (e *Engine) CreateDownload(ctx context.Context, id, instance, path string) 
 		return gen.FileTransfer{}, fmt.Errorf("%w: only regular files transfer", ErrUnsupported)
 	}
 	return e.q.CreateFileTransfer(ctx, gen.CreateFileTransferParams{
-		ID: id, Instance: instance, Direction: "download", Path: path,
-		TotalBytes: sql.NullInt64{Int64: meta.Size, Valid: true},
+		ID: id, Instance: instance, Direction: "download", Path: path, KeyPath: keyPath,
+		TotalBytes:     sql.NullInt64{Int64: meta.Size, Valid: true},
+		SourceIdentity: sourceIdentityOf(meta),
 	})
+}
+
+// sourceIdentityOf is the download row's version evidence. Providers
+// without a stronger answer still carry size+mtime — weak evidence is
+// honestly weak, but absent evidence would be no check at all.
+func sourceIdentityOf(meta FileMeta) string {
+	if meta.Identity != "" {
+		return meta.Identity
+	}
+	return fmt.Sprintf("size:%d:mtime:%d", meta.Size, meta.ModTime.UnixNano())
+}
+
+// checkDownloadSource compares the source's current version evidence
+// against the row's creation-time truth. Any difference is source change
+// — never silently absorbed into a transfer whose bytes would then be a
+// splice of two different versions of the file.
+func (e *Engine) checkDownloadSource(ctx context.Context, row *gen.FileTransfer, prov StorageProvider) error {
+	if row.SourceIdentity == "" {
+		return nil // pre-chain row: no evidence exists — priced honestly
+	}
+	meta, err := statFollow(ctx, prov, row.Path)
+	if err != nil {
+		return fmt.Errorf("%w: source evidence unavailable", ErrTransferConflict)
+	}
+	if meta.Kind != KindFile || sourceIdentityOf(meta) != row.SourceIdentity {
+		e.failTransfer(ctx, row, "source changed during transfer")
+		return fmt.Errorf("%w: source changed during transfer", ErrTransferConflict)
+	}
+	return nil
 }
 
 // requiresStaging reports whether the instance's provider writes
@@ -405,20 +448,63 @@ func (e *Engine) AdmitChunk(ctx context.Context, id string, off int64, r io.Read
 	if err != nil {
 		return ChunkOutcome{}, err
 	}
+
+	// The durable hash chain folds the chunk BEFORE any byte moves: a
+	// state that cannot represent the admitted stream must never write.
+	// Chunk boundaries are irrelevant to the hash — the checkpoint is
+	// the standard library hash's own marshaled state — so retry and
+	// resume never depend on how the client happened to slice the body.
+	// Empty state at cursor zero is the pre-migration shape: migration
+	// 000026 reset those rows because their partial bytes were unprovable,
+	// and a zero cursor means the chain legitimately starts empty here.
+	// Empty state at a nonzero cursor is corruption — bytes exist that
+	// no evidence describes.
+	baseIntegrity := row.UploadIntegrity
+	if baseIntegrity == "" {
+		if cursor != 0 {
+			e.failTransfer(ctx, &row, "upload integrity evidence missing for committed bytes — the byte stream can no longer be proven")
+			return ChunkOutcome{}, fmt.Errorf("%w: upload integrity evidence missing", ErrTransferConflict)
+		}
+		if baseIntegrity, err = newUploadIntegrity(); err != nil {
+			return ChunkOutcome{}, err
+		}
+	}
+	nextIntegrity, err := advanceUploadIntegrity(baseIntegrity, body)
+	if err != nil {
+		e.failTransfer(ctx, &row, "upload integrity evidence corrupt — the admitted byte stream can no longer be proven")
+		return ChunkOutcome{}, fmt.Errorf("%w: upload integrity evidence corrupt", ErrTransferConflict)
+	}
+
 	if staging {
 		if err := e.writeStaging(id, off, body); err != nil {
 			return ChunkOutcome{}, err
 		}
 	} else {
+		// Positional preflight: before writing past offset zero, the
+		// destination must still be exactly the cursor-shaped file the
+		// earlier chunks committed. This is best-effort detection — the
+		// hard gate is completion verification — because mutation can
+		// always race the write itself. What preflight buys is that the
+		// COMMON shapes (deleted, truncated, replaced-obviously) fail at
+		// the next admission instead of after the final chunk.
+		if off > 0 {
+			if err := e.checkPositionalDestination(ctx, &row, prov, cursor); err != nil {
+				return ChunkOutcome{}, err
+			}
+		}
 		if err := prov.Write(ctx, row.Path, off, bytesReader(body)); err != nil {
 			return ChunkOutcome{}, err
 		}
 	}
 
-	// Cursor advances only after the write commits.
+	// Cursor advances only after the write commits, and the integrity
+	// checkpoint advances in the same durable write — cursor and chain
+	// can never describe different byte streams.
 	row.CompletedBytes = end
-	if err := e.q.UpdateFileTransferProgress(ctx, gen.UpdateFileTransferProgressParams{
-		CompletedBytes: end, TotalBytes: row.TotalBytes, ID: id, Generation: row.Generation,
+	row.UploadIntegrity = nextIntegrity
+	if err := e.q.UpdateFileTransferUploadProgress(ctx, gen.UpdateFileTransferUploadProgressParams{
+		CompletedBytes: end, TotalBytes: row.TotalBytes, UploadIntegrity: nextIntegrity,
+		ID: id, Generation: row.Generation,
 	}); err != nil {
 		return ChunkOutcome{}, err
 	}
@@ -454,6 +540,60 @@ func (e *Engine) writeStaging(id string, off int64, body []byte) error {
 	return nil
 }
 
+// checkPositionalDestination is the admission-time mutation tripwire:
+// before chunk N>0 writes, the destination must be a regular file of
+// exactly the committed cursor length. The cursor-length equality is the
+// detectable shape of delete-and-recreate, truncation, and append —
+// same-size in-place rewrites are completion-verification territory.
+func (e *Engine) checkPositionalDestination(ctx context.Context, row *gen.FileTransfer, prov StorageProvider, cursor int64) error {
+	meta, err := statFollow(ctx, prov, row.Path)
+	if err != nil {
+		e.failTransfer(ctx, row, "destination became unreadable mid-transfer — external mutation cannot be ruled out")
+		return fmt.Errorf("%w: destination evidence unavailable mid-transfer", ErrTransferConflict)
+	}
+	if meta.Kind != KindFile || meta.Size != cursor {
+		e.failTransfer(ctx, row, "destination changed externally mid-transfer — refusing to splice bytes across versions")
+		return fmt.Errorf("%w: destination changed externally mid-transfer", ErrTransferConflict)
+	}
+	return nil
+}
+
+// verifyPositionalUpload is the completion gate: the bytes now present
+// at the destination must hash to exactly the admitted upload stream —
+// not a truncation of it, not an extension of it, not a same-length
+// rewrite of any region. Without this gate an external delete between
+// chunks would let a sparse recreation masquerade as the uploaded image
+// while the row reports byte-exact success.
+func (e *Engine) verifyPositionalUpload(ctx context.Context, row *gen.FileTransfer, prov StorageProvider) error {
+	fail := func(msg string) error {
+		e.failTransfer(ctx, row, msg)
+		return fmt.Errorf("%w: %s", ErrTransferConflict, msg)
+	}
+	meta, err := statFollow(ctx, prov, row.Path)
+	if err != nil {
+		return fail("destination verification failed — upload cannot be proven byte-exact")
+	}
+	if meta.Kind != KindFile {
+		return fail("destination is no longer a regular file — upload cannot be proven byte-exact")
+	}
+	total := int64(0)
+	if row.TotalBytes.Valid {
+		total = row.TotalBytes.Int64
+	}
+	if meta.Size != total {
+		return fail("destination length diverges from the uploaded byte count — external mutation detected")
+	}
+	rc, err := prov.Read(ctx, row.Path, 0)
+	if err != nil {
+		return fail("destination verification read failed — upload cannot be proven byte-exact")
+	}
+	defer rc.Close()
+	if err := verifyUploadDigest(row.UploadIntegrity, rc, total); err != nil {
+		return fail("destination bytes diverge from the admitted upload — external mutation detected")
+	}
+	return nil
+}
+
 // finalizeUpload completes the transfer at cursor == total. For staged
 // providers this is the one object-atomic write; for positional
 // providers the bytes are already committed and only the state moves.
@@ -476,6 +616,16 @@ func (e *Engine) finalizeUpload(ctx context.Context, row *gen.FileTransfer, stag
 			// (already == total) into a new generation and re-attempts
 			// exactly this flush — the committed bytes are never re-moved.
 			e.failTransfer(ctx, row, "final object write failed")
+			return err
+		}
+	} else {
+		// Positional completion is a VERDICT, not a formality: the row
+		// may only report done when the bytes present at the destination
+		// hash to the admitted upload stream exactly. Staged providers
+		// skip this — their object write is one atomic server-side
+		// commit of the spool, so there is no external-mutation window
+		// between chunks.
+		if err := e.verifyPositionalUpload(ctx, row, prov); err != nil {
 			return err
 		}
 	}
@@ -579,6 +729,14 @@ func (e *Engine) StreamDownload(ctx context.Context, id string, off int64, w io.
 	if row.TotalBytes.Valid && off > row.TotalBytes.Int64 {
 		return fmt.Errorf("%w: resume offset %d beyond declared total %d", ErrTransferConflict, off, row.TotalBytes.Int64)
 	}
+	// Source-version validation before the first byte moves: the row
+	// carries creation-time identity evidence, and a download whose
+	// source changed since creation can never produce one coherent
+	// version of anything. Resumed ranged requests re-validate because
+	// bytes across separate ranges would otherwise splice versions.
+	if err := e.checkDownloadSource(ctx, &row, prov); err != nil {
+		return err
+	}
 	rc, err := prov.Read(ctx, row.Path, off)
 	if err != nil {
 		return err
@@ -633,12 +791,20 @@ func (e *Engine) StreamDownload(ctx context.Context, id string, off int64, w io.
 		}
 	}
 
-	// Completion is derived: the stream reached EOF exactly at total.
-	// A short EOF means the source changed under the transfer — honest
-	// error, never a trimmed-success lie.
-	if row.TotalBytes.Valid && served < row.TotalBytes.Int64 {
-		e.failTransfer(ctx, &row, "source ended before declared total — source changed mid-transfer")
-		return fmt.Errorf("source truncated mid-transfer")
+	// Completion is derived: the stream reached EOF at EXACTLY total.
+	// Both directions are mutation evidence — a short EOF is truncation,
+	// an overlong stream is growth, and neither may report done: a row
+	// claiming completion with completed != total is false queue truth
+	// even when every byte it served was real.
+	if row.TotalBytes.Valid && served != row.TotalBytes.Int64 {
+		e.failTransfer(ctx, &row, "source length diverged from declared total — source changed mid-transfer")
+		return fmt.Errorf("%w: source changed mid-transfer", ErrTransferConflict)
+	}
+	// Post-stream revalidation: in-place same-length mutation, replace-
+	// and-rewrite, and every shape length cannot see are caught by the
+	// identity evidence changing under the transfer.
+	if err := e.checkDownloadSource(ctx, &row, prov); err != nil {
+		return err
 	}
 	if !row.TotalBytes.Valid {
 		// Total could not be honestly known at creation; EOF defines it now.

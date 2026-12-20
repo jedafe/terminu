@@ -276,7 +276,17 @@ func (f *fakeS3) serveHead(w http.ResponseWriter, bucket, key string) {
 		return
 	}
 	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
-	w.Header().Set("Last-Modified", "Thu, 01 Jan 2026 00:00:00 GMT")
+	mod := f.modTimes[bucket+"/"+key]
+	if mod.IsZero() {
+		mod = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	}
+	w.Header().Set("Last-Modified", mod.UTC().Format("Mon, 02 Jan 2006 15:04:05 GMT"))
+	// Real S3 answers an ETag that changes across object replacement —
+	// version evidence, never a contractually-content-hash. The fake
+	// derives it from current content so overwrites always move it, which
+	// is exactly the mutation-detection property tests rely on.
+	sum := sha256.Sum256(body)
+	w.Header().Set("ETag", `"`+hex.EncodeToString(sum[:])+`"`)
 	w.WriteHeader(200)
 }
 
@@ -818,5 +828,118 @@ func TestMkdirFileCollisionRefused(t *testing.T) {
 	// And a real mkdir with no collision still succeeds.
 	if err := prov.Mkdir(ctx, "/media/freshdir"); err != nil {
 		t.Fatalf("fresh mkdir broke: %v", err)
+	}
+}
+
+// TestS3RenameSlashlessPrefixNeverOverwritesDestination — the review's
+// exact reproduction. The slashless-source prefix fallback once probed
+// only the exact target object, then renamePrefix overwrote colliding
+// destination keys and deleted the sources: silent data loss wearing a
+// success answer. The matrix pins every occupation shape.
+func TestS3RenameSlashlessPrefixNeverOverwritesDestination(t *testing.T) {
+	ctx := context.Background()
+
+	// Shape 1 — the review's repro: slashless source that resolves to a
+	// prefix, destination prefix already occupied. Must refuse AND leave
+	// every key untouched.
+	f := newFakeS3(t)
+	f.seed("b", "src/a.txt", "source-a")
+	f.seed("b", "dst/keep", "precious")
+	p := s3ProviderForTest(t, f)
+	err := p.Rename(ctx, "/b/src", "/b/dst")
+	if !errors.Is(err, ErrExist) {
+		t.Fatalf("slashless prefix rename onto occupied prefix must conflict, got %v", err)
+	}
+	if string(f.objects["b"]["dst/keep"]) != "precious" {
+		t.Fatal("destination key destroyed — the review's exact data-loss shape")
+	}
+	if string(f.objects["b"]["src/a.txt"]) != "source-a" {
+		t.Fatal("source keys must survive a refused rename")
+	}
+
+	// Shape 2 — slashless prefix source, exact file object at target.
+	f = newFakeS3(t)
+	f.seed("b", "src/a.txt", "a")
+	f.seed("b", "dst", "file-object")
+	p = s3ProviderForTest(t, f)
+	if err := p.Rename(ctx, "/b/src", "/b/dst"); !errors.Is(err, ErrExist) {
+		t.Fatalf("prefix rename onto exact file must conflict: %v", err)
+	}
+	if string(f.objects["b"]["dst"]) != "file-object" {
+		t.Fatal("exact target object must survive")
+	}
+
+	// Shape 3 — ambiguous target: exact file AND children. Refusal.
+	f = newFakeS3(t)
+	f.seed("b", "src/a.txt", "a")
+	f.seed("b", "dst", "file-object")
+	f.seed("b", "dst/child", "child")
+	p = s3ProviderForTest(t, f)
+	if err := p.Rename(ctx, "/b/src", "/b/dst"); !errors.Is(err, ErrExist) {
+		t.Fatalf("ambiguous target must conflict: %v", err)
+	}
+
+	// Shape 4 — clean target: the slashless prefix rename still works.
+	f = newFakeS3(t)
+	f.seed("b", "src/a.txt", "a")
+	f.seed("b", "src/deep/b.txt", "b")
+	p = s3ProviderForTest(t, f)
+	if err := p.Rename(ctx, "/b/src", "/b/dst"); err != nil {
+		t.Fatalf("clean slashless prefix rename must succeed: %v", err)
+	}
+	if string(f.objects["b"]["dst/a.txt"]) != "a" || string(f.objects["b"]["dst/deep/b.txt"]) != "b" {
+		t.Fatalf("clean rename keys wrong: %v", f.objects["b"])
+	}
+}
+
+// TestS3RenameFileOntoPrefixNamespaceCollision — the inverse ambiguity:
+// a FILE rename whose target position is occupied by prefix children.
+// Materializing the file there would create the file+dir namespace
+// ambiguity posix cannot represent.
+func TestS3RenameFileOntoPrefixNamespaceCollision(t *testing.T) {
+	ctx := context.Background()
+	f := newFakeS3(t)
+	f.seed("b", "a.txt", "content")
+	f.seed("b", "dst/child", "child")
+	p := s3ProviderForTest(t, f)
+	if err := p.Rename(ctx, "/b/a.txt", "/b/dst"); !errors.Is(err, ErrExist) {
+		t.Fatalf("file rename onto prefix-occupied position must conflict: %v", err)
+	}
+	if string(f.objects["b"]["dst/child"]) != "child" {
+		t.Fatal("prefix child must survive")
+	}
+	if string(f.objects["b"]["a.txt"]) != "content" {
+		t.Fatal("source must survive a refused rename")
+	}
+
+	// A file renaming onto a slash-terminated directory spelling is not
+	// a file operation in posix terms — refusal, never a literal "dst/"
+	// object nobody asked for.
+	f = newFakeS3(t)
+	f.seed("b", "a.txt", "content")
+	p = s3ProviderForTest(t, f)
+	if err := p.Rename(ctx, "/b/a.txt", "/b/dst/"); !errors.Is(err, ErrUnsupported) {
+		t.Fatalf("file onto directory spelling: %v", err)
+	}
+	if _, ok := f.objects["b"]["dst/"]; ok {
+		t.Fatal("refused rename materialized a marker-shaped object")
+	}
+}
+
+// TestS3RenameSlashSuffixedOntoExactFileRefused — the slash-suffixed dir
+// rename whose target position holds an exact file object: copying keys
+// beneath dst/ would create the file+dir ambiguity even though no key is
+// overwritten. Refusal is the namespace-coherent answer.
+func TestS3RenameSlashSuffixedOntoExactFileRefused(t *testing.T) {
+	ctx := context.Background()
+	f := newFakeS3(t)
+	f.seed("b", "src/a.txt", "a")
+	f.seed("b", "dst", "exact-file")
+	p := s3ProviderForTest(t, f)
+	if err := p.Rename(ctx, "/b/src/", "/b/dst/"); !errors.Is(err, ErrExist) {
+		t.Fatalf("dir rename onto exact-file position must conflict: %v", err)
+	}
+	if string(f.objects["b"]["dst"]) != "exact-file" {
+		t.Fatal("exact file must survive")
 	}
 }

@@ -119,17 +119,20 @@ type FileBookmark struct {
 }
 
 type FileTransfer struct {
-	ID             string        `json:"id"`
-	Instance       string        `json:"instance"`
-	Direction      string        `json:"direction"`
-	Path           string        `json:"path"`
-	TotalBytes     sql.NullInt64 `json:"total_bytes"`
-	CompletedBytes int64         `json:"completed_bytes"`
-	State          string        `json:"state"`
-	Generation     int64         `json:"generation"`
-	Error          string        `json:"error"`
-	CreatedAt      string        `json:"created_at"`
-	UpdatedAt      string        `json:"updated_at"`
+	ID              string        `json:"id"`
+	Instance        string        `json:"instance"`
+	Direction       string        `json:"direction"`
+	Path            string        `json:"path"`
+	TotalBytes      sql.NullInt64 `json:"total_bytes"`
+	CompletedBytes  int64         `json:"completed_bytes"`
+	State           string        `json:"state"`
+	Generation      int64         `json:"generation"`
+	Error           string        `json:"error"`
+	CreatedAt       string        `json:"created_at"`
+	UpdatedAt       string        `json:"updated_at"`
+	KeyPath         string        `json:"key_path"`
+	UploadIntegrity string        `json:"upload_integrity"`
+	SourceIdentity  string        `json:"source_identity"`
 }
 
 type Fixture struct {

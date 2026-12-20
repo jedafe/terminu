@@ -634,6 +634,23 @@ func TestSoakSymlinkEscapeWire(t *testing.T) {
 	if string(got) != "outside-secret" {
 		t.Fatalf("delete touched the target: %q", got)
 	}
+
+	// A dangling terminal link is the creation-time escape shape: full-path
+	// evaluation cannot resolve the missing target, but the kernel will still
+	// follow the link if a write is allowed to create it. The wire answer must
+	// be the same confinement refusal, and no bytes may appear outside.
+	missing := filepath.Join(filepath.Dir(rig.root), "dangling-victim")
+	if err := os.Symlink(missing, filepath.Join(rig.root, "dangling-link")); err != nil {
+		t.Fatalf("dangling symlink: %v", err)
+	}
+	res = rig.do(t, "PUT", "/api/files/instances/local/write?path="+url.QueryEscape("/proj/dangling-link"), strings.NewReader("evil"), nil)
+	code, raw = rig.body(res)
+	if code < 400 || !strings.Contains(raw, "path_escapes_root") {
+		t.Fatalf("dangling symlink write: %d %s — must refuse path_escapes_root", code, raw)
+	}
+	if _, err := os.Lstat(missing); !os.IsNotExist(err) {
+		t.Fatalf("dangling symlink write created outside target: %v", err)
+	}
 }
 
 // TestSoakConcurrentTransferAbuse — the concurrency honesty matrix:

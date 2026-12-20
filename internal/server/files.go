@@ -715,7 +715,7 @@ func (s *Server) guardTransferInterleaving(w http.ResponseWriter, r *http.Reques
 	// the rows were written with — a /a/./b mutation probing for a
 	// /a/b transfer is the same file or the invariant means nothing.
 	n, err := s.q.CountLiveFileTransfersByTarget(r.Context(), gen.CountLiveFileTransfersByTargetParams{
-		Instance: instance, Path: prov.CanonicalPath(path),
+		Instance: instance, KeyPath: prov.CanonicalPath(path),
 	})
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "internal", "live-transfer probe failed")

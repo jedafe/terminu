@@ -37,15 +37,25 @@ type StorageProvider interface {
 	Mkdir(ctx context.Context, path string) error
 	Rename(ctx context.Context, from, to string) error
 	Delete(ctx context.Context, path string, recursive bool) error
-	// CanonicalPath is the dedupe-key truth: the spelling the provider
-	// will actually act on. Posix-shaped providers (local, sftp) clean
-	// lexically — /a/./b, /a//b, and /a/c/../b are one underlying file
-	// and MUST share one dedupe key, or the live-target invariant is
-	// spelling-deep while the filesystem is semantic. Object storage
-	// keys are literal — /a/./b is a genuinely different object — so
-	// s3 answers identity. The residual is priced with the provider's
-	// own: symlink-shaped aliasing is semantic, not lexical, and no
-	// lexical key can see it.
+	// TransferPath is the operation-spelling truth for transfer rows:
+	// the spelling provider operations will actually act on. It is NOT
+	// the dedupe key. Remote posix semantics resolve ".." after symlink
+	// substitution, so collapsing /a/c/../b to /a/b can route bytes to
+	// a different file; sftp therefore preserves the caller's spelling.
+	// Object keys are literal and answer identity. Local answers its
+	// confined cleaned form because the local provider itself operates
+	// on that form after resolution.
+	TransferPath(path string) string
+	// CanonicalPath is the conservative dedupe-key truth. Posix-shaped
+	// providers clean lexically — /a/./b, /a//b, and /a/c/../b share a
+	// key. The ".." case is deliberately conservative: it may conflict
+	// two spellings that symlink semantics would make distinct (safe
+	// refusal), but it never misses the ordinary case where they are
+	// one file (the corruption direction). Object storage keys are
+	// literal — /a/./b is a genuinely different object — so s3 answers
+	// identity. The residual is priced with the provider's own:
+	// symlink-shaped aliasing beyond ".." conservatism is semantic,
+	// not lexical, and no lexical key can see it.
 	CanonicalPath(path string) string
 }
 
@@ -64,4 +74,28 @@ type FileMeta struct {
 	Size    int64
 	ModTime time.Time
 	Target  string
+	// Identity is the provider's best opaque version evidence for the
+	// object — inode/mtime truth locally, wire mtime+size over sftp, ETag
+	// where object storage carries one. It is mutation evidence, never a
+	// content hash or a durable cross-provider identity; transfer resume
+	// compares it exactly and treats any difference as source change.
+	Identity string
+}
+
+// FollowStatter is the optional capability posix-shaped providers expose
+// for transfer byte truth: Stat remains object/lstat truth for the file
+// manager, while transfer creation and verification need metadata for
+// the object the read/write path would actually follow to.
+type FollowStatter interface {
+	StatFollow(ctx context.Context, path string) (FileMeta, error)
+}
+
+// statFollow resolves follow-terminal metadata where the provider knows
+// the distinction, falling back to ordinary Stat for namespaces (object
+// storage) where no symlink distinction exists.
+func statFollow(ctx context.Context, prov StorageProvider, path string) (FileMeta, error) {
+	if fs, ok := prov.(FollowStatter); ok {
+		return fs.StatFollow(ctx, path)
+	}
+	return prov.Stat(ctx, path)
 }

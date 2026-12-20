@@ -233,13 +233,13 @@ func (s *S3) listPage(ctx context.Context, bucket, prefix, token, delimiter stri
 	return &result, nil
 }
 
-func (s *S3) headObject(ctx context.Context, bucket, key string) (size int64, mod time.Time, err error) {
+func (s *S3) headObject(ctx context.Context, bucket, key string) (size int64, mod time.Time, identity string, err error) {
 	resp, err := s.request(ctx, "HEAD", bucket, key, nil, nil, nil, 0, emptyHash)
 	if err != nil {
-		return 0, time.Time{}, err
+		return 0, time.Time{}, "", err
 	}
 	if resp.StatusCode != 200 {
-		return 0, time.Time{}, s3Error(resp)
+		return 0, time.Time{}, "", s3Error(resp)
 	}
 	io.Copy(io.Discard, resp.Body)
 	resp.Body.Close()
@@ -249,7 +249,16 @@ func (s *S3) headObject(ctx context.Context, bucket, key string) (size int64, mo
 			mod = t
 		}
 	}
-	return resp.ContentLength, mod, nil
+	// ETag is opaque version evidence — not assumed to be a content hash,
+	// only required by the S3 model to change across object replacement.
+	// Long-tail implementations that omit it degrade honestly to the wire's
+	// size+mtime evidence rather than inventing strength they do not carry.
+	if etag := resp.Header.Get("ETag"); etag != "" {
+		identity = "etag:" + etag
+	} else {
+		identity = fmt.Sprintf("size:%d:mtime:%d", resp.ContentLength, mod.UnixNano())
+	}
+	return resp.ContentLength, mod, identity, nil
 }
 
 // prefixExists answers whether any key lives under the prefix — the
@@ -368,9 +377,9 @@ func (s *S3) Stat(ctx context.Context, path string) (FileMeta, error) {
 		}
 		return FileMeta{Kind: KindDir, Size: -1}, nil
 	}
-	size, mod, err := s.headObject(ctx, bucket, key)
+	size, mod, identity, err := s.headObject(ctx, bucket, key)
 	if err == nil {
-		return FileMeta{Kind: KindFile, Size: size, ModTime: mod}, nil
+		return FileMeta{Kind: KindFile, Size: size, ModTime: mod, Identity: identity}, nil
 	}
 	if !errors.Is(err, ErrNotExist) {
 		return FileMeta{}, err
@@ -526,6 +535,10 @@ func SweepSpoolOrphans() {
 	}
 }
 
+// TransferPath is exact key truth — object storage has no posix path
+// normalization to preserve or correct.
+func (s *S3) TransferPath(path string) string { return path }
+
 // CanonicalPath is identity by namespace truth: object keys are literal
 // byte strings, so /b/./x and /b/x are genuinely different objects —
 // collapsing them would dedupe apart keys that share no bytes. The
@@ -612,7 +625,7 @@ func (s *S3) deleteObject(ctx context.Context, bucket, key string) error {
 // idempotent-success even for missing keys, so absence must be proven
 // before claiming anything was deleted.
 func (s *S3) objectExists(ctx context.Context, bucket, key string) (bool, error) {
-	_, _, err := s.headObject(ctx, bucket, key)
+	_, _, _, err := s.headObject(ctx, bucket, key)
 	if err == nil {
 		return true, nil
 	}
@@ -620,6 +633,31 @@ func (s *S3) objectExists(ctx context.Context, bucket, key string) (bool, error)
 		return false, nil
 	}
 	return false, err
+}
+
+// renameTargetOccupied probes every namespace shape the rename could
+// overwrite or render ambiguous. Object storage's flat namespace admits
+// three coexisting shapes at one spelling — the exact file object, the
+// slash-terminated marker object, and children beneath the prefix — while
+// the file manager's coherence contract is posix's one-name-one-type.
+// A rename that materializes target keys while ANY shape exists either
+// silently overwrites live objects (the data-loss shape the review
+// reproduced) or creates a file+dir ambiguity the posix surface cannot
+// represent. Two probes cover all three shapes: the exact slashless
+// object, then the prefix listing — which matches the marker object too,
+// because the marker key itself carries the prefix spelling.
+func (s *S3) renameTargetOccupied(ctx context.Context, bucket, toKey string) (bool, error) {
+	trimmed := strings.TrimSuffix(toKey, "/")
+	if trimmed != "" {
+		exists, err := s.objectExists(ctx, bucket, trimmed)
+		if err != nil {
+			return false, err
+		}
+		if exists {
+			return true, nil
+		}
+	}
+	return s.prefixExists(ctx, bucket, ensureSlash(trimmed))
 }
 
 func (s *S3) Rename(ctx context.Context, from, to string) error {
@@ -640,7 +678,20 @@ func (s *S3) Rename(ctx context.Context, from, to string) error {
 	if fromKey == "" || toKey == "" {
 		return fmt.Errorf("%w: bucket root is not renamable", ErrUnsupported)
 	}
-	// Target collision is ErrExist — check honestly before the pair runs.
+	// Target collision is ErrExist, and collision means EVERY namespace
+	// shape — not just the one the spelling suggests. The probe runs
+	// before any source-shape logic because every rename shape
+	// materializes keys at this namespace position. Priced honestly:
+	// probe-then-act is not atomic — object storage exposes no multi-key
+	// conditional move — but the window is the operator's own concurrency,
+	// never a silent overwrite of what was already there at probe time.
+	occupied, err := s.renameTargetOccupied(ctx, toBucket, toKey)
+	if err != nil {
+		return err
+	}
+	if occupied {
+		return fmt.Errorf("%w: rename target exists", ErrExist)
+	}
 	isDir := strings.HasSuffix(fromKey, "/")
 	if isDir {
 		// Rename into one's own child is the flat-namespace destruction
@@ -650,21 +701,7 @@ func (s *S3) Rename(ctx context.Context, from, to string) error {
 		if strings.HasPrefix(ensureSlash(toKey), ensureSlash(fromKey)) {
 			return fmt.Errorf("%w: cannot rename a prefix into its own child", ErrUnsupported)
 		}
-		exists, err := s.prefixExists(ctx, toBucket, ensureSlash(toKey))
-		if err != nil {
-			return err
-		}
-		if exists {
-			return fmt.Errorf("%w: rename target prefix exists", ErrExist)
-		}
 		return s.renamePrefix(ctx, fromBucket, ensureSlash(fromKey), ensureSlash(toKey))
-	}
-	exists, err := s.objectExists(ctx, toBucket, toKey)
-	if err != nil {
-		return err
-	}
-	if exists {
-		return fmt.Errorf("%w: rename target exists", ErrExist)
 	}
 	src, err := s.objectExists(ctx, fromBucket, fromKey)
 	if err != nil {
@@ -681,6 +718,14 @@ func (s *S3) Rename(ctx context.Context, from, to string) error {
 			return s.renamePrefix(ctx, fromBucket, fromKey+"/", ensureSlash(toKey))
 		}
 		return fmt.Errorf("%w: %s", ErrNotExist, from)
+	}
+	// The source is an exact file object. A slash-terminated target
+	// spelling is a directory position — posix answers ENOTDIR-family for
+	// file-onto-directory renames, and silently materializing an object
+	// literally named "dst/" would be neither a file rename nor a marker
+	// anyone asked for.
+	if strings.HasSuffix(toKey, "/") {
+		return fmt.Errorf("%w: a file cannot rename onto a directory spelling", ErrUnsupported)
 	}
 	if err := s.copyObject(ctx, fromBucket, fromKey, toKey); err != nil {
 		return err
