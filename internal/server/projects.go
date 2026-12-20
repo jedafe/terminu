@@ -549,7 +549,10 @@ func (s *Server) rootTargetState(r *http.Request, root string, createDirectory b
 
 func (s *Server) inspectProject(w http.ResponseWriter, r *http.Request) {
 	if !s.projectsEnabled() {
-		writeJSON(w, http.StatusOK, map[string]any{"enabled": false, "valid": false, "open_questions": []any{}})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"enabled": false, "valid": false, "existing": map[string]any{},
+			"stack_evidence": []any{}, "agents": []any{}, "open_questions": []any{},
+		})
 		return
 	}
 	if s.projects.local == nil {
@@ -953,17 +956,36 @@ func (s *Server) planProject(w http.ResponseWriter, r *http.Request) {
 	meta.RootPath = root
 	stat, err := s.projects.local.Stat(r.Context(), root)
 	if err != nil {
-		if errors.Is(err, files.ErrNotExist) {
-			writeErr(w, http.StatusBadRequest, "project_root_invalid", "project root must exist before corpus planning; create it through project creation or the file manager")
+		if !errors.Is(err, files.ErrNotExist) {
+			if providerError(w, err) {
+				return
+			}
+			writeErr(w, http.StatusBadRequest, "project_root_invalid", err.Error())
 			return
 		}
-		if providerError(w, err) {
+		// Pre-create planning is the greenfield review path: the not-yet-created
+		// root is an empty tree only when its parent already exists as a confined
+		// directory. The route still performs no mutation; if anything appears
+		// before the confirmed write, server-side hash regeneration turns the
+		// reviewed plan into loud stale truth.
+		parent := pathpkg.Dir(root)
+		pm, pmErr := s.projects.local.Stat(r.Context(), parent)
+		if pmErr != nil {
+			if errors.Is(pmErr, files.ErrNotExist) {
+				writeErr(w, http.StatusBadRequest, "project_root_invalid", "project root parent does not exist")
+				return
+			}
+			if providerError(w, pmErr) {
+				return
+			}
+			writeErr(w, http.StatusBadRequest, "project_root_invalid", "project root parent is unavailable")
 			return
 		}
-		writeErr(w, http.StatusBadRequest, "project_root_invalid", err.Error())
-		return
-	}
-	if stat.Kind != files.KindDir {
+		if pm.Kind != files.KindDir {
+			writeErr(w, http.StatusBadRequest, "project_root_invalid", "project root parent is not a directory")
+			return
+		}
+	} else if stat.Kind != files.KindDir {
 		writeErr(w, http.StatusBadRequest, "project_root_invalid", "project root is not a directory")
 		return
 	}
@@ -1006,6 +1028,17 @@ func (s *Server) planProjectCorpus(w http.ResponseWriter, r *http.Request) {
 
 func projectWriteArgv(projectID, rootPath, hash string, writeCount int, bytes int64) []string {
 	return []string{projectID, rootPath, hash, "files=" + strconv.Itoa(writeCount), "bytes=" + strconv.FormatInt(bytes, 10)}
+}
+
+func partialWriteDetail(err error) map[string]any {
+	var partial *projectos.PartialWriteError
+	if !errors.As(err, &partial) {
+		return nil
+	}
+	return map[string]any{
+		"partial_written":     partial.Written,
+		"partial_write_count": len(partial.Written),
+	}
 }
 
 // writeProjectCorpus is the only repository-writing Project OS route. The
@@ -1079,7 +1112,7 @@ func (s *Server) writeProjectCorpus(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if errors.Is(execErr, projectos.ErrPlanStale) {
-			writeErr(w, http.StatusConflict, "project_plan_stale", "base bytes changed during application; no further files were trusted from the stale plan")
+			writeErrDetail(w, http.StatusConflict, "project_plan_stale", "base bytes changed during application; partial write truth is in detail and a fresh plan is required", partialWriteDetail(execErr))
 			return
 		}
 		if errors.Is(execErr, projectos.ErrWriteForbidden) {

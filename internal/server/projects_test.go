@@ -88,6 +88,13 @@ func TestProjectGateOffHonesty(t *testing.T) {
 	if code != 404 || body["code"] != "project_not_found" {
 		t.Fatalf("mutation absent when off: %d %v", code, body)
 	}
+	code, body = rig.postJSON(t, "/api/projects/inspect", `{"path":"/proj/x","create":true}`)
+	if code != 200 || body["enabled"] != false || body["valid"] != false {
+		t.Fatalf("inspect honest-disabled shape: %d %v", code, body)
+	}
+	if _, ok := body["stack_evidence"].([]any); !ok {
+		t.Fatalf("disabled inspect evidence must be an empty array: %v", body)
+	}
 	code, body = rig.getJSON(t, "/api/auth/me")
 	if code != 200 || body["projects_enabled"] != false {
 		t.Fatalf("auth feature bit: %d %v", code, body)
@@ -114,6 +121,53 @@ func TestProjectInspectCreateDetailAndConflict(t *testing.T) {
 	evidence, _ := body["stack_evidence"].([]any)
 	if len(evidence) == 0 {
 		t.Fatalf("go.mod evidence missing: %v", body)
+	}
+	if err := os.Mkdir(filepath.Join(rig.root, "empty"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	code, body = rig.postJSON(t, "/api/projects/inspect", `{"path":"/proj/empty"}`)
+	if code != 200 {
+		t.Fatalf("empty inspect: %d %v", code, body)
+	}
+	if _, ok := body["stack_evidence"].([]any); !ok {
+		t.Fatalf("empty stack evidence must encode as an array, not null: %v", body["stack_evidence"])
+	}
+	if _, ok := body["agents"].([]any); !ok {
+		t.Fatalf("empty agent evidence must encode as an array, not null: %v", body["agents"])
+	}
+	if _, ok := body["open_questions"].([]any); !ok {
+		t.Fatalf("open questions must encode as an array, not null: %v", body["open_questions"])
+	}
+
+	planPayload := projectMetaPayload("/proj/newrepo")
+	planPayload = planPayload[:len(planPayload)-1] + `,"overrides":{}}`
+	code, body = rig.postJSON(t, "/api/projects/plan", planPayload)
+	if code != 200 {
+		t.Fatalf("greenfield pre-create plan: %d %v", code, body)
+	}
+	plan, _ := body["plan"].(map[string]any)
+	ops, _ := plan["operations"].([]any)
+	if len(ops) == 0 {
+		t.Fatalf("greenfield plan operations missing: %v", body)
+	}
+	for _, raw := range ops {
+		op, _ := raw.(map[string]any)
+		if op["action"] != "create" {
+			t.Fatalf("greenfield operation should create, got %v", op)
+		}
+	}
+	if st, err := os.Stat(filepath.Join(rig.root, "newrepo")); !os.IsNotExist(err) {
+		t.Fatalf("read-tier plan created the root: %v %v", st, err)
+	}
+	missingNested := projectMetaPayload("/proj/absent-parent/newrepo")
+	missingNested = missingNested[:len(missingNested)-1] + `,"overrides":{}}`
+	code, body = rig.postJSON(t, "/api/projects/plan", missingNested)
+	if code != 400 || body["code"] != "project_root_invalid" {
+		t.Fatalf("missing parent must refuse greenfield plan honestly: %d %v", code, body)
+	}
+	code, body = rig.postJSON(t, "/api/projects/inspect", `{"path":"/proj/absent-parent/newrepo","create":true}`)
+	if code != 200 || body["valid"] != false || !strings.Contains(body["error"].(string), "parent") {
+		t.Fatalf("missing parent must be inspection truth before planning: %d %v", code, body)
 	}
 
 	id := createTestProject(t, rig, "/proj/newrepo")

@@ -22,7 +22,10 @@ var (
 var substitutionTokens = map[string]bool{
 	"project_name": true, "purpose": true, "stage": true, "repo_state": true,
 	"rigor": true, "corpus_dir": true, "root_path": true,
-	"stack_lines": true, "agent_lines": true, "surface_lines": true,
+	"project_name_yaml": true, "purpose_yaml": true, "stage_yaml": true,
+	"repo_state_yaml": true, "rigor_yaml": true, "corpus_dir_yaml": true,
+	"root_path_yaml": true,
+	"stack_lines":    true, "agent_lines": true, "surface_lines": true,
 	"evidence_lines": true, "open_question_lines": true,
 	"stack_yaml": true, "agent_yaml": true, "surface_yaml": true,
 	"open_question_yaml": true,
@@ -180,6 +183,13 @@ func renderTemplate(text string, in Input, bridgePath string) string {
 		"rigor":               in.Rigor,
 		"corpus_dir":          in.CorpusDir,
 		"root_path":           in.RootPath,
+		"project_name_yaml":   yamlScalar(in.Name),
+		"purpose_yaml":        yamlScalar(in.Purpose),
+		"stage_yaml":          yamlScalar(in.Stage),
+		"repo_state_yaml":     yamlScalar(in.RepoState),
+		"rigor_yaml":          yamlScalar(in.Rigor),
+		"corpus_dir_yaml":     yamlScalar(in.CorpusDir),
+		"root_path_yaml":      yamlScalar(in.RootPath),
 		"stack_lines":         stackLines(in.Stack),
 		"agent_lines":         bulletLines(in.Agents, "- none declared"),
 		"surface_lines":       bulletLines(in.Surfaces, "- none declared"),
@@ -233,6 +243,10 @@ func stackLines(stack map[string]string) string {
 		}
 	}
 	return strings.Join(out, "\n")
+}
+
+func yamlScalar(v string) string {
+	return strconv.Quote(v)
 }
 
 func yamlList(items []string) string {

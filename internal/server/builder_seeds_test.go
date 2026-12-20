@@ -21,9 +21,10 @@ func TestBuilderSeedDocumentsValidate(t *testing.T) {
 		t.Fatalf("seed pack count = %d", len(docs))
 	}
 	packs := map[string]bool{}
+	wantVersions := map[string]int64{"coding": 1, "content-creation": 1, "ops": 1, "project-os-bootstrap": 2}
 	for _, doc := range docs {
 		packs[doc.Pack] = true
-		if doc.SeedVersion != 1 {
+		if doc.SeedVersion != wantVersions[doc.Pack] {
 			t.Fatalf("%s seed_version = %d", doc.Pack, doc.SeedVersion)
 		}
 		if len(doc.Fields) == 0 || len(doc.Templates) == 0 {
@@ -53,12 +54,16 @@ func TestSyncBuilderSeedsInstallsIdempotentlyAndPreservesDivergence(t *testing.T
 	if err != nil {
 		t.Fatalf("list templates: %v", err)
 	}
-	if len(fields) != 23 || len(templates) != 10 {
+	if len(fields) != 32 || len(templates) != 11 {
 		t.Fatalf("seed counts fields/templates = %d/%d", len(fields), len(templates))
 	}
 	firstVersions := map[string]int64{}
 	for _, row := range fields {
-		if row.Origin != "seed" || row.SeedVersion != 1 || row.Enabled != 1 {
+		wantSeed := int64(1)
+		if row.Pack == "project-os-bootstrap" {
+			wantSeed = 2
+		}
+		if row.Origin != "seed" || row.SeedVersion != wantSeed || row.Enabled != 1 {
 			t.Fatalf("bad seeded field row: %+v", row)
 		}
 		firstVersions[row.Pack+"/"+row.Key] = row.Version
@@ -299,6 +304,71 @@ func TestBuilderAssembleAPIValidationAndGate(t *testing.T) {
 		`{"pack":"coding","skeleton":"{{field:task}}","values":{"task":"x"}}`)
 	if res.status != http.StatusNotFound || res.code != "not_found" {
 		t.Fatalf("disabled assemble = %d %s", res.status, res.body)
+	}
+}
+
+func TestProjectOSSeedV2CoversProjectAwareTemplates(t *testing.T) {
+	docs, err := loadBuilderSeedDocuments()
+	if err != nil {
+		t.Fatalf("load seeds: %v", err)
+	}
+	var doc builderSeedDocument
+	for _, d := range docs {
+		if d.Pack == "project-os-bootstrap" {
+			doc = d
+		}
+	}
+	if doc.Pack == "" || doc.SeedVersion != 2 {
+		t.Fatalf("project-os seed v2 missing: %+v", doc)
+	}
+	fieldKeys := map[string]bool{}
+	for _, f := range doc.Fields {
+		fieldKeys[f.Key] = true
+	}
+	for _, key := range []string{"rigor", "corpus_dir", "evidence", "open_questions", "roadmap_task", "owning_sections", "exact_scope", "verification", "deterministic_findings"} {
+		if !fieldKeys[key] {
+			t.Fatalf("project-aware seed field %s missing", key)
+		}
+	}
+	var repoField *builderSeedField
+	for i := range doc.Fields {
+		if doc.Fields[i].Key == "repo_state" {
+			repoField = &doc.Fields[i]
+		}
+	}
+	if repoField == nil {
+		t.Fatal("repo_state field missing")
+	}
+	repoValues := map[string]bool{}
+	for _, opt := range repoField.Options {
+		repoValues[opt.Value] = true
+	}
+	for _, required := range []string{"greenfield", "brownfield", "damaged", "uncertain"} {
+		if !repoValues[required] {
+			t.Fatalf("repo_state seed vocabulary missing %s", required)
+		}
+	}
+	templates := map[string]builderSeedTemplate{}
+	for _, tmpl := range doc.Templates {
+		templates[tmpl.Key] = tmpl
+		if v, _ := tmpl.Values["repo_state"].(string); v != "" && !repoValues[v] {
+			t.Fatalf("template %s default repo_state %q outside project vocabulary", tmpl.Key, v)
+		}
+	}
+	for _, key := range []string{"bootstrap-project-os", "repair-project-os", "agent-handoff", "project-os-drift-audit"} {
+		if _, ok := templates[key]; !ok {
+			t.Fatalf("project-aware template %s missing", key)
+		}
+	}
+	handoff := templates["agent-handoff"].Skeleton
+	for _, required := range []string{"{{field:roadmap_task}}", "{{field:owning_sections}}", "{{field:exact_scope}}", "{{field:verification}}", "current-phase/roadmap/handoff truth with evidence"} {
+		if !strings.Contains(handoff, required) {
+			t.Fatalf("handoff template missing %q: %s", required, handoff)
+		}
+	}
+	drift := templates["project-os-drift-audit"].Skeleton
+	if !strings.Contains(drift, "{{field:deterministic_findings}}") || !strings.Contains(drift, "cite exact evidence") {
+		t.Fatalf("drift audit template is not evidence-bound: %s", drift)
 	}
 }
 

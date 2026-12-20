@@ -50,7 +50,10 @@ var inspectPaths = []string{
 // Inspect is deterministic root truth plus file-presence evidence. It never
 // ingests arbitrary repository content and never invents commands or intent.
 func Inspect(ctx context.Context, prov files.StorageProvider, rootPath string, expectNew bool, installedAgents []string) Inspection {
-	out := Inspection{Path: rootPath, Existing: map[string]string{}, OpenQuestions: []string{}}
+	out := Inspection{
+		Path: rootPath, Existing: map[string]string{}, StackEvidence: []EvidenceFact{},
+		Agents: []string{}, OpenQuestions: []string{},
+	}
 	meta, err := prov.Stat(ctx, rootPath)
 	if err == nil {
 		out.Exists = true
@@ -67,6 +70,19 @@ func Inspect(ctx context.Context, prov files.StorageProvider, rootPath string, e
 		out.RequiresCreate = true
 		if !expectNew {
 			out.Error = "directory does not exist"
+			return out
+		}
+		parent := path.Dir(rootPath)
+		pm, parentErr := prov.Stat(ctx, parent)
+		switch {
+		case errors.Is(parentErr, files.ErrNotExist):
+			out.Error = "parent directory does not exist"
+			return out
+		case parentErr != nil:
+			out.Error = inspectErrorText(parentErr)
+			return out
+		case pm.Kind != files.KindDir:
+			out.Error = "parent path is not a directory"
 			return out
 		}
 	} else {

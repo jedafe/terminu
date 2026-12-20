@@ -1,12 +1,12 @@
 {
   "pack": "project-os-bootstrap",
-  "seed_version": 1,
+  "seed_version": 2,
   "fields": [
     {
       "key": "project_name",
       "label": "Project name",
       "type": "text",
-      "help": "Human project or repository name.",
+      "help": "Human project or repository name; never invent one when uncertain.",
       "fragment": "\n## Project\n{{value}}\n",
       "sort": 10,
       "enabled": true,
@@ -14,13 +14,51 @@
     },
     {
       "key": "project_goal",
-      "label": "Project goal",
+      "label": "Project purpose/goal",
       "type": "text",
-      "help": "Concise outcome the project operating corpus must support.",
-      "fragment": "\n## Goal\n{{value}}\n",
+      "help": "Operator-confirmed outcome the project operating corpus must support.",
+      "fragment": "\n## Project purpose\n{{value}}\n",
       "sort": 20,
       "enabled": true,
       "options": []
+    },
+    {
+      "key": "rigor",
+      "label": "Corpus rigor",
+      "type": "select",
+      "help": "Project OS operating-corpus profile.",
+      "fragment": "",
+      "sort": 30,
+      "enabled": true,
+      "options": [
+        {
+          "value": "lite",
+          "label": "Lite",
+          "fragment": "\n## Corpus rigor\nLite \u2014 the smallest honest committed operating corpus.\n"
+        },
+        {
+          "value": "standard",
+          "label": "Standard",
+          "fragment": "\n## Corpus rigor\nStandard \u2014 canonical operating truth plus active context and roadmap evidence.\n"
+        },
+        {
+          "value": "deep",
+          "label": "Deep",
+          "fragment": "\n## Corpus rigor\nDeep \u2014 standard truth plus doctrine, domain, audit, and stronger review discipline.\n"
+        }
+      ],
+      "default": "standard"
+    },
+    {
+      "key": "corpus_dir",
+      "label": "Corpus directory",
+      "type": "text",
+      "help": "Project-relative directory holding canonical Project OS truth.",
+      "fragment": "\n## Corpus directory\n`{{value}}`\n",
+      "sort": 40,
+      "enabled": true,
+      "options": [],
+      "default": ".project-os"
     },
     {
       "key": "repo_state",
@@ -28,7 +66,7 @@
       "type": "select",
       "help": "Current repository/corpus state.",
       "fragment": "",
-      "sort": 30,
+      "sort": 50,
       "enabled": true,
       "options": [
         {
@@ -37,9 +75,9 @@
           "fragment": "\n## Repository state\nGreenfield or nearly empty repository; create the smallest honest operating structure.\n"
         },
         {
-          "value": "existing",
-          "label": "Existing project",
-          "fragment": "\n## Repository state\nExisting project with real code and history; preserve conventions and inspect before proposing structure.\n"
+          "value": "brownfield",
+          "label": "Brownfield/existing project",
+          "fragment": "\n## Repository state\nBrownfield existing project with real code and history; preserve conventions and inspect before proposing structure.\n"
         },
         {
           "value": "damaged",
@@ -55,12 +93,82 @@
       "default": "uncertain"
     },
     {
+      "key": "evidence",
+      "label": "Evidence facts",
+      "type": "text",
+      "help": "Deterministic facts with file or command evidence; never inferred quality or architecture.",
+      "fragment": "\n## Evidence facts\n{{value}}\n",
+      "sort": 60,
+      "enabled": true,
+      "options": []
+    },
+    {
+      "key": "open_questions",
+      "label": "Open questions",
+      "type": "text",
+      "help": "Unresolved facts the agent must preserve as questions rather than inventing answers.",
+      "fragment": "\n## Open questions\n{{value}}\n",
+      "sort": 70,
+      "enabled": true,
+      "options": []
+    },
+    {
+      "key": "roadmap_task",
+      "label": "Roadmap task",
+      "type": "text",
+      "help": "Exact roadmap/task identifier and title for the handoff.",
+      "fragment": "\n## Roadmap task\n{{value}}\n",
+      "sort": 80,
+      "enabled": true,
+      "options": []
+    },
+    {
+      "key": "owning_sections",
+      "label": "Owning sections and catalogs",
+      "type": "text",
+      "help": "Canonical section/catalog names the agent must read and cite.",
+      "fragment": "\n## Owning sections and catalogs\n{{value}}\n",
+      "sort": 90,
+      "enabled": true,
+      "options": []
+    },
+    {
+      "key": "exact_scope",
+      "label": "Exact scope",
+      "type": "text",
+      "help": "Project-relative paths or boundaries the agent may touch; ambiguity remains unscoped, never permission to wander.",
+      "fragment": "\n## Exact scope\n{{value}}\n",
+      "sort": 100,
+      "enabled": true,
+      "options": []
+    },
+    {
+      "key": "verification",
+      "label": "Verification commands",
+      "type": "text",
+      "help": "Exact verification commands and expected evidence.",
+      "fragment": "\n## Verification\n{{value}}\n",
+      "sort": 110,
+      "enabled": true,
+      "options": []
+    },
+    {
+      "key": "deterministic_findings",
+      "label": "Deterministic findings",
+      "type": "text",
+      "help": "Scanner findings or drift evidence to audit, verbatim where possible.",
+      "fragment": "\n## Deterministic findings\n{{value}}\n",
+      "sort": 120,
+      "enabled": true,
+      "options": []
+    },
+    {
       "key": "principles",
       "label": "Operating principles",
       "type": "chips",
       "help": "Project OS principles to preserve.",
       "fragment": "\n## Operating principles\n{{items}}.\n",
-      "sort": 40,
+      "sort": 140,
       "enabled": true,
       "options": [
         {
@@ -102,7 +210,7 @@
       "type": "text",
       "help": "Exact current state, blockers, and next actions for handoff or repair.",
       "fragment": "\n## Current notes\n{{value}}\n",
-      "sort": 50,
+      "sort": 150,
       "enabled": true,
       "options": []
     }
@@ -111,9 +219,11 @@
     {
       "key": "bootstrap-project-os",
       "name": "Bootstrap Project OS",
-      "description": "Copy-only starter prompt for creating a small project operating corpus.",
-      "skeleton": "Bootstrap a lightweight Project OS for this repository.\n{{field:project_name}}{{field:project_goal}}{{field:repo_state}}{{field:principles}}{{field:handoff_notes}}\nInspect the repository first. Propose the smallest committed corpus that lets independent agents share project truth: current state, architecture, conventions, verification commands, roadmap/status, and handoff notes. Do not create an orchestration system and do not write files unless the human separately asks you to after reviewing this prompt.",
+      "description": "Project-aware bootstrap prompt with rigor, evidence, open questions, and human-review boundaries.",
+      "skeleton": "Bootstrap a Project OS operating corpus for this repository.\n{{field:project_name}}{{field:project_goal}}{{field:rigor}}{{field:corpus_dir}}{{field:repo_state}}{{field:evidence}}{{field:open_questions}}{{field:principles}}{{field:handoff_notes}}\nInspect the repository first. Propose the smallest committed corpus that lets independent agents share project truth: current state, architecture, conventions, verification commands, roadmap/status, and handoff notes. Compatibility bridge files must point at canonical truth rather than duplicate it.\nHuman-review boundaries: inspect before editing; cite committed repository evidence; preserve existing operator truth; never invent missing architecture, commands, ownership, deadlines, or verification; leave unresolved facts explicit as open questions; do not start, control, or orchestrate agents; do not write files until the human has reviewed this prompt and separately approved the write path.",
       "values": {
+        "rigor": "standard",
+        "corpus_dir": ".project-os",
         "repo_state": "uncertain",
         "principles": [
           "committed-corpus",
@@ -128,9 +238,11 @@
     {
       "key": "repair-project-os",
       "name": "Repair Project OS",
-      "description": "Copy-only repair prompt for a stale or drifted project corpus.",
-      "skeleton": "Repair the Project OS corpus in this repository.\n{{field:project_name}}{{field:project_goal}}{{field:repo_state}}{{field:principles}}{{field:handoff_notes}}\nCompare committed project truth with the actual repository. Identify stale, missing, contradictory, or overbuilt corpus pieces; preserve useful operator intent; propose conservative repairs with exact files. Do not rewrite history or hide uncertainty.",
+      "description": "Project-aware conservative repair prompt for a stale, damaged, or drifted operating corpus.",
+      "skeleton": "Repair the Project OS operating corpus in this repository.\n{{field:project_name}}{{field:project_goal}}{{field:rigor}}{{field:corpus_dir}}{{field:repo_state}}{{field:evidence}}{{field:open_questions}}{{field:deterministic_findings}}{{field:principles}}{{field:handoff_notes}}\nCompare committed project truth with the actual repository. Identify stale, missing, contradictory, or overbuilt corpus pieces; preserve useful operator intent; propose conservative repairs with exact files and evidence. Do not rewrite history, hide uncertainty, or treat a missing answer as permission to invent one.\nHuman-review boundaries: inspect before editing; cite committed repository evidence; preserve existing operator truth; never invent missing architecture, commands, ownership, deadlines, or verification; leave unresolved facts explicit as open questions; do not start, control, or orchestrate agents; do not write files until the human has reviewed this prompt and separately approved the write path.",
       "values": {
+        "rigor": "standard",
+        "corpus_dir": ".project-os",
         "repo_state": "damaged",
         "principles": [
           "committed-corpus",
@@ -144,11 +256,11 @@
     },
     {
       "key": "agent-handoff",
-      "name": "Agent handoff",
-      "description": "Copy-only handoff prompt using project operating truth.",
-      "skeleton": "Prepare a precise handoff for the next agent working on this project.\n{{field:project_name}}{{field:project_goal}}{{field:repo_state}}{{field:principles}}{{field:handoff_notes}}\nThe handoff must state what is implemented, what is verified, what is unverified, exact next actions, relevant files, and hazards. Prefer committed repository truth over memory and clearly label unknowns.",
+      "name": "Project task handoff",
+      "description": "Precise handoff naming the roadmap task, owning canon, exact scope, verification, and completion-update duties.",
+      "skeleton": "Prepare a precise handoff for the next agent working on this project.\n{{field:project_name}}{{field:project_goal}}{{field:roadmap_task}}{{field:owning_sections}}{{field:exact_scope}}{{field:verification}}{{field:evidence}}{{field:open_questions}}{{field:principles}}{{field:handoff_notes}}\nThe handoff must state what is implemented, what is verified, what is unverified, exact next actions, relevant files, and hazards. It must require the next agent to read and cite the same owning sections/catalogs, stay inside the exact declared scope, run the named verification, and update current-phase/roadmap/handoff truth with evidence when complete. Prefer committed repository truth over memory and clearly label unknowns.",
       "values": {
-        "repo_state": "existing",
+        "repo_state": "brownfield",
         "principles": [
           "committed-corpus",
           "agent-agnostic",
@@ -156,6 +268,25 @@
         ]
       },
       "sort": 30,
+      "enabled": true
+    },
+    {
+      "key": "project-os-drift-audit",
+      "name": "Project OS drift audit",
+      "description": "Audit deterministic scanner findings against repository canon before proposing edits.",
+      "skeleton": "Audit Project OS drift in this repository.\n{{field:project_name}}{{field:project_goal}}{{field:rigor}}{{field:corpus_dir}}{{field:deterministic_findings}}{{field:evidence}}{{field:open_questions}}{{field:principles}}{{field:handoff_notes}}\nFor every deterministic finding, inspect the cited file and the owning canon before editing. Confirm whether the finding is true, stale, or a scanner limitation; cite exact evidence; propose minimal repairs in file order. Do not fix by deleting inconvenient truth, duplicating canonical content into bridge files, or expanding scope beyond the findings.\nHuman-review boundaries: inspect before editing; cite committed repository evidence; preserve existing operator truth; never invent missing architecture, commands, ownership, deadlines, or verification; leave unresolved facts explicit as open questions; do not start, control, or orchestrate agents; do not write files until the human has reviewed this prompt and separately approved the write path.",
+      "values": {
+        "rigor": "standard",
+        "corpus_dir": ".project-os",
+        "repo_state": "brownfield",
+        "principles": [
+          "committed-corpus",
+          "agent-agnostic",
+          "human-gated",
+          "small-first"
+        ]
+      },
+      "sort": 40,
       "enabled": true
     }
   ]
