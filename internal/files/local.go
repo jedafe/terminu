@@ -1,37 +1,35 @@
 // Ref: .teos/sections/07-file-manager.md — local provider, declared-roots
-// confinement. The entire security model is root confinement enforced
-// server-side on every operation:
+// confinement. The security model is root confinement enforced server-
+// side on every operation, in two cooperating layers:
 //
-//   - Resolution is lexical cleaning PLUS symlink evaluation of the
-//     deepest existing ancestor chain, re-checked against the evaluated
-//     root prefix. Lexical cleaning alone is defeated by symlinks;
-//     symlink evaluation alone cannot answer for not-yet-existing write
-//     targets. Both halves are required.
+//   - Evaluation (this file) resolves every symlink of the deepest
+//     existing chain with correct host-absolute semantics and produces
+//     honest ErrEscapesRoot rejections. It is the truth source: it emits
+//     the root-relative EVALUATED spelling — symlink-free in the stable
+//     state — that the enforcement layers consume.
+//   - Enforcement (local_fdops/local_fdwalk) makes resolution and use
+//     inseparable: openat2 RESOLVE_BENEATH atomically on Linux,
+//     fd-anchored component walking on the other posix platforms. The
+//     evaluation/use race is closed on all of them; only platforms
+//     outside the posix at-syscall family (windows et al) still run
+//     evaluate-then-use, documented in §07.
 //   - Escape is rejection, never correction — no clamping, ever.
-//   - Evaluation is a confinement CHECK only; operations run against the
-//     LEXICAL path. Acting on the evaluated path would invert symlink
-//     semantics: deleting /root/link must remove the link, never the
-//     target tree it points at.
-//   - Operations act on the lexically CLEANED path, never the raw one.
-//     This is what makes confinement sound in the presence of ".." after
-//     symlink components: kernel resolution of x/.. when x is a symlink
-//     pops inside the target, which lexical cleaning cannot model — but
-//     since the cleaned path is what reaches the OS, resolution and
-//     evaluation describe the same path-shape. The residual is semantic,
-//     not security: x/.. through an inside-root symlink serves the root
-//     instead of the symlink target's parent — inside-confined either
-//     way, and priced with the TOCTOU note below.
 //   - Operations that FOLLOW the terminal symlink (read/write/list/
-//     mkdir) evaluate the full chain; operations ON the object as an
-//     object (delete/rename/stat) evaluate the parent chain only — the
-//     terminal link itself is root-internal truth, and an escaping
-//     symlink must remain deletable or it becomes permanent litter.
-//
-// TOCTOU is priced, not pretended away: evaluation and use are separate
-// instants, and a hostile local actor racing symlink swaps inside a
-// declared root can theoretically win the gap. The mitigation is
-// operator posture — declare roots over directories hostile actors do
-// not control.
+//     mkdir) evaluate the full chain and act on the evaluated spelling;
+//     operations ON the object as an object (delete/rename/stat)
+//     evaluate the parent chain only and act on the terminal object by
+//     name — deleting /root/link removes the link, never the target
+//     tree it points at, and an escaping symlink must remain deletable
+//     or it becomes permanent litter.
+//   - Lexical cleaning is load-bearing for correctness, not just
+//     hygiene: kernel resolution of x/.. when x is a symlink pops
+//     inside the target, which plain posix cleaning cannot model.
+//     Because the cleaned path is what reaches the OS, resolution and
+//     evaluation describe the same path-shape. The residual is
+//     semantic, not security: x/.. through an inside-root symlink
+//     serves the root instead of the symlink target's parent —
+//     inside-confined either way.
+
 package files
 
 import (
@@ -174,8 +172,10 @@ func evalDeepestDepth(path string, linkDepth int) (string, error) {
 			if os.IsNotExist(err) {
 				// Nothing beyond this component exists right now, so no later
 				// symlink can participate in this resolution instant. Rejoin
-				// the remainder lexically — racing creation is the priced
-				// TOCTOU residual, not something lexical evaluation can close.
+				// the remainder lexically — creation racing this evaluation is
+				// the enforcement layers' problem, and they close it: a symlink
+				// appearing here before use dies at the anchored walk or the
+				// kernel re-resolution, never redirects anything.
 				tail := append([]string{cur}, parts[i:]...)
 				return filepath.Join(tail...), nil
 			}
@@ -227,9 +227,10 @@ type confinedPath struct {
 // would clamp escaping resolution into silent wrong-path service, the
 // exact lie the contract forbids, and would break legitimate
 // inside-pointing absolute symlinks the evaluation layer already
-// resolved honestly. Resolution and use become one syscall on Linux,
-// so the evaluation/use gap closes; elsewhere the portable path keeps
-// the documented priced race.
+// resolved honestly. Resolution and use are inseparable on every posix
+// platform — one syscall on Linux, an fd-anchored walk elsewhere; only
+// platforms without the at-syscall family keep the documented priced
+// race.
 func (p *Local) resolve(path string, followTerminal bool) (confinedPath, error) {
 	var zero confinedPath
 	if !strings.HasPrefix(path, "/") {
@@ -341,8 +342,10 @@ func (p *Local) TransferPath(path string) string {
 // legitimate key /proj2/x and let invalid spellings squat on valid keys.
 // Alias-aware cleaning keys the escape corner into the inside-alias
 // namespace instead: consistent, never squats, and exact for every
-// spelling that can actually transfer. Symlink aliasing is the priced
-// residual, same as the resolution contract itself.
+// spelling that can actually transfer. Symlink aliasing is resolved,
+// not priced: keys flow through the evaluation layer below, so aliased
+// spellings of one object collide exactly as the dedupe invariant
+// requires.
 func (p *Local) CanonicalPath(_ context.Context, path string) string {
 	lexicalKey, escapeShaped := canonicalLocalLexicalKey(path)
 	if escapeShaped {
