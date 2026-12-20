@@ -241,7 +241,7 @@ func (s *Server) wsNodeSession(w http.ResponseWriter, r *http.Request, rec *doma
 			cancel()
 			return
 		}
-		if cookieToken != "" && time.Since(lastAuthz) > wsAuthzCadence {
+		if cookieToken != "" && time.Since(lastAuthz) > s.authzReresolveCadence() {
 			p, err := s.auth.AuthenticateToken(ctx, cookieToken)
 			if err != nil {
 				_ = c.Close(websocket.StatusPolicyViolation, "session expired")

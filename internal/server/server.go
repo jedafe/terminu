@@ -60,6 +60,10 @@ type Server struct {
 	// feature and routes answer honest not-found.
 	files *fileSurface
 
+	// authzCadence overrides the websocket re-resolution cadence in tests;
+	// zero uses the catalogued wsAuthzCadence constant.
+	authzCadence time.Duration
+
 	// secretStore is the §09 store in its own right — wired by SetSecrets.
 	// It is NOT reached through the SSH manager: secrets serve SSH today
 	// but are infrastructure for S3 creds and API keys tomorrow, so the

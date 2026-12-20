@@ -92,6 +92,16 @@ type promptClearMsg struct {
 // bounds revoked-session writes without a DB read per keystroke.
 const wsAuthzCadence = 10 * time.Second
 
+// authzReresolveCadence is the socket's effective re-resolution interval —
+// the catalogued constant in production, shortened in tests so
+// downgrade/revocation propagation is observable without ten-second sleeps.
+func (s *Server) authzReresolveCadence() time.Duration {
+	if s.authzCadence > 0 {
+		return s.authzCadence
+	}
+	return wsAuthzCadence
+}
+
 // terminalInputAllowed is the session-socket write gate. Attaching is
 // read-tier and remains viewer-legal; every byte or control frame that
 // mutates the terminal is operator-tier. Unknown/absent roles fail closed —
@@ -308,7 +318,7 @@ func (s *Server) wsSession(w http.ResponseWriter, r *http.Request) {
 		// Per-message authz on a cadence: re-resolve the cookie before
 		// accepting more input — a revoked session dies mid-stream, not
 		// at the next reconnect.
-		if cookieToken != "" && time.Since(lastAuthz) > wsAuthzCadence {
+		if cookieToken != "" && time.Since(lastAuthz) > s.authzReresolveCadence() {
 			p, err := s.auth.AuthenticateToken(ctx, cookieToken)
 			if err != nil {
 				_ = c.Close(websocket.StatusPolicyViolation, "session expired")

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // Dangling symlinks are still symlinks. "The target does not exist yet" is
@@ -182,5 +183,57 @@ func TestListBoundedAtSoftCap(t *testing.T) {
 	}
 	if len(ents) != 3 {
 		t.Fatalf("small listing = %d, want 3", len(ents))
+	}
+}
+
+// The review's matrix demanded loops and every operation type, not only
+// write/read. A symlink loop must never hang resolution (the depth bound
+// degrades it to an honest error, matching the kernel's own ELOOP), and
+// mkdir — the creation operation that is not a byte write — must refuse
+// dangling escapes exactly as write does.
+func TestDanglingSymlinkLoopAndMkdirMatrix(t *testing.T) {
+	p, root, outside := fixture(t)
+	ctx := context.Background()
+
+	// Loop: a ↔ b. Resolution must terminate in an honest error rather
+	// than hanging the request or overflowing the stack — the depth bound
+	// is the server's version of the kernel's ELOOP.
+	if err := os.Symlink("loop-b", filepath.Join(root, "loop-a")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("loop-a", filepath.Join(root, "loop-b")); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- p.Write(ctx, "/proj/loop-a", 0, strings.NewReader("x"))
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("write through symlink loop must fail")
+		}
+	case <-ctx.Done():
+		t.Fatal("unreachable")
+	case <-time.After(5 * time.Second):
+		t.Fatal("resolution hung on symlink loop — depth bound broken")
+	}
+
+	// mkdir through a dangling escape refuses exactly as write does, and
+	// never creates the outside directory.
+	link := filepath.Join(root, "mkdir-dangle")
+	target := filepath.Join(outside, "missing-mkdir-victim")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Mkdir(ctx, "/proj/mkdir-dangle"); !errors.Is(err, ErrEscapesRoot) {
+		t.Fatalf("mkdir through dangling escape = %v, want ErrEscapesRoot", err)
+	}
+	if _, err := os.Lstat(target); !os.IsNotExist(err) {
+		t.Fatalf("mkdir created outside through dangling link: %v", err)
+	}
+	// And one level deeper: mkdir naming a child BELOW a dangling escape.
+	if err := p.Mkdir(ctx, "/proj/mkdir-dangle/sub"); !errors.Is(err, ErrEscapesRoot) {
+		t.Fatalf("mkdir below dangling escape = %v, want ErrEscapesRoot", err)
 	}
 }
