@@ -23,6 +23,7 @@
 	let instance = ''; // selected instance id
 	let cwd = '/'; // provider-posix path — never host-shaped
 	let entries: FileEntryView[] = [];
+	let listTruncated = false;
 	let bookmarks: FileBookmark[] = [];
 	let transfers: FileTransfer[] = [];
 	let error = '';
@@ -143,6 +144,7 @@
 		error = '';
 		try {
 			const res = await api.fileList(instance, path);
+			listTruncated = res.truncated === true;
 			entries = res.entries.slice().sort((a, b) => {
 				if ((a.kind === 'dir') !== (b.kind === 'dir')) return a.kind === 'dir' ? -1 : 1;
 				return a.name.localeCompare(b.name);
@@ -542,6 +544,9 @@ there is no undo`)) return;
 			{#if entries.length === 0 && !loading}
 				<div class="hint center">empty directory</div>
 			{/if}
+			{#if listTruncated}
+				<div class="hint center">listing truncated at 10000 entries — this directory is larger than the file manager honestly serves</div>
+			{/if}
 			{#if loading}<div class="hint center">loading…</div>{/if}
 		</div>
 
@@ -566,7 +571,9 @@ there is no undo`)) return;
 							<span>{fmtSize(t.completed_bytes)}{t.total_bytes ? ` / ${fmtSize(t.total_bytes)}` : ''}</span>
 							{#if t.error}<span class="t-error">{t.error}</span>{/if}
 							<span class="t-ops">
-								{#if t.state === 'queued' || t.state === 'active'}
+								{#if $me?.role === 'viewer'}
+									<!-- queue control is operator-tier; the stream stays viewer-legal -->
+								{:else if t.state === 'queued' || t.state === 'active'}
 									{#if t.direction === 'upload' && !activeLoops.has(t.id)}
 										{#if pendingUploads.has(t.id)}
 											<button class="mini" onclick={() => resumeUpload(t.id)} title="continue at the server cursor">resume</button>

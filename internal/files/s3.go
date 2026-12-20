@@ -337,6 +337,13 @@ func (s *S3) List(ctx context.Context, path string) ([]FileEntry, error) {
 		if !page.IsTruncated {
 			break
 		}
+		if len(out) > ListSoftCap {
+			// The cap is the listing contract — stop paging rather than
+			// accumulating unbounded object truth. The plus-one page's
+			// partial entries are truncation evidence, exactly as with
+			// posix providers.
+			break
+		}
 		token = page.NextContinuationToken
 		if token == "" {
 			return nil, fmt.Errorf("s3 listing truncated without continuation token")

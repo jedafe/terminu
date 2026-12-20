@@ -114,6 +114,14 @@ func (p *SFTP) List(ctx context.Context, path string) ([]FileEntry, error) {
 		if err != nil {
 			return mapSFTPError(err)
 		}
+		// Priced residual, honestly documented: the sftp client library
+		// accumulates the whole directory before returning, so the cap
+		// here cannot reclaim that transient memory — it still bounds the
+		// response AND the per-symlink target resolution round trips,
+		// which are the dominant cost of a hostile-shape listing.
+		if len(infos) > ListSoftCap+1 {
+			infos = infos[:ListSoftCap+1]
+		}
 		for _, info := range infos {
 			kind := kindOf(info.Mode())
 			e := FileEntry{

@@ -3,6 +3,7 @@ package files
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -139,5 +140,47 @@ func TestNewLocalRejectsOverlappingRoots(t *testing.T) {
 	// Disjoint roots remain legal.
 	if _, err := NewLocal(map[string]string{"one": root, "two": other}); err != nil {
 		t.Fatalf("disjoint roots rejected: %v", err)
+	}
+}
+
+// TestListBoundedAtSoftCap — a directory larger than the listing cap
+// enumerates at most cap+1 entries: the plus-one is the server's
+// truncation evidence, and enumeration must stop rather than
+// materializing unbounded directory truth for a read-tier request.
+func TestListBoundedAtSoftCap(t *testing.T) {
+	root := t.TempDir()
+	big := filepath.Join(root, "big")
+	if err := os.MkdirAll(big, 0755); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < ListSoftCap+2; i++ {
+		if err := os.WriteFile(filepath.Join(big, fmt.Sprintf("f%05d", i)), nil, 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	prov, err := NewLocal(map[string]string{"proj": root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ents, err := prov.List(context.Background(), "/proj/big")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ents) != ListSoftCap+1 {
+		t.Fatalf("listing returned %d entries, want exactly cap+1 = %d", len(ents), ListSoftCap+1)
+	}
+
+	// A small directory is unaffected — exactly the honest complete shape.
+	small := filepath.Join(root, "small")
+	os.MkdirAll(small, 0755)
+	for i := 0; i < 3; i++ {
+		os.WriteFile(filepath.Join(small, fmt.Sprintf("f%d", i)), nil, 0644)
+	}
+	ents, err = prov.List(context.Background(), "/proj/small")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ents) != 3 {
+		t.Fatalf("small listing = %d, want 3", len(ents))
 	}
 }

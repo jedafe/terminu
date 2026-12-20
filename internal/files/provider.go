@@ -29,7 +29,21 @@ const (
 	KindOther   = "other"
 )
 
+// ListSoftCap bounds one listing response. Directory enumeration is
+// memory the deployment spends per read-tier request, and an unbounded
+// listing is a resource-exhaustion shape any viewer can invoke. Providers
+// return at most ListSoftCap+1 entries — the plus-one is the server's
+// truncation-detection truth, never a silent exact fit. The constant is
+// a cost-model value, not a behavioral knob (same class as the download
+// progress stride): generous for any directory a human browses, fatal to
+// the exhaustion shape.
+const ListSoftCap = 10000
+
 type StorageProvider interface {
+	// List enumerates immediate children, bounded at ListSoftCap+1
+	// entries. Implementations stop enumerating at the bound rather than
+	// materializing unbounded directory truth; the server truncates the
+	// plus-one and reports honest truncation to the client.
 	List(ctx context.Context, path string) ([]FileEntry, error)
 	Stat(ctx context.Context, path string) (FileMeta, error)
 	Read(ctx context.Context, path string, off int64) (io.ReadCloser, error)

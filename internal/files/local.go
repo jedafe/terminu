@@ -414,19 +414,35 @@ func (p *Local) List(ctx context.Context, path string) ([]FileEntry, error) {
 	if err != nil {
 		return nil, err
 	}
-	dirents, err := os.ReadDir(lexical)
+	// Enumeration is chunked, never whole-directory: os.ReadDir would
+	// materialize every dirent before the cap can apply, which is exactly
+	// the memory shape the cap exists to bound. ReadDir batches stream.
+	dir, err := os.Open(lexical)
 	if err != nil {
 		return nil, mapErr(err)
 	}
+	defer dir.Close()
 	var out []FileEntry
-	for _, de := range dirents {
-		info, err := de.Info()
-		if err != nil {
-			// A child racing deletion mid-listing is honest absence, not
-			// a failed listing.
-			continue
+	for len(out) <= ListSoftCap {
+		batch, rerr := dir.ReadDir(512)
+		for _, de := range batch {
+			info, err := de.Info()
+			if err != nil {
+				// A child racing deletion mid-listing is honest absence, not
+				// a failed listing.
+				continue
+			}
+			out = append(out, entryOf(de.Name(), info, lexical))
+			if len(out) > ListSoftCap {
+				break
+			}
 		}
-		out = append(out, entryOf(de.Name(), info, lexical))
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			return nil, mapErr(rerr)
+		}
 	}
 	return out, nil
 }

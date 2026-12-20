@@ -205,7 +205,7 @@ export const api = {
 	fileInstances: () =>
 		req<{ instances: FileInstance[] }>('/api/files/instances'),
 	fileList: (instance: string, path: string) =>
-		req<{ entries: FileEntryView[] }>(
+		req<{ entries: FileEntryView[]; truncated?: boolean }>(
 			`/api/files/instances/${encodeURIComponent(instance)}/list?path=${encodeURIComponent(path)}`
 		),
 	fileStat: (instance: string, path: string) =>

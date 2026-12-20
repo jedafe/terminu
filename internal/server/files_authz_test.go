@@ -109,13 +109,28 @@ func TestViewerDownloadControlIsReadTier(t *testing.T) {
 		t.Fatalf("create: %d", code)
 	}
 	id, _ := body["id"].(string)
-	// downloads are read-tier observation: viewers stream and cancel
-	// consistently with their direct file-read access
+	// The byte stream is read-tier observation: a download is a large
+	// read, and direct reads are viewer-legal — anything else would be
+	// incoherent with the read surface.
 	r := asCookie(rig, viewer, "GET", "/api/files/transfers/"+id+"/download", nil, nil)
 	b, _ := io.ReadAll(r.Body)
 	r.Body.Close()
 	if r.StatusCode != 200 || !strings.Contains(string(b), "public-bytes") {
 		t.Fatalf("viewer download = %d %q", r.StatusCode, b)
+	}
+
+	// Row lifecycle is NOT read-tier. Cancel and retry mutate shared
+	// deployment state — possibly another user's queue row — and the
+	// broker's role policy is viewers get no mutations, of anything.
+	// The deliberate decision: control is controlled-tier for downloads
+	// exactly as for uploads; only the byte stream is observational.
+	for _, verb := range []string{"cancel", "retry"} {
+		r := asCookie(rig, viewer, "POST", "/api/files/transfers/"+id+"/"+verb, nil, nil)
+		b, _ := io.ReadAll(r.Body)
+		r.Body.Close()
+		if r.StatusCode != 403 {
+			t.Fatalf("viewer download %s = %d, want 403 — shared queue mutation must refuse viewers: %s", verb, r.StatusCode, b)
+		}
 	}
 }
 

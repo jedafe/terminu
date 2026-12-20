@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"path/filepath"
 	"strconv"
@@ -199,11 +200,29 @@ func providerError(w http.ResponseWriter, err error) bool {
 	case errors.Is(err, files.ErrPermission):
 		writeErr(w, http.StatusForbidden, "file_permission_denied", "the backing account refused the operation")
 	case errors.Is(err, files.ErrTransferConflict):
-		writeErr(w, http.StatusConflict, "transfer_conflict", err.Error())
+		slog.Warn("transfer conflict", "err", err)
+		writeErr(w, http.StatusConflict, "transfer_conflict", "the transfer's state or cursor does not admit this operation")
 	default:
 		return false
 	}
 	return true
+}
+
+// providerUnavailable answers transport/backend failure with the generic
+// registered shape — never the provider's own string, which can carry
+// host paths, endpoint topology, or network detail across the response
+// boundary. The detail is operator-facing through the server log, where
+// it belongs.
+func providerUnavailable(w http.ResponseWriter, err error) {
+	slog.Warn("file provider failure", "err", err)
+	writeErr(w, http.StatusBadGateway, "provider_unavailable", "the storage provider failed the operation")
+}
+
+// fileInternal answers the truly unexpected with the same opacity: stable
+// category text outside, detail inside the deployment's own log.
+func fileInternal(w http.ResponseWriter, op string, err error) {
+	slog.Error("file route internal failure", "op", op, "err", err)
+	writeErr(w, http.StatusInternalServerError, "internal", "internal error")
 }
 
 // fileEntryJSON is the wire shape — entries are name-only (the caller
@@ -283,14 +302,23 @@ func (s *Server) listFiles(w http.ResponseWriter, r *http.Request) {
 		if providerError(w, err) {
 			return
 		}
-		writeErr(w, http.StatusBadGateway, "provider_unavailable", err.Error())
+		providerUnavailable(w, err)
 		return
+	}
+	// Providers enumerate at most cap+1 — the plus-one is truncation
+	// evidence, never silently exact. A truncated listing must SAY so:
+	// rendering a partial directory as complete would be false namespace
+	// truth.
+	truncated := false
+	if len(ents) > files.ListSoftCap {
+		ents = ents[:files.ListSoftCap]
+		truncated = true
 	}
 	out := []fileEntryJSON{}
 	for _, e := range ents {
 		out = append(out, entryJSON(e))
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"entries": out})
+	writeJSON(w, http.StatusOK, map[string]any{"entries": out, "truncated": truncated})
 }
 
 func (s *Server) statFile(w http.ResponseWriter, r *http.Request) {
@@ -306,7 +334,7 @@ func (s *Server) statFile(w http.ResponseWriter, r *http.Request) {
 		if providerError(w, err) {
 			return
 		}
-		writeErr(w, http.StatusBadGateway, "provider_unavailable", err.Error())
+		providerUnavailable(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, entryJSON(files.FileEntry{
@@ -333,14 +361,14 @@ func (s *Server) readFile(w http.ResponseWriter, r *http.Request) {
 		if providerError(w, err) {
 			return
 		}
-		writeErr(w, http.StatusBadGateway, "provider_unavailable", err.Error())
+		providerUnavailable(w, err)
 		return
 	}
 	defer rc.Close()
 	// Cap plus one byte of truth: the truncated flag must be honest.
 	buf, err := io.ReadAll(io.LimitReader(rc, s.files.previewMax+1))
 	if err != nil {
-		writeErr(w, http.StatusBadGateway, "provider_unavailable", err.Error())
+		providerUnavailable(w, err)
 		return
 	}
 	truncated := int64(len(buf)) > s.files.previewMax
@@ -398,7 +426,7 @@ func (s *Server) writeFile(w http.ResponseWriter, r *http.Request) {
 		if providerError(w, execErr) {
 			return
 		}
-		writeErr(w, http.StatusBadGateway, "provider_unavailable", execErr.Error())
+		providerUnavailable(w, execErr)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"written": len(body)})
@@ -436,7 +464,7 @@ func (s *Server) mkdirFile(w http.ResponseWriter, r *http.Request) {
 		if providerError(w, execErr) {
 			return
 		}
-		writeErr(w, http.StatusBadGateway, "provider_unavailable", execErr.Error())
+		providerUnavailable(w, execErr)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -481,7 +509,7 @@ func (s *Server) renameFile(w http.ResponseWriter, r *http.Request) {
 		if providerError(w, execErr) {
 			return
 		}
-		writeErr(w, http.StatusBadGateway, "provider_unavailable", execErr.Error())
+		providerUnavailable(w, execErr)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -524,7 +552,7 @@ func (s *Server) deleteFile(w http.ResponseWriter, r *http.Request) {
 		if providerError(w, execErr) {
 			return
 		}
-		writeErr(w, http.StatusBadGateway, "provider_unavailable", execErr.Error())
+		providerUnavailable(w, execErr)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -538,7 +566,7 @@ func (s *Server) listFileBookmarks(w http.ResponseWriter, r *http.Request) {
 	}
 	rows, err := s.q.ListFileBookmarks(r.Context())
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "internal", err.Error())
+		fileInternal(w, "list bookmarks", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"bookmarks": rows})
@@ -567,7 +595,7 @@ func (s *Server) createFileBookmark(w http.ResponseWriter, r *http.Request) {
 		ID: uuid.NewString(), Instance: req.Instance, Path: req.Path, Label: req.Label,
 	})
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "internal", err.Error())
+		fileInternal(w, "create bookmark", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, row)
@@ -579,7 +607,7 @@ func (s *Server) deleteFileBookmark(w http.ResponseWriter, r *http.Request) {
 	}
 	n, err := s.q.DeleteFileBookmark(r.Context(), r.PathValue("id"))
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "internal", err.Error())
+		fileInternal(w, "delete bookmark", err)
 		return
 	}
 	if n == 0 {
@@ -597,7 +625,7 @@ func (s *Server) listFileTransfers(w http.ResponseWriter, r *http.Request) {
 	}
 	rows, err := s.q.ListFileTransfers(r.Context())
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "internal", err.Error())
+		fileInternal(w, "list transfers", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"transfers": rows})
@@ -686,19 +714,21 @@ func (s *Server) createFileTransfer(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusConflict, "transfer_conflict", "a live transfer already targets this path")
 			return
 		}
-		writeErr(w, http.StatusConflict, "transfer_conflict", err.Error())
+		fileInternal(w, "create transfer", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, row)
 }
 
 // checkTransferAct enforces the transfer control plane through the same
-// broker chokepoint as creation (Rule 2): byte-moving upload acts are
-// the file.write controlled op — a viewer must never move mutation bytes
-// through someone else's transfer row, or creation's refusal is
-// decorative. Download control is read-tier observation, viewer-legal
-// exactly as direct file reads are. The row load doubles the engine's
-// own read at trivial cost; byte truth never depends on it.
+// broker chokepoint as creation (Rule 2). Control acts are CONTROLLED
+// risk for both directions — the deliberate policy decision: cancel and
+// retry mutate shared deployment state (another user's queue row), and
+// the broker's role policy is viewers get no mutations, of anything.
+// The byte stream itself remains read-tier because a download is a large
+// read and direct reads are viewer-legal — but the row lifecycle is
+// operator territory. The row load doubles the engine's own read at
+// trivial cost; byte truth never depends on it.
 // guardTransferInterleaving refuses a direct mutation when a live
 // chunked transfer targets the same path. The byte-salad shape the
 // live-target index prevents transfer-vs-transfer applies identically
@@ -734,12 +764,7 @@ func (s *Server) checkTransferAct(w http.ResponseWriter, r *http.Request, verb s
 		writeErr(w, http.StatusNotFound, "transfer_not_found", "unknown transfer")
 		return row, false
 	}
-	risk := broker.RiskInformational
-	action := "file.download"
-	if row.Direction == "upload" {
-		risk = broker.RiskControlled
-		action = "file.write"
-	}
+	action, risk := transferControlRisk(row.Direction)
 	op := broker.Op{
 		Actor: principal(r), Action: action, Target: row.Instance,
 		Argv: []string{row.Instance, row.Direction, row.Path, verb, row.ID},
@@ -758,13 +783,18 @@ func (s *Server) checkTransferAct(w http.ResponseWriter, r *http.Request, verb s
 // a cancel is forensically anonymous: the outcome seam attributes every
 // terminal state to the system principal by design, so the operator who
 // clicked cancel would be invisible in their own audit log.
-func (s *Server) transferActOp(r *http.Request, row gen.FileTransfer, verb string) broker.Op {
-	risk := broker.RiskInformational
-	action := "file.download"
-	if row.Direction == "upload" {
-		risk = broker.RiskControlled
-		action = "file.write"
+// transferControlRisk is the control-plane risk truth, shared by the
+// pre-check and the audit rebuild so they can never diverge: every
+// control act is controlled-tier, labeled by what it moves.
+func transferControlRisk(direction string) (string, broker.Risk) {
+	if direction == "upload" {
+		return "file.write", broker.RiskControlled
 	}
+	return "file.download", broker.RiskControlled
+}
+
+func (s *Server) transferActOp(r *http.Request, row gen.FileTransfer, verb string) broker.Op {
+	action, risk := transferControlRisk(row.Direction)
 	return broker.Op{
 		Actor: principal(r), Action: action, Target: row.Instance,
 		Argv: []string{row.Instance, row.Direction, row.Path, verb, row.ID},
@@ -868,7 +898,7 @@ func (s *Server) admitFileChunk(w http.ResponseWriter, r *http.Request) {
 		if providerError(w, err) {
 			return
 		}
-		writeErr(w, http.StatusInternalServerError, "internal", err.Error())
+		fileInternal(w, "admit chunk", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, out)
