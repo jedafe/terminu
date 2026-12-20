@@ -14,6 +14,7 @@ package files
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -219,7 +220,6 @@ func openWriteFd(cp confinedPath, off int64) (*os.File, error) {
 	return gateHardlinkedWrite(file, off, cp.lexical)
 }
 
-
 // openDirFd opens the evaluated directory atomically confined for
 // enumeration. The returned file's name is the lexical path so child
 // DirEntry.Info() resolution keeps working through the same shapes the
@@ -394,21 +394,53 @@ func removeAllAtFd(parentfd int, base string) error {
 		return mapKernelErr(err)
 	}
 	dir := os.NewFile(uintptr(dirfd), base)
+	// Deleting while enumerating is position-stable on Linux filesystems
+	// in practice, but posix does not promise it — a skipped entry would
+	// strand the final rmdir with ENOTEMPTY. The pass loop is the total
+	// answer: re-enumerate after a non-empty verdict, bounded so a
+	// hostile refill shape fails honestly rather than spinning forever.
 	var walkErr error
-	for {
-		names, rerr := dir.Readdirnames(256)
-		for _, name := range names {
-			if err := removeAllAtFd(dirfd, name); err != nil && walkErr == nil {
-				walkErr = err
+	for pass := 0; pass < 8; pass++ {
+		if _, err := dir.Seek(0, 0); err != nil {
+			dir.Close()
+			return mapKernelErr(err)
+		}
+		for {
+			names, rerr := dir.Readdirnames(256)
+			for _, name := range names {
+				if err := removeAllAtFd(dirfd, name); err != nil && walkErr == nil {
+					walkErr = err
+				}
+			}
+			if rerr != nil {
+				// io.EOF is enumeration completion; every other error is
+				// a real read failure and must surface — treating it as
+				// completion would report a partial deletion as done.
+				if rerr != io.EOF && walkErr == nil {
+					walkErr = rerr
+				}
+				break
 			}
 		}
-		if rerr != nil {
-			break // io.EOF is enumeration completion
+		if walkErr != nil {
+			break
 		}
+		err = unix.Unlinkat(parentfd, base, unix.AT_REMOVEDIR)
+		if err == nil {
+			dir.Close()
+			return nil
+		}
+		if !errors.Is(err, syscall.ENOTEMPTY) {
+			dir.Close()
+			return mapKernelErr(err)
+		}
+		// ENOTEMPTY after a full pass: either enumeration skipped
+		// (positional instability) or a hostile/concurrent writer is
+		// refilling. Rewind and take another pass; the bound decides.
 	}
 	dir.Close()
 	if walkErr != nil {
-		return walkErr
+		return mapKernelErr(walkErr)
 	}
-	return mapKernelErr(unix.Unlinkat(parentfd, base, unix.AT_REMOVEDIR))
+	return fmt.Errorf("%w: directory did not empty after bounded passes", mapKernelErr(syscall.ENOTEMPTY))
 }
