@@ -30,6 +30,7 @@ type engineFixture struct {
 	frames   []ProgressFrame
 	mu       sync.Mutex
 	q        *gen.Queries
+	db       *sql.DB
 }
 
 func newEngineFixture(t *testing.T) *engineFixture {
@@ -46,7 +47,7 @@ func newEngineFixture(t *testing.T) *engineFixture {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { d.Close() })
-	fx := &engineFixture{root: root, staging: filepath.Join(base, "staging"), provider: prov}
+	fx := &engineFixture{root: root, staging: filepath.Join(base, "staging"), provider: prov, db: d}
 	fx.q = gen.New(d)
 	resolve := func(ctx context.Context, instance string) (StorageProvider, error) {
 		return prov, nil
@@ -75,7 +76,7 @@ func TestUploadHappyPathExactBytes(t *testing.T) {
 	fx := newEngineFixture(t)
 	ctx := context.Background()
 	total := int64(2500)
-	if _, err := fx.engine.CreateUpload(ctx, "t1", "local", "/proj/blob.bin", total); err != nil {
+	if _, err := fx.engine.CreateUpload(ctx, "t1", "local", "/proj/blob.bin", total, "tester"); err != nil {
 		t.Fatalf("create: %v", err)
 	}
 	// Three chunks: 1024 + 1024 + 452 — exact-size assembly.
@@ -111,7 +112,7 @@ func TestUploadHappyPathExactBytes(t *testing.T) {
 func TestChunkAdmissionConflictShapes(t *testing.T) {
 	fx := newEngineFixture(t)
 	ctx := context.Background()
-	fx.engine.CreateUpload(ctx, "t1", "local", "/proj/x", 3000)
+	fx.engine.CreateUpload(ctx, "t1", "local", "/proj/x", 3000, "tester")
 	// Skip ahead of the cursor: honest conflict.
 	if _, err := fx.engine.AdmitChunk(ctx, "t1", 512, strings.NewReader("x")); !errors.Is(err, ErrTransferConflict) {
 		t.Fatalf("skip-ahead must conflict: %v", err)
@@ -137,7 +138,7 @@ func TestChunkAdmissionConflictShapes(t *testing.T) {
 func TestChunkIdempotentReplay(t *testing.T) {
 	fx := newEngineFixture(t)
 	ctx := context.Background()
-	fx.engine.CreateUpload(ctx, "t1", "local", "/proj/x", 2048)
+	fx.engine.CreateUpload(ctx, "t1", "local", "/proj/x", 2048, "tester")
 	first := bytes.Repeat([]byte("z"), 1024)
 	if _, err := fx.engine.AdmitChunk(ctx, "t1", 0, bytes.NewReader(first)); err != nil {
 		t.Fatal(err)
@@ -160,7 +161,7 @@ func TestChunkIdempotentReplay(t *testing.T) {
 func TestUploadTerminalAdmissionRejected(t *testing.T) {
 	fx := newEngineFixture(t)
 	ctx := context.Background()
-	fx.engine.CreateUpload(ctx, "t1", "local", "/proj/x", 1024)
+	fx.engine.CreateUpload(ctx, "t1", "local", "/proj/x", 1024, "tester")
 	if err := fx.engine.Cancel(ctx, "t1"); err != nil {
 		t.Fatal(err)
 	}
@@ -174,7 +175,7 @@ func TestDownloadStreamAndCompletion(t *testing.T) {
 	ctx := context.Background()
 	content := strings.Repeat("download-me", 200) // 2200 bytes
 	seedFile(t, fx.root, "file.txt", content)
-	if _, err := fx.engine.CreateDownload(ctx, "d1", "local", "/proj/file.txt"); err != nil {
+	if _, err := fx.engine.CreateDownload(ctx, "d1", "local", "/proj/file.txt", "tester"); err != nil {
 		t.Fatalf("create: %v", err)
 	}
 	var buf bytes.Buffer
@@ -197,7 +198,7 @@ func TestDownloadRangedResume(t *testing.T) {
 	seedFile(t, fx.root, "file.txt", content)
 	// Simulated partial client file: 800 bytes already held.
 	partial := content[:800]
-	if _, err := fx.engine.CreateDownload(ctx, "d1", "local", "/proj/file.txt"); err != nil {
+	if _, err := fx.engine.CreateDownload(ctx, "d1", "local", "/proj/file.txt", "tester"); err != nil {
 		t.Fatal(err)
 	}
 	var buf bytes.Buffer
@@ -213,7 +214,7 @@ func TestDownloadCancelMidStream(t *testing.T) {
 	fx := newEngineFixture(t)
 	ctx := context.Background()
 	seedFile(t, fx.root, "big.txt", strings.Repeat("x", 1<<20))
-	if _, err := fx.engine.CreateDownload(ctx, "d1", "local", "/proj/big.txt"); err != nil {
+	if _, err := fx.engine.CreateDownload(ctx, "d1", "local", "/proj/big.txt", "tester"); err != nil {
 		t.Fatal(err)
 	}
 	// A writer that cancels the transfer after the first write.
@@ -245,7 +246,7 @@ func (w *cancelWriter) Write(p []byte) (int, error) {
 func TestRetryCarriesCursorAndCompletes(t *testing.T) {
 	fx := newEngineFixture(t)
 	ctx := context.Background()
-	fx.engine.CreateUpload(ctx, "t1", "local", "/proj/x", 2048)
+	fx.engine.CreateUpload(ctx, "t1", "local", "/proj/x", 2048, "tester")
 	first := bytes.Repeat([]byte("a"), 1024)
 	fx.engine.AdmitChunk(ctx, "t1", 0, bytes.NewReader(first))
 	// Simulate failure: error the row, then retry — cursor must carry.
@@ -282,7 +283,7 @@ func genNullTotal(v int64) sql.NullInt64 {
 func TestRecoverAtBootInterruptsLiveRows(t *testing.T) {
 	fx := newEngineFixture(t)
 	ctx := context.Background()
-	fx.engine.CreateUpload(ctx, "t1", "local", "/proj/x", 2048)
+	fx.engine.CreateUpload(ctx, "t1", "local", "/proj/x", 2048, "tester")
 	fx.engine.AdmitChunk(ctx, "t1", 0, bytes.NewReader(make([]byte, 512)))
 	// Simulate restart: the row is active — recovery must error it honestly.
 	n, err := fx.engine.RecoverAtBoot(ctx)
@@ -306,7 +307,7 @@ func TestRecoverAtBootInterruptsLiveRows(t *testing.T) {
 func TestProgressFramesFlow(t *testing.T) {
 	fx := newEngineFixture(t)
 	ctx := context.Background()
-	fx.engine.CreateUpload(ctx, "t1", "local", "/proj/x", 1024)
+	fx.engine.CreateUpload(ctx, "t1", "local", "/proj/x", 1024, "tester")
 	fx.engine.AdmitChunk(ctx, "t1", 0, bytes.NewReader(make([]byte, 1024)))
 	fx.mu.Lock()
 	defer fx.mu.Unlock()
@@ -330,7 +331,7 @@ func TestProgressFramesFlow(t *testing.T) {
 func TestEmptyUploadCompletesInline(t *testing.T) {
 	fx := newEngineFixture(t)
 	ctx := context.Background()
-	row, err := fx.engine.CreateUpload(ctx, "e1", "local", "/proj/empty.bin", 0)
+	row, err := fx.engine.CreateUpload(ctx, "e1", "local", "/proj/empty.bin", 0, "tester")
 	if err != nil {
 		t.Fatalf("create: %v", err)
 	}
@@ -349,7 +350,7 @@ func TestEmptyUploadCompletesInline(t *testing.T) {
 func TestEmptyStagedUploadWritesEmptyObject(t *testing.T) {
 	fx := newStagingFixture(t)
 	ctx := context.Background()
-	row, err := fx.engine.CreateUpload(ctx, "e1", "s3", "/media/empty.bin", 0)
+	row, err := fx.engine.CreateUpload(ctx, "e1", "s3", "/media/empty.bin", 0, "tester")
 	if err != nil {
 		t.Fatalf("create: %v", err)
 	}
@@ -373,7 +374,7 @@ func TestConcurrentStreamsRefused(t *testing.T) {
 	fx := newEngineFixture(t)
 	seedFile(t, fx.root, "dl.bin", strings.Repeat("x", 4096))
 	ctx := context.Background()
-	if _, err := fx.engine.CreateDownload(ctx, "dl1", "local", "/proj/dl.bin"); err != nil {
+	if _, err := fx.engine.CreateDownload(ctx, "dl1", "local", "/proj/dl.bin", "tester"); err != nil {
 		t.Fatal(err)
 	}
 

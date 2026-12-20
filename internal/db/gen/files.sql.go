@@ -115,9 +115,9 @@ func (q *Queries) CreateFileBookmark(ctx context.Context, arg CreateFileBookmark
 }
 
 const createFileTransfer = `-- name: CreateFileTransfer :one
-INSERT INTO file_transfers (id, instance, direction, path, key_path, total_bytes, upload_integrity, source_identity)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-RETURNING id, instance, direction, path, total_bytes, completed_bytes, state, generation, error, created_at, updated_at, key_path, upload_integrity, source_identity
+INSERT INTO file_transfers (id, instance, direction, path, key_path, total_bytes, upload_integrity, source_identity, created_by)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+RETURNING id, instance, direction, path, total_bytes, completed_bytes, state, generation, error, created_at, updated_at, key_path, upload_integrity, source_identity, created_by
 `
 
 type CreateFileTransferParams struct {
@@ -129,6 +129,7 @@ type CreateFileTransferParams struct {
 	TotalBytes      sql.NullInt64 `json:"total_bytes"`
 	UploadIntegrity string        `json:"upload_integrity"`
 	SourceIdentity  string        `json:"source_identity"`
+	CreatedBy       string        `json:"created_by"`
 }
 
 func (q *Queries) CreateFileTransfer(ctx context.Context, arg CreateFileTransferParams) (FileTransfer, error) {
@@ -141,6 +142,7 @@ func (q *Queries) CreateFileTransfer(ctx context.Context, arg CreateFileTransfer
 		arg.TotalBytes,
 		arg.UploadIntegrity,
 		arg.SourceIdentity,
+		arg.CreatedBy,
 	)
 	var i FileTransfer
 	err := row.Scan(
@@ -158,6 +160,7 @@ func (q *Queries) CreateFileTransfer(ctx context.Context, arg CreateFileTransfer
 		&i.KeyPath,
 		&i.UploadIntegrity,
 		&i.SourceIdentity,
+		&i.CreatedBy,
 	)
 	return i, err
 }
@@ -210,7 +213,7 @@ func (q *Queries) FinishFileTransfer(ctx context.Context, arg FinishFileTransfer
 }
 
 const getFileTransfer = `-- name: GetFileTransfer :one
-SELECT id, instance, direction, path, total_bytes, completed_bytes, state, generation, error, created_at, updated_at, key_path, upload_integrity, source_identity FROM file_transfers WHERE id = ?
+SELECT id, instance, direction, path, total_bytes, completed_bytes, state, generation, error, created_at, updated_at, key_path, upload_integrity, source_identity, created_by FROM file_transfers WHERE id = ?
 `
 
 func (q *Queries) GetFileTransfer(ctx context.Context, id string) (FileTransfer, error) {
@@ -231,6 +234,7 @@ func (q *Queries) GetFileTransfer(ctx context.Context, id string) (FileTransfer,
 		&i.KeyPath,
 		&i.UploadIntegrity,
 		&i.SourceIdentity,
+		&i.CreatedBy,
 	)
 	return i, err
 }
@@ -304,7 +308,7 @@ func (q *Queries) ListFileBookmarksByInstance(ctx context.Context, instance stri
 }
 
 const listFileTransfers = `-- name: ListFileTransfers :many
-SELECT id, instance, direction, path, total_bytes, completed_bytes, state, generation, error, created_at, updated_at, key_path, upload_integrity, source_identity FROM file_transfers ORDER BY created_at DESC
+SELECT id, instance, direction, path, total_bytes, completed_bytes, state, generation, error, created_at, updated_at, key_path, upload_integrity, source_identity, created_by FROM file_transfers ORDER BY created_at DESC
 `
 
 func (q *Queries) ListFileTransfers(ctx context.Context) ([]FileTransfer, error) {
@@ -331,6 +335,7 @@ func (q *Queries) ListFileTransfers(ctx context.Context) ([]FileTransfer, error)
 			&i.KeyPath,
 			&i.UploadIntegrity,
 			&i.SourceIdentity,
+			&i.CreatedBy,
 		); err != nil {
 			return nil, err
 		}
@@ -346,7 +351,7 @@ func (q *Queries) ListFileTransfers(ctx context.Context) ([]FileTransfer, error)
 }
 
 const listLiveFileTransfers = `-- name: ListLiveFileTransfers :many
-SELECT id, instance, direction, path, total_bytes, completed_bytes, state, generation, error, created_at, updated_at, key_path, upload_integrity, source_identity FROM file_transfers WHERE state IN ('queued','active') ORDER BY created_at
+SELECT id, instance, direction, path, total_bytes, completed_bytes, state, generation, error, created_at, updated_at, key_path, upload_integrity, source_identity, created_by FROM file_transfers WHERE state IN ('queued','active') ORDER BY created_at
 `
 
 // The engine's recovery read: work that was live across a restart is
@@ -376,6 +381,7 @@ func (q *Queries) ListLiveFileTransfers(ctx context.Context) ([]FileTransfer, er
 			&i.KeyPath,
 			&i.UploadIntegrity,
 			&i.SourceIdentity,
+			&i.CreatedBy,
 		); err != nil {
 			return nil, err
 		}

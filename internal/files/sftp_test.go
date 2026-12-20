@@ -307,7 +307,7 @@ func TestSFTPTransferPathPreservesDotDotSemantics(t *testing.T) {
 	// The spelling must be concatenated, never Joined — Join would clean
 	// away the very semantics under test.
 	spelling := root + "/a/c/../b"
-	row, err := eng.CreateUpload(ctx, "t1", "sftp", spelling, 4)
+	row, err := eng.CreateUpload(ctx, "t1", "sftp", spelling, 4, "tester")
 	if err != nil {
 		t.Fatalf("create: %v", err)
 	}
@@ -346,12 +346,12 @@ func TestSFTPDotDotDedupeIsConservative(t *testing.T) {
 	if err := os.Symlink(filepath.Join(root, "x", "y"), filepath.Join(root, "a", "c")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := eng.CreateUpload(ctx, "t1", "sftp", root+"/a/c/../b", 4); err != nil {
+	if _, err := eng.CreateUpload(ctx, "t1", "sftp", root+"/a/c/../b", 4, "tester"); err != nil {
 		t.Fatal(err)
 	}
 	// The plain spelling keys identically even though symlink semantics
 	// would route it elsewhere — refusal, never concurrent interleaving.
-	if _, err := eng.CreateUpload(ctx, "t2", "sftp", root+"/a/b", 4); err == nil {
+	if _, err := eng.CreateUpload(ctx, "t2", "sftp", root+"/a/b", 4, "tester"); err == nil {
 		t.Fatal("conservative dedupe must refuse the second live target")
 	}
 }

@@ -133,6 +133,7 @@ type FileTransfer struct {
 	KeyPath         string        `json:"key_path"`
 	UploadIntegrity string        `json:"upload_integrity"`
 	SourceIdentity  string        `json:"source_identity"`
+	CreatedBy       string        `json:"created_by"`
 }
 
 type Fixture struct {

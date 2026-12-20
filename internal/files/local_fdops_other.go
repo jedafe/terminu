@@ -40,15 +40,11 @@ func openReadFd(cp confinedPath, off int64) (*os.File, error) {
 }
 
 func openWriteFd(cp confinedPath, off int64) (*os.File, error) {
-	flags := os.O_WRONLY | os.O_CREATE
-	if off == 0 {
-		flags |= os.O_TRUNC
-	}
-	f, err := os.OpenFile(cp.lexical, flags, 0644)
+	f, err := os.OpenFile(cp.lexical, os.O_WRONLY|os.O_CREATE, 0644)
 	if err != nil {
 		return nil, mapErr(err)
 	}
-	return f, nil
+	return gateHardlinkedWrite(f, off, cp.lexical)
 }
 
 func openDirFd(cp confinedPath) (*os.File, error) {

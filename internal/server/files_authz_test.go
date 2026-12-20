@@ -458,3 +458,135 @@ func TestRetryLiveTargetCollisionIsHonest(t *testing.T) {
 		t.Fatalf("collision shape = %s, want the registered code", b)
 	}
 }
+
+// operatorSession mirrors viewerSession for the operator tier — the
+// ownership matrix needs two distinct operators to prove creator binding.
+func operatorSession(t *testing.T, rig *fileRig, username string) string {
+	t.Helper()
+	ctx := context.Background()
+	if _, err := rig.q.CreateUser(ctx, gen.CreateUserParams{
+		Username: username, PasswordHash: auth.HashPassword("op-pass"), Role: "operator",
+	}); err != nil {
+		t.Fatalf("create operator: %v", err)
+	}
+	res, err := http.Post(rig.srv.URL+"/api/auth/login", "application/json",
+		strings.NewReader(`{"username":"`+username+`","password":"op-pass"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	for _, c := range res.Cookies() {
+		if c.Name == "terminu_session" {
+			return c.Value
+		}
+	}
+	t.Fatal("no operator session cookie")
+	return ""
+}
+
+// TestTransferOwnershipEnforced — the residual's core: pre-binding, any
+// operator could control any transfer and the audit outcome
+// misattributed the act. Control is now creator-or-admin, enforced on
+// row truth that survives restart.
+func TestTransferOwnershipEnforced(t *testing.T) {
+	rig := newFileRig(t, true)
+	owner := operatorSession(t, rig, "owner-op")
+	other := operatorSession(t, rig, "other-op")
+
+	// owner creates the transfer
+	res := asCookie(rig, owner, "POST", "/api/files/transfers",
+		strings.NewReader(`{"instance":"local","direction":"upload","path":"/proj/owned.bin","total":4}`),
+		map[string]string{"Content-Type": "application/json"})
+	body := decodeBody(res)
+	res.Body.Close()
+	id, _ := body["id"].(string)
+	if id == "" {
+		t.Fatalf("no transfer id in creation response: %v", body)
+	}
+
+	// the creator binding is durable row truth
+	row, err := rig.q.GetFileTransfer(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if row.CreatedBy != "owner-op" {
+		t.Fatalf("row creator = %q, want owner-op", row.CreatedBy)
+	}
+
+	// a different operator cannot cancel it
+	r := asCookie(rig, other, "POST", "/api/files/transfers/"+id+"/cancel", nil, nil)
+	b, _ := io.ReadAll(r.Body)
+	r.Body.Close()
+	if r.StatusCode != 403 {
+		t.Fatalf("non-owner cancel = %d, want 403: %s", r.StatusCode, b)
+	}
+	if !strings.Contains(string(b), "transfer_not_owner") {
+		t.Fatalf("expected transfer_not_owner refusal: %s", b)
+	}
+	// nor retry it
+	r = asCookie(rig, other, "POST", "/api/files/transfers/"+id+"/retry", nil, nil)
+	b, _ = io.ReadAll(r.Body)
+	r.Body.Close()
+	if r.StatusCode != 403 {
+		t.Fatalf("non-owner retry = %d, want 403: %s", r.StatusCode, b)
+	}
+
+	// the owner can cancel their own transfer
+	r = asCookie(rig, owner, "POST", "/api/files/transfers/"+id+"/cancel", nil, nil)
+	b, _ = io.ReadAll(r.Body)
+	r.Body.Close()
+	if r.StatusCode != 200 {
+		t.Fatalf("owner cancel = %d, want 200: %s", r.StatusCode, b)
+	}
+}
+
+// TestTransferOwnershipAdminOverride — the admin role is the documented
+// override: operators own their transfers, admins operate the machine.
+func TestTransferOwnershipAdminOverride(t *testing.T) {
+	rig := newFileRig(t, true)
+	owner := operatorSession(t, rig, "owned-op")
+	ctx := context.Background()
+	if _, err := rig.q.CreateUser(ctx, gen.CreateUserParams{
+		Username: "rootly", PasswordHash: auth.HashPassword("admin-pass"), Role: "admin",
+	}); err != nil {
+		t.Fatalf("create admin: %v", err)
+	}
+	lres, err := http.Post(rig.srv.URL+"/api/auth/login", "application/json",
+		strings.NewReader(`{"username":"rootly","password":"admin-pass"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var adminCookie string
+	for _, c := range lres.Cookies() {
+		if c.Name == "terminu_session" {
+			adminCookie = c.Value
+		}
+	}
+	lres.Body.Close()
+	if adminCookie == "" {
+		t.Fatal("no admin session cookie")
+	}
+
+	res := asCookie(rig, owner, "POST", "/api/files/transfers",
+		strings.NewReader(`{"instance":"local","direction":"upload","path":"/proj/admined.bin","total":4}`),
+		map[string]string{"Content-Type": "application/json"})
+	body := decodeBody(res)
+	res.Body.Close()
+	id, _ := body["id"].(string)
+	if id == "" {
+		t.Fatalf("creation failed: %v", body)
+	}
+
+	// admin cancel crosses ownership exactly because the role is the
+	// documented override.
+	r := asCookie(rig, adminCookie, "POST", "/api/files/transfers/"+id+"/cancel", nil, nil)
+	b, _ := io.ReadAll(r.Body)
+	r.Body.Close()
+	if r.StatusCode != 200 {
+		t.Fatalf("admin override cancel = %d, want 200: %s", r.StatusCode, b)
+	}
+	row, _ := rig.q.GetFileTransfer(ctx, id)
+	if row.State != "cancelled" {
+		t.Fatalf("admin override cancel must land, state = %q", row.State)
+	}
+}

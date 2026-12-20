@@ -18,8 +18,8 @@ SELECT * FROM file_bookmarks WHERE instance = ? ORDER BY position, created_at;
 DELETE FROM file_bookmarks WHERE id = ?;
 
 -- name: CreateFileTransfer :one
-INSERT INTO file_transfers (id, instance, direction, path, key_path, total_bytes, upload_integrity, source_identity)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+INSERT INTO file_transfers (id, instance, direction, path, key_path, total_bytes, upload_integrity, source_identity, created_by)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 RETURNING *;
 
 -- name: GetFileTransfer :one

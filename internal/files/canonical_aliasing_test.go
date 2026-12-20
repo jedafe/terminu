@@ -178,15 +178,15 @@ func TestEngineDedupeCatchesSymlinkAliasedTargets(t *testing.T) {
 	if err := os.Symlink("real", filepath.Join(fx.root, "link")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := fx.engine.CreateUpload(ctx, "up1", "local", "/proj/real/blob.bin", 8); err != nil {
+	if _, err := fx.engine.CreateUpload(ctx, "up1", "local", "/proj/real/blob.bin", 8, "tester"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := fx.engine.CreateUpload(ctx, "up2", "local", "/proj/link/blob.bin", 8); err == nil {
+	if _, err := fx.engine.CreateUpload(ctx, "up2", "local", "/proj/link/blob.bin", 8, "tester"); err == nil {
 		t.Fatal("aliased second upload created a live row — the corruption direction is open")
 	}
 	// The same object through the NON-aliased spelling of a genuinely
 	// different file must still dedupe independently: no false merge.
-	if _, err := fx.engine.CreateUpload(ctx, "up3", "local", "/proj/real/other.bin", 8); err != nil {
+	if _, err := fx.engine.CreateUpload(ctx, "up3", "local", "/proj/real/other.bin", 8, "tester"); err != nil {
 		t.Fatalf("independent target refused: %v", err)
 	}
 }

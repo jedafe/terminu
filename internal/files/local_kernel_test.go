@@ -3,6 +3,7 @@
 package files
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -415,4 +416,88 @@ func TestKernelWriteSurvivesDirectoryComponentSwap(t *testing.T) {
 		t.Fatal("test exercised nothing")
 	}
 	t.Logf("dir-swap race survived: %d writes landed inside, %d escape attempts kernel-rejected, victim untouched", writes, escapesRejected)
+}
+
+func TestHardlinkedMutationRefused(t *testing.T) {
+	dir := t.TempDir()
+	root := filepath.Join(dir, "root")
+	outside := filepath.Join(dir, "outside")
+	os.MkdirAll(root, 0755)
+	os.MkdirAll(outside, 0755)
+	// The exploit shape: one inode, two names — one inside the root,
+	// one outside. Writing through the inside name IS writing the
+	// outside file; no path-based confinement can see it.
+	victim := filepath.Join(outside, "linked.txt")
+	if err := os.WriteFile(victim, []byte("precious"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	inner := filepath.Join(root, "innocent-looking.txt")
+	if err := os.Link(victim, inner); err != nil {
+		t.Skipf("host cannot hardlink: %v", err)
+	}
+	prov, err := NewLocal(map[string]string{"t": root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+
+	err = prov.Write(ctx, "/t/innocent-looking.txt", 0, strings.NewReader("overwrite"))
+	if !errors.Is(err, ErrEscapesRoot) {
+		t.Fatalf("hardlinked write = %v, want ErrEscapesRoot — the outside name is invisible to confinement", err)
+	}
+	content, _ := os.ReadFile(victim)
+	if string(content) != "precious" {
+		t.Fatalf("ESCAPE: outside-linked inode mutated to %q", content)
+	}
+	// offset writes are the same mutation channel
+	err = prov.Write(ctx, "/t/innocent-looking.txt", 3, strings.NewReader("x"))
+	if !errors.Is(err, ErrEscapesRoot) {
+		t.Fatalf("hardlinked offset write = %v, want ErrEscapesRoot", err)
+	}
+}
+
+func TestSinglyLinkedAndFreshWritesUnaffected(t *testing.T) {
+	root := t.TempDir()
+	prov, err := NewLocal(map[string]string{"t": root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	// fresh creation passes the gate
+	if err := prov.Write(ctx, "/t/fresh.txt", 0, strings.NewReader("new")); err != nil {
+		t.Fatalf("fresh write: %v", err)
+	}
+	// singly-linked existing file passes
+	if err := prov.Write(ctx, "/t/fresh.txt", 0, strings.NewReader("rewritten")); err != nil {
+		t.Fatalf("singly-linked rewrite: %v", err)
+	}
+	// offset write passes
+	if err := prov.Write(ctx, "/t/fresh.txt", 2, strings.NewReader("XX")); err != nil {
+		t.Fatalf("offset write: %v", err)
+	}
+	content, _ := os.ReadFile(filepath.Join(root, "fresh.txt"))
+	if string(content) != "reXXitten" {
+		t.Fatalf("content = %q, positional truth broken", content)
+	}
+}
+
+func TestHardlinkInsideRootOnlyAlsoRefuses(t *testing.T) {
+	// The documented over-refusal: two links both inside the root are
+	// perfectly confined, but the link count cannot say WHERE the other
+	// names are — the gate refuses the class, never the geography.
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "original.txt"), []byte("data"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(filepath.Join(root, "original.txt"), filepath.Join(root, "alias.txt")); err != nil {
+		t.Skipf("host cannot hardlink: %v", err)
+	}
+	prov, err := NewLocal(map[string]string{"t": root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = prov.Write(context.Background(), "/t/alias.txt", 0, strings.NewReader("x"))
+	if !errors.Is(err, ErrEscapesRoot) {
+		t.Fatalf("inside-only hardlink write = %v, want documented refusal", err)
+	}
 }

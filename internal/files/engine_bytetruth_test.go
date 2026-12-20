@@ -31,7 +31,7 @@ func admit(t *testing.T, fx *engineFixture, id string, off int64, body []byte) C
 func TestUploadExternalDeleteMidTransferFailsHonestly(t *testing.T) {
 	fx := newEngineFixture(t)
 	ctx := context.Background()
-	if _, err := fx.engine.CreateUpload(ctx, "t1", "local", "/proj/victim", 2048); err != nil {
+	if _, err := fx.engine.CreateUpload(ctx, "t1", "local", "/proj/victim", 2048, "tester"); err != nil {
 		t.Fatal(err)
 	}
 	admit(t, fx, "t1", 0, bytes.Repeat([]byte("a"), 1024))
@@ -58,7 +58,7 @@ func TestUploadExternalDeleteMidTransferFailsHonestly(t *testing.T) {
 func TestUploadExternalTruncateMidTransferFailsHonestly(t *testing.T) {
 	fx := newEngineFixture(t)
 	ctx := context.Background()
-	fx.engine.CreateUpload(ctx, "t1", "local", "/proj/victim", 2048)
+	fx.engine.CreateUpload(ctx, "t1", "local", "/proj/victim", 2048, "tester")
 	admit(t, fx, "t1", 0, bytes.Repeat([]byte("a"), 1024))
 
 	// Truncate to a shorter length: the file exists, so existence-only
@@ -79,7 +79,7 @@ func TestUploadExternalTruncateMidTransferFailsHonestly(t *testing.T) {
 func TestUploadExternalAppendMidTransferFailsHonestly(t *testing.T) {
 	fx := newEngineFixture(t)
 	ctx := context.Background()
-	fx.engine.CreateUpload(ctx, "t1", "local", "/proj/victim", 2048)
+	fx.engine.CreateUpload(ctx, "t1", "local", "/proj/victim", 2048, "tester")
 	admit(t, fx, "t1", 0, bytes.Repeat([]byte("a"), 1024))
 
 	f, err := os.OpenFile(filepath.Join(fx.root, "victim"), os.O_APPEND|os.O_WRONLY, 0644)
@@ -98,7 +98,7 @@ func TestUploadExternalAppendMidTransferFailsHonestly(t *testing.T) {
 func TestUploadSameSizeInPlaceMutationCaughtAtCompletion(t *testing.T) {
 	fx := newEngineFixture(t)
 	ctx := context.Background()
-	fx.engine.CreateUpload(ctx, "t1", "local", "/proj/victim", 2048)
+	fx.engine.CreateUpload(ctx, "t1", "local", "/proj/victim", 2048, "tester")
 	first := bytes.Repeat([]byte("a"), 1024)
 	second := bytes.Repeat([]byte("b"), 1024)
 	admit(t, fx, "t1", 0, first)
@@ -135,7 +135,7 @@ func TestUploadCleanImageStillCompletesAfterVerification(t *testing.T) {
 	// destinations still complete done with byte-exact content.
 	fx := newEngineFixture(t)
 	ctx := context.Background()
-	fx.engine.CreateUpload(ctx, "t1", "local", "/proj/clean", 2048)
+	fx.engine.CreateUpload(ctx, "t1", "local", "/proj/clean", 2048, "tester")
 	first := bytes.Repeat([]byte("a"), 1024)
 	second := bytes.Repeat([]byte("b"), 1024)
 	admit(t, fx, "t1", 0, first)
@@ -170,7 +170,7 @@ func TestDownloadSourceGrowthMidStreamFailsHonestly(t *testing.T) {
 	fx := newEngineFixture(t)
 	ctx := context.Background()
 	seedFile(t, fx.root, "src", "abcd")
-	if _, err := fx.engine.CreateDownload(ctx, "d1", "local", "/proj/src"); err != nil {
+	if _, err := fx.engine.CreateDownload(ctx, "d1", "local", "/proj/src", "tester"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -200,7 +200,7 @@ func TestDownloadSourceReplacedBeforeStreamFailsHonestly(t *testing.T) {
 	fx := newEngineFixture(t)
 	ctx := context.Background()
 	seedFile(t, fx.root, "src", "abcd")
-	if _, err := fx.engine.CreateDownload(ctx, "d1", "local", "/proj/src"); err != nil {
+	if _, err := fx.engine.CreateDownload(ctx, "d1", "local", "/proj/src", "tester"); err != nil {
 		t.Fatal(err)
 	}
 	// Replacement before the first byte: identity evidence (inode/mtime)
@@ -232,7 +232,7 @@ func TestDownloadSourceInPlaceMutationMidStreamDetected(t *testing.T) {
 	fx := newEngineFixture(t)
 	ctx := context.Background()
 	seedFile(t, fx.root, "src", string(bytes.Repeat([]byte("a"), 8192)))
-	if _, err := fx.engine.CreateDownload(ctx, "d1", "local", "/proj/src"); err != nil {
+	if _, err := fx.engine.CreateDownload(ctx, "d1", "local", "/proj/src", "tester"); err != nil {
 		t.Fatal(err)
 	}
 	// Same-length in-place rewrite mid-stream: length evidence is blind
@@ -268,7 +268,7 @@ func TestDownloadSymlinkedRegularFileFollowsTerminal(t *testing.T) {
 	// transfer must serve the target's bytes. Object-truth Stat would
 	// refuse the link as KindSymlink — follow-metadata is what makes the
 	// transfer contract coherent with the read contract.
-	row, err := fx.engine.CreateDownload(ctx, "d1", "local", "/proj/link")
+	row, err := fx.engine.CreateDownload(ctx, "d1", "local", "/proj/link", "tester")
 	if err != nil {
 		t.Fatalf("symlinked regular file must transfer: %v", err)
 	}
@@ -292,7 +292,7 @@ func TestUploadChainSurvivesIrregularReslicingAcrossRetry(t *testing.T) {
 	fx := newEngineFixture(t)
 	ctx := context.Background()
 	total := int64(2048)
-	fx.engine.CreateUpload(ctx, "t1", "local", "/proj/blob", total)
+	fx.engine.CreateUpload(ctx, "t1", "local", "/proj/blob", total, "tester")
 	payload := bytes.Repeat([]byte("ab"), 1024)
 	// Original generation slices 1024+512.
 	admit(t, fx, "t1", 0, payload[:1024])
@@ -315,5 +315,57 @@ func TestUploadChainSurvivesIrregularReslicingAcrossRetry(t *testing.T) {
 	got, _ := os.ReadFile(filepath.Join(fx.root, "blob"))
 	if !bytes.Equal(got, payload) {
 		t.Fatal("re-sliced assembly diverges")
+	}
+}
+
+// TestDownloadWithoutSourceEvidenceRefuses — post-migration invariant:
+// migration 000027 terminal-errored every unverifiable pre-migration
+// row, so a live row reaching the stream path without evidence is an
+// invariant violation and must refuse rather than serve unverifiable
+// bytes. The pre-fix shape skipped validation silently.
+func TestDownloadWithoutSourceEvidenceRefuses(t *testing.T) {
+	fx := newEngineFixture(t)
+	ctx := context.Background()
+	seedFile(t, fx.root, "src", "abcd")
+	if _, err := fx.engine.CreateDownload(ctx, "d1", "local", "/proj/src", "tester"); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate the pre-migration shape directly: strip the evidence.
+	if _, err := fx.db.ExecContext(ctx, `UPDATE file_transfers SET source_identity = '' WHERE id = 'd1'`); err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	err := fx.engine.StreamDownload(ctx, "d1", 0, &buf)
+	if !errors.Is(err, ErrTransferConflict) {
+		t.Fatalf("evidence-free live row must refuse, got %v", err)
+	}
+	if buf.Len() != 0 {
+		t.Fatal("unverifiable bytes must never stream")
+	}
+}
+
+// TestPreMigrationDownloadRetryRefuses — the migration verdict's
+// enforcement at the control plane: retry carries the cursor forward,
+// and a row without version evidence can never resume coherently, so
+// the retry itself refuses with direction toward the honest path.
+func TestPreMigrationDownloadRetryRefuses(t *testing.T) {
+	fx := newEngineFixture(t)
+	ctx := context.Background()
+	seedFile(t, fx.root, "src", "abcd")
+	if _, err := fx.engine.CreateDownload(ctx, "d1", "local", "/proj/src", "tester"); err != nil {
+		t.Fatal(err)
+	}
+	// pre-migration shape: no evidence, terminal error (the migration's
+	// own verdict shape)
+	if _, err := fx.db.ExecContext(ctx, `UPDATE file_transfers SET source_identity = '', state = 'error' WHERE id = 'd1'`); err != nil {
+		t.Fatal(err)
+	}
+	err := fx.engine.Retry(ctx, "d1")
+	if !errors.Is(err, ErrTransferConflict) {
+		t.Fatalf("evidence-free download retry = %v, want conflict refusal", err)
+	}
+	row, _ := fx.q.GetFileTransfer(ctx, "d1")
+	if row.State != "error" {
+		t.Fatalf("row must stay terminal, got %q", row.State)
 	}
 }

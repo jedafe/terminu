@@ -61,7 +61,7 @@ func TestStagedUploadAtomicTruth(t *testing.T) {
 	fx := newStagingFixture(t)
 	ctx := context.Background()
 	total := int64(2048)
-	if _, err := fx.engine.CreateUpload(ctx, "s1", "s3", "/media/obj.bin", total); err != nil {
+	if _, err := fx.engine.CreateUpload(ctx, "s1", "s3", "/media/obj.bin", total, "tester"); err != nil {
 		t.Fatal(err)
 	}
 	payload := bytes.Repeat([]byte("s"), 2048)
@@ -142,7 +142,7 @@ func TestFlushFailureRetryReflushesFromSpool(t *testing.T) {
 	eng := NewEngine(fx.q, resolve, nil, EngineConfig{
 		ChunkBytes: 1024, MaxInFlight: 2, StagingDir: fx.staging,
 	})
-	if _, err := eng.CreateUpload(ctx, "f1", "s3", "/media/obj.bin", 1024); err != nil {
+	if _, err := eng.CreateUpload(ctx, "f1", "s3", "/media/obj.bin", 1024, "tester"); err != nil {
 		t.Fatal(err)
 	}
 	payload := bytes.Repeat([]byte("q"), 1024)
@@ -242,7 +242,7 @@ func TestCancelDuringFlushNeverLies(t *testing.T) {
 		ChunkBytes: 1024, MaxInFlight: 2, StagingDir: fx.staging,
 	})
 	payload := bytes.Repeat([]byte("w"), 1024)
-	if _, err := eng.CreateUpload(ctx, "c1", "s3", "/media/obj.bin", int64(len(payload))); err != nil {
+	if _, err := eng.CreateUpload(ctx, "c1", "s3", "/media/obj.bin", int64(len(payload)), "tester"); err != nil {
 		t.Fatal(err)
 	}
 	admitDone := make(chan error, 1)
@@ -288,7 +288,7 @@ func TestReplayAtFullCursorRecoversWedgedFinalization(t *testing.T) {
 	fx := newEngineFixture(t)
 	ctx := context.Background()
 	total := int64(1024)
-	if _, err := fx.engine.CreateUpload(ctx, "w1", "local", "/proj/wedged.bin", total); err != nil {
+	if _, err := fx.engine.CreateUpload(ctx, "w1", "local", "/proj/wedged.bin", total, "tester"); err != nil {
 		t.Fatal(err)
 	}
 	payload := bytes.Repeat([]byte("z"), int(total))
@@ -404,11 +404,11 @@ func TestStagedCeilingAtCreation(t *testing.T) {
 	}, nil, EngineConfig{
 		ChunkBytes: 1024, MaxInFlight: 2, StagingDir: fx.staging, MaxStagedBytes: 4096,
 	})
-	_, err := eng.CreateUpload(ctx, "huge1", "s3", "/media/huge.bin", 4097)
+	_, err := eng.CreateUpload(ctx, "huge1", "s3", "/media/huge.bin", 4097, "tester")
 	if err == nil || !errors.Is(err, ErrTooLarge) {
 		t.Fatalf("oversized staged declaration = %v, want file_too_large", err)
 	}
-	if _, err := eng.CreateUpload(ctx, "fits1", "s3", "/media/fits.bin", 4096); err != nil {
+	if _, err := eng.CreateUpload(ctx, "fits1", "s3", "/media/fits.bin", 4096, "tester"); err != nil {
 		t.Fatalf("at-ceiling declaration must pass: %v", err)
 	}
 }
@@ -418,11 +418,11 @@ func TestStagedCeilingAtCreation(t *testing.T) {
 func TestCanonicalSpellingDedupe(t *testing.T) {
 	fx := newEngineFixture(t)
 	ctx := context.Background()
-	if _, err := fx.engine.CreateUpload(ctx, "c1", "local", "/proj/canon.bin", 8); err != nil {
+	if _, err := fx.engine.CreateUpload(ctx, "c1", "local", "/proj/canon.bin", 8, "tester"); err != nil {
 		t.Fatal(err)
 	}
 	for i, variant := range []string{"/proj/./canon.bin", "/proj/a/../canon.bin"} {
-		_, err := fx.engine.CreateUpload(ctx, "c"+string(rune('2'+i)), "local", variant, 8)
+		_, err := fx.engine.CreateUpload(ctx, "c"+string(rune('2'+i)), "local", variant, 8, "tester")
 		if err == nil {
 			t.Fatalf("variant %s created a second live row — invariant bypass", variant)
 		}

@@ -198,31 +198,27 @@ func openReadFd(cp confinedPath, off int64) (*os.File, error) {
 // userspace already resolved the chain with correct host semantics.
 func openWriteFd(cp confinedPath, off int64) (*os.File, error) {
 	if !openat2Supported() {
-		flags := os.O_WRONLY | os.O_CREATE
-		if off == 0 {
-			flags |= os.O_TRUNC
-		}
-		f, err := os.OpenFile(cp.lexical, flags, 0644)
+		f, err := os.OpenFile(cp.lexical, os.O_WRONLY|os.O_CREATE, 0644)
 		if err != nil {
 			return nil, mapErr(err)
 		}
-		return f, nil
+		return gateHardlinkedWrite(f, off, cp.lexical)
 	}
 	var file *os.File
 	err := withRootFd(cp.root, func(rfd int) error {
-		flags := uint64(unix.O_WRONLY | unix.O_CREAT)
-		if off == 0 {
-			flags |= unix.O_TRUNC
-		}
-		fd, err := openatInRoot(rfd, cp.evalRel, flags, 0644)
+		fd, err := openatInRoot(rfd, cp.evalRel, uint64(unix.O_WRONLY|unix.O_CREAT), 0644)
 		if err != nil {
 			return mapKernelErr(err)
 		}
 		file = os.NewFile(uintptr(fd), cp.lexical)
 		return nil
 	})
-	return file, err
+	if err != nil {
+		return nil, err
+	}
+	return gateHardlinkedWrite(file, off, cp.lexical)
 }
+
 
 // openDirFd opens the evaluated directory atomically confined for
 // enumeration. The returned file's name is the lexical path so child

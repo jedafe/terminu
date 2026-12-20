@@ -695,9 +695,9 @@ func (s *Server) createFileTransfer(w http.ResponseWriter, r *http.Request) {
 	var row gen.FileTransfer
 	var err error
 	if req.Direction == "upload" {
-		row, err = s.files.engine.CreateUpload(r.Context(), id, req.Instance, req.Path, totalHint)
+		row, err = s.files.engine.CreateUpload(r.Context(), id, req.Instance, req.Path, totalHint, principal(r).Username)
 	} else {
-		row, err = s.files.engine.CreateDownload(r.Context(), id, req.Instance, req.Path)
+		row, err = s.files.engine.CreateDownload(r.Context(), id, req.Instance, req.Path, principal(r).Username)
 	}
 	if err != nil {
 		// Creation failed after intent: the outcome writes NOW rather than
@@ -772,6 +772,20 @@ func (s *Server) checkTransferAct(w http.ResponseWriter, r *http.Request, verb s
 	}
 	if err := s.br.Check(op); err != nil {
 		writeErr(w, http.StatusForbidden, "action_restricted", "transfer control requires operator role")
+		return row, false
+	}
+	// Ownership refines control eligibility within the roles that hold it:
+	// the creator — or an admin, whose role is the documented override —
+	// controls the transfer. The role gate runs first deliberately: a
+	// viewer's denial is about their tier, never about whose transfer this
+	// happens to be, and ownership facts do not leak across the role
+	// boundary. Rows predating the binding carry an empty creator and stay
+	// operator-shared deliberately: inventing ownership retroactively
+	// would be a lie about evidence that never existed, and their
+	// population is bounded by terminal pruning.
+	actor := principal(r)
+	if row.CreatedBy != "" && actor != nil && row.CreatedBy != actor.Username && actor.Role != "admin" {
+		writeErr(w, http.StatusForbidden, "transfer_not_owner", "transfer control is creator-or-admin")
 		return row, false
 	}
 	return row, true

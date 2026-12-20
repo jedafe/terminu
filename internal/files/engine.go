@@ -154,7 +154,7 @@ func frameFor(row gen.FileTransfer) ProgressFrame {
 // CreateUpload opens a transfer row for a client-driven upload. total is
 // the client's own file truth, declared up front — completion derives
 // from it, so uploads without a declared size cannot exist.
-func (e *Engine) CreateUpload(ctx context.Context, id, instance, path string, total int64) (gen.FileTransfer, error) {
+func (e *Engine) CreateUpload(ctx context.Context, id, instance, path string, total int64, creator string) (gen.FileTransfer, error) {
 	if total < 0 {
 		return gen.FileTransfer{}, fmt.Errorf("negative total %d", total)
 	}
@@ -184,6 +184,7 @@ func (e *Engine) CreateUpload(ctx context.Context, id, instance, path string, to
 		ID: id, Instance: instance, Direction: "upload", Path: path, KeyPath: keyPath,
 		TotalBytes:      sql.NullInt64{Int64: total, Valid: true},
 		UploadIntegrity: integrity,
+		CreatedBy:       creator,
 	})
 	if err != nil {
 		return gen.FileTransfer{}, err
@@ -236,7 +237,7 @@ func (e *Engine) CreateUpload(ctx context.Context, id, instance, path string, to
 
 // CreateDownload opens a transfer row for a server-read download. The
 // total is provider-stat'd truth — never invented.
-func (e *Engine) CreateDownload(ctx context.Context, id, instance, path string) (gen.FileTransfer, error) {
+func (e *Engine) CreateDownload(ctx context.Context, id, instance, path, creator string) (gen.FileTransfer, error) {
 	prov, err := e.resolve(ctx, instance)
 	if err != nil {
 		return gen.FileTransfer{}, err
@@ -258,6 +259,7 @@ func (e *Engine) CreateDownload(ctx context.Context, id, instance, path string) 
 		ID: id, Instance: instance, Direction: "download", Path: path, KeyPath: keyPath,
 		TotalBytes:     sql.NullInt64{Int64: meta.Size, Valid: true},
 		SourceIdentity: sourceIdentityOf(meta),
+		CreatedBy:       creator,
 	})
 }
 
@@ -277,7 +279,12 @@ func sourceIdentityOf(meta FileMeta) string {
 // splice of two different versions of the file.
 func (e *Engine) checkDownloadSource(ctx context.Context, row *gen.FileTransfer, prov StorageProvider) error {
 	if row.SourceIdentity == "" {
-		return nil // pre-chain row: no evidence exists — priced honestly
+		// Migration 000027 terminal-errored every pre-migration row that
+		// lacked evidence, and post-migration creation captures it
+		// unconditionally — a live row reaching this check without
+		// evidence is an invariant violation, not a priced skip, and
+		// streaming it would be unverifiable byte service.
+		return fmt.Errorf("%w: source evidence absent on a live row", ErrTransferConflict)
 	}
 	meta, err := statFollow(ctx, prov, row.Path)
 	if err != nil {
@@ -868,6 +875,17 @@ func (e *Engine) Retry(ctx context.Context, id string) error {
 	row, err := e.q.GetFileTransfer(ctx, id)
 	if err != nil {
 		return err
+	}
+	// Retry carries the byte cursor forward as resume truth, and download
+	// resume is coherent only against the creation-time version baseline
+	// the bytes were originally served from. A row without source evidence
+	// — the pre-migration shape migration 000027 terminal-errored — has no
+	// baseline: its client-side partial bytes can never be version-proven,
+	// so reviving it would splice unverifiable content exactly as the
+	// migration verdict forbids. The honest path is a fresh transfer,
+	// which starts at zero with evidence captured at creation.
+	if row.Direction == "download" && row.SourceIdentity == "" {
+		return fmt.Errorf("%w: this download predates byte-truth evidence and cannot resume — create a fresh transfer", ErrTransferConflict)
 	}
 	n, err := e.q.RetryFileTransfer(ctx, id)
 	if err != nil {
