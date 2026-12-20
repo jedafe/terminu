@@ -330,7 +330,7 @@ func (c *Control) evaluateSession(sid string, pg *pendingGate, wireTrigger strin
 	// The adapter tier's match only — a generic freetext hit is not
 	// composer knowledge (ADR-015 amendment A2: positive identification
 	// is the pinned adapter's own recognition).
-	c.resolveClassifyEscalation(sid, adapterMatch)
+	c.resolveClassifyEscalation(sid, ev.GateID, adapterMatch)
 
 	// edge dedup: only transitions emit — reconciliation refresh and
 	// process re-triggers are the deliberate exceptions per contract

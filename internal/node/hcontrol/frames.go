@@ -251,6 +251,11 @@ type ClassifyEvidence struct {
 	FgPID     int    `json:"fg_pid,omitempty"`
 	FgPGID    int    `json:"fg_pgid,omitempty"`
 	FgName    string `json:"fg_name,omitempty"`
+	// ScanGateID correlates the invocation-time composer capture the host
+	// emits immediately after a base denial. The capture is synchronous at
+	// classification handling time; control must never settle composer
+	// evidence from an uncorrelated scan already queued before invocation.
+	ScanGateID string `json:"scan_gate_id,omitempty"`
 }
 
 // RetireWhenEmpty asks the generation to drain: no new sessions, exit

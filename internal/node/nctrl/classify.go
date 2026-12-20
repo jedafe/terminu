@@ -1,11 +1,12 @@
 // Ref: .teos/adr/ADR-015-insert-no-enter.md amendment A8 — node-local
 // insert classification, control's half. The host answers base evidence
 // (line discipline, foreground, screen state); control owns the composer
-// escalation because detection is control's plane: a base denial with a
-// composer-shaped foreground triggers a fresh scan through the ordinary
-// authorized surface, and the first evaluation after it resolves the
-// invocation — invocation-time re-detection, never cached pipeline
-// state. Class labels are all that ever crosses upward: no screen
+// escalation because detection is control's plane. For a base denial with
+// a composer-shaped foreground, the host also captures the screen
+// synchronously while handling the invocation and correlates that capture
+// by gate id. Only that exact evaluation may resolve the invocation —
+// never cached pipeline state and never a scan already queued before the
+// invocation. Class labels are all that ever cross upward: no screen
 // content, no argv — the privacy architecture is exactly preserved.
 package nctrl
 
@@ -28,14 +29,16 @@ import (
 const classifySweepAfter = 10 * time.Second
 
 // pendingClassify is one in-flight classification. The escalation fields
-// are set when the host's base denial passes the composer preconditions
-// and the fresh scan is in flight.
+// are set when the host's base denial passes the composer preconditions;
+// scanGateID is the exact invocation-time capture correlation token and
+// the only gate evaluation permitted to settle the invocation.
 type pendingClassify struct {
 	opID       string
 	sessionID  string
 	at         time.Time
 	escalating bool
 	baseDenial string
+	scanGateID string
 }
 
 // classifyState is control's pending-invocation registry.
@@ -81,8 +84,9 @@ func (c *Control) onClassifyRequest(f *ncontrol.ClassifyRequest) {
 // onClassifyEvidence consumes the host's base answer. A positive class
 // resolves directly. A denial evaluates the composer escalation
 // preconditions — bound adapter matching the fresh foreground, verified
-// target-correct pin — and either resolves with the base denial or
-// triggers the fresh scan whose evaluation completes the invocation.
+// target-correct pin — and either resolves with the base denial or arms
+// the exact invocation-time scan the host captured synchronously while
+// handling this classification.
 func (c *Control) onClassifyEvidence(f *hcontrol.ClassifyEvidence) {
 	c.cls.mu.Lock()
 	p, ok := c.cls.pendings[f.OpID]
@@ -125,39 +129,40 @@ func (c *Control) onClassifyEvidence(f *hcontrol.ClassifyEvidence) {
 		return
 	}
 
-	// preconditions hold — the fresh scan through the ordinary trigger
-	// surface is the invocation-time re-detection. The first evaluation
-	// after it resolves the invocation in evaluateSession.
+	// preconditions hold — only the host's synchronously captured scan may
+	// settle this invocation. Absent correlation, fail closed: accepting the
+	// next pipeline scan would admit evidence captured before invocation
+	// whenever trigger traffic was already queued.
+	if f.ScanGateID == "" {
+		c.resolveClassify(f.OpID, "", denial)
+		return
+	}
 	c.cls.mu.Lock()
 	if p, ok = c.cls.pendings[f.OpID]; ok {
 		p.escalating = true
 		p.baseDenial = denial
+		p.scanGateID = f.ScanGateID
 		c.cls.mu.Unlock()
 	} else {
 		c.cls.mu.Unlock()
 		return // superseded/settled while unlocking
 	}
-	c.forwardToHost(&hcontrol.ScanRequest{
-		Envelope:  hcontrol.Envelope{V: 1, Type: hcontrol.TScanRequest},
-		SessionID: f.SessionID,
-		Reason:    "classify",
-	}, f.SessionID)
 }
 
-// resolveClassifyEscalation is evaluateSession's hook: the first fresh
-// evaluation for a session with an escalating classification settles it.
-// The match is invocation-time evidence — a fresh snapshot at the
-// current frontier, evaluated now — whatever gate reason authorized it.
+// resolveClassifyEscalation is evaluateSession's hook: only the evaluation
+// of the exact gate capture created synchronously for the invocation may
+// settle it. A stale or merely concurrent scan — even one evaluated after
+// the invocation began — is not causally invocation-time evidence.
 // The match parameter is the ADAPTER TIER's result exclusively: the
 // generic fallthrough never crosses this boundary, because a generic
 // freetext match is not composer knowledge — the class asserts a
 // recognized agent's composer, and only the curated adapter's own
 // detection carries that recognition (ADR-015 amendment A2).
-func (c *Control) resolveClassifyEscalation(sid string, match *adapter.StateMatch) {
+func (c *Control) resolveClassifyEscalation(sid, gateID string, match *adapter.StateMatch) {
 	c.cls.mu.Lock()
 	var ops []string
 	for id, p := range c.cls.pendings {
-		if p.sessionID == sid && p.escalating {
+		if p.sessionID == sid && p.escalating && p.scanGateID == gateID {
 			ops = append(ops, id)
 		}
 	}

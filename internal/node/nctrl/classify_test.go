@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jedafe/terminu/internal/adapter"
+	"github.com/jedafe/terminu/internal/domain"
 	"github.com/jedafe/terminu/internal/node/hcontrol"
 	"github.com/jedafe/terminu/internal/node/ncontrol"
 )
@@ -61,5 +63,59 @@ func TestClassifyRequestDoesNotWriteV2FrameToProtocolV1Host(t *testing.T) {
 	c.cls.mu.Unlock()
 	if pending != 0 {
 		t.Fatalf("unsupported v1 invocation left %d pendings", pending)
+	}
+}
+
+// Composer escalation causality is exact-gate correlation, not arrival
+// order. A scan captured before invocation may be evaluated after the
+// invocation arms; it must never settle the operation. Only the host's
+// synchronously captured invocation gate resolves it — positively or
+// negatively.
+func TestClassifyEscalationIgnoresStaleScanAndResolvesExactGate(t *testing.T) {
+	c := &Control{cls: newClassifyState()}
+	composer := &adapter.StateMatch{
+		State:      domain.StateWaitingForInput,
+		Kind:       domain.WaitFreetext,
+		Confidence: domain.ConfidenceHigh,
+		Prompt:     &adapter.Prompt{Kind: domain.WaitFreetext},
+		Evidence:   "fixture",
+	}
+
+	c.cls.pendings["op_positive"] = &pendingClassify{
+		opID: "op_positive", sessionID: "s", escalating: true,
+		baseDenial: "foreground_not_shell", scanGateID: "gate_invocation",
+	}
+	c.resolveClassifyEscalation("s", "gate_pre_invocation", composer)
+	c.cls.mu.Lock()
+	_, still := c.cls.pendings["op_positive"]
+	c.cls.mu.Unlock()
+	if !still {
+		t.Fatal("stale pre-invocation scan settled the positive escalation")
+	}
+	c.resolveClassifyEscalation("s", "gate_invocation", composer)
+	c.cls.mu.Lock()
+	_, still = c.cls.pendings["op_positive"]
+	c.cls.mu.Unlock()
+	if still {
+		t.Fatal("exact invocation-time scan did not settle the positive escalation")
+	}
+
+	c.cls.pendings["op_negative"] = &pendingClassify{
+		opID: "op_negative", sessionID: "s", escalating: true,
+		baseDenial: "foreground_not_shell", scanGateID: "gate_invocation",
+	}
+	c.resolveClassifyEscalation("s", "gate_unrelated", nil)
+	c.cls.mu.Lock()
+	_, still = c.cls.pendings["op_negative"]
+	c.cls.mu.Unlock()
+	if !still {
+		t.Fatal("unrelated negative scan settled the escalation")
+	}
+	c.resolveClassifyEscalation("s", "gate_invocation", nil)
+	c.cls.mu.Lock()
+	_, still = c.cls.pendings["op_negative"]
+	c.cls.mu.Unlock()
+	if still {
+		t.Fatal("exact invocation-time negative evidence did not settle the escalation")
 	}
 }

@@ -122,33 +122,29 @@ func (h *Host) sendEventPair(s *hostSession, ev *hcontrol.GateEvent, compressed 
 	_ = conn.WriteFramePair(hcontrol.ClassControl, cbuf, hcontrol.ClassBinary, bbuf)
 }
 
-// emitGateEvent captures and writes one correlated event. Snapshot
+// buildGateEvent captures one exactly-correlated gate event. Snapshot
 // capture failure degrades to unavailable-with-reason — detection
 // degrades honestly rather than evaluating nothing silently.
-func (h *Host) emitGateEvent(s *hostSession, e gate.Event) {
-	h.log.Debug("gate event", "session", s.id, "trigger", e.Reason.String(), "fg", e.FG.Name(), "pid", e.FG.PID)
+func (h *Host) buildGateEvent(s *hostSession, trigger string, fg proc.Info) (*hcontrol.GateEvent, []byte, string) {
 	// atomic capture: the screen state and the ring frontier are read
 	// under the pump's write serialization — seq equality is exact
 	s.ioMu.Lock()
 	snap := s.scr.Capture()
-	base, next := s.ring.positions()
+	_, next := s.ring.positions()
 	s.ioMu.Unlock()
-	_ = base
 
 	s.mu.Lock()
 	epoch := s.inputEpoch
 	applied := s.inputApplied
 	s.mu.Unlock()
 
-	fg := e.FG
 	gp := hcontrol.GateProcess{PID: fg.PID, PGID: fg.PGID, Name: fg.Name()}
-
 	payload, cls := encodeCapture(snap, h.cfg.SnapshotMaxBytes())
 	ev := &hcontrol.GateEvent{
 		Envelope:        hcontrol.Envelope{V: 1, Type: hcontrol.TGateEvent},
 		SessionID:       s.id,
 		GateID:          newGateID(),
-		Trigger:         e.Reason.String(),
+		Trigger:         trigger,
 		OutputSeq:       next,
 		InputEpoch:      epoch,
 		InputAppliedSeq: applied,
@@ -157,22 +153,26 @@ func (h *Host) emitGateEvent(s *hostSession, e gate.Event) {
 	if cls != "" {
 		ev.Snapshot = "unavailable"
 		ev.SnapshotErr = cls
-		h.sendEventPair(s, ev, nil, "")
-		return
+		return ev, nil, ""
 	}
 	z, err := gridv1.Compress(payload)
 	if err != nil {
 		ev.Snapshot = "unavailable"
 		ev.SnapshotErr = SnapErrCaptureFailed
-		h.sendEventPair(s, ev, nil, "")
-		return
+		return ev, nil, ""
 	}
 	if zlen := len(z) + 1024; zlen > h.cfg.MaxFrameBytes() {
 		ev.Snapshot = "unavailable"
 		ev.SnapshotErr = SnapErrOversize
-		h.sendEventPair(s, ev, nil, "")
-		return
+		return ev, nil, ""
 	}
 	ev.Snapshot = "available"
-	h.sendEventPair(s, ev, z, newSnapshotID())
+	return ev, z, newSnapshotID()
+}
+
+// emitGateEvent captures and writes one correlated ordinary gate event.
+func (h *Host) emitGateEvent(s *hostSession, e gate.Event) {
+	h.log.Debug("gate event", "session", s.id, "trigger", e.Reason.String(), "fg", e.FG.Name(), "pid", e.FG.PID)
+	ev, z, snapID := h.buildGateEvent(s, e.Reason.String(), e.FG)
+	h.sendEventPair(s, ev, z, snapID)
 }
