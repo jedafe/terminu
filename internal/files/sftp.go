@@ -76,6 +76,13 @@ func mapSFTPError(err error) error {
 	return err
 }
 
+// CanonicalPath — remote posix truth cleans lexically exactly like the
+// local provider: the sshd resolves ./..//-shaped spellings to one
+// underlying file, so the dedupe key must collapse them too.
+func (p *SFTP) CanonicalPath(path string) string {
+	return pathCleanPOSIX(path)
+}
+
 func (p *SFTP) List(ctx context.Context, path string) ([]FileEntry, error) {
 	var out []FileEntry
 	err := p.withClient(ctx, func(c *sftp.Client) error {

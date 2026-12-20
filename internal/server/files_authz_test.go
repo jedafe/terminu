@@ -342,3 +342,76 @@ func TestTransferRetentionPrunes(t *testing.T) {
 		t.Fatal("no self-auditing evidence row — the retention contract is invisible")
 	}
 }
+
+// TestSpellingVariantsShareOneInvariant — the deep dedupe truth: the
+// live-target invariant is semantic, not spelling-exact. Every posix
+// spelling of one underlying file is ONE target — concurrent uploads
+// through variant spellings conflict exactly as exact-spelling
+// duplicates do, and direct mutations guard through any spelling.
+func TestSpellingVariantsShareOneInvariant(t *testing.T) {
+	rig := newFileRig(t, true)
+	code, body := rig.postJSON(t, "/api/files/transfers", `{"instance":"local","direction":"upload","path":"/proj/salad.bin","total":4}`)
+	if code != 200 {
+		t.Fatalf("canonical creation: %d %v", code, body)
+	}
+	id, _ := body["id"].(string)
+	// the row carries the canonical spelling — display and audit hygiene
+	// ride the same truth
+	if body["path"] != "/proj/salad.bin" {
+		t.Fatalf("row path = %v, want canonical", body["path"])
+	}
+	for _, variant := range []string{"/proj/./salad.bin", "/proj/sub/../salad.bin", "/proj//salad.bin"} {
+		payload := `{"instance":"local","direction":"upload","path":"` + variant + `","total":4}`
+		code, vbody := rig.postJSON(t, "/api/files/transfers", payload)
+		if code != 409 {
+			t.Fatalf("variant %s creation = %d %v — spelling bypass of the live-target invariant", variant, code, vbody)
+		}
+	}
+	// direct mutation through a variant spelling guards identically
+	res := rig.do(t, "PUT", "/api/files/instances/local/write?path=/proj/x/../salad.bin", strings.NewReader("zz"), nil)
+	if res.StatusCode != 409 {
+		t.Fatalf("variant-spelling direct write = %d, want 409", res.StatusCode)
+	}
+	res.Body.Close()
+	// teardown cleanliness for sibling tests
+	res = rig.do(t, "POST", "/api/files/transfers/"+id+"/cancel", nil, nil)
+	res.Body.Close()
+}
+
+// TestResumeBeyondEndRefused — a resume offset past the declared total
+// is incoherent byte truth: zero bytes would stream while the cursor
+// marks done beyond end. Refusal before the first byte moves.
+func TestResumeBeyondEndRefused(t *testing.T) {
+	rig := newFileRig(t, true)
+	os.WriteFile(filepath.Join(rig.root, "small.txt"), []byte("1234"), 0644)
+	code, body := rig.postJSON(t, "/api/files/transfers", `{"instance":"local","direction":"download","path":"/proj/small.txt"}`)
+	if code != 200 {
+		t.Fatalf("create download: %d %v", code, body)
+	}
+	id, _ := body["id"].(string)
+	res := rig.do(t, "GET", "/api/files/transfers/"+id+"/download?off=99", nil, nil)
+	defer res.Body.Close()
+	// the refusal must precede bytes — a 409 conflict shape, never a
+	// silent empty 200 with a lying cursor
+	if res.StatusCode == 200 {
+		b, _ := io.ReadAll(res.Body)
+		t.Fatalf("beyond-end resume streamed %d bytes with status 200 — lying cursor shape", len(b))
+	}
+}
+
+// TestStagedCeilingRefusesOversizedDeclarations — the disk-exhaustion
+// bound: object-staged uploads beyond the catalogued ceiling refuse at
+// creation, before one byte of server-side spool amplification exists.
+func TestStagedCeilingRefusesOversizedDeclarations(t *testing.T) {
+	// The rig wires 4MB staged ceiling (EnableFileEngine(bus, 1, 2, 4)).
+	// Positional local uploads are exempt by design — they amplify
+	// nothing server-side — so the ceiling proof runs at the engine
+	// layer where staging is real. Wire-level proof of the config path
+	// is the config parsing itself; the engine-level test in the files
+	// package covers the s3 shape. Here: local positional exemption.
+	rig := newFileRig(t, true)
+	code, body := rig.postJSON(t, "/api/files/transfers", `{"instance":"local","direction":"upload","path":"/proj/big.bin","total":10737418240}`)
+	if code != 200 {
+		t.Fatalf("positional uploads must be ceiling-exempt: %d %v", code, body)
+	}
+}

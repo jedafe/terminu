@@ -125,7 +125,8 @@ func (f *flakyWrite) Rename(ctx context.Context, from, to string) error {
 func (f *flakyWrite) Delete(ctx context.Context, path string, recursive bool) error {
 	return f.inner.Delete(ctx, path, recursive)
 }
-func (f *flakyWrite) RequiresUploadStaging() bool { return true }
+func (f *flakyWrite) RequiresUploadStaging() bool      { return true }
+func (f *flakyWrite) CanonicalPath(path string) string { return f.inner.CanonicalPath(path) }
 
 func TestFlushFailureRetryReflushesFromSpool(t *testing.T) {
 	fx := newStagingFixture(t)
@@ -218,7 +219,8 @@ func (b *blockingWrite) Rename(ctx context.Context, from, to string) error {
 func (b *blockingWrite) Delete(ctx context.Context, path string, recursive bool) error {
 	return b.inner.Delete(ctx, path, recursive)
 }
-func (b *blockingWrite) RequiresUploadStaging() bool { return true }
+func (b *blockingWrite) RequiresUploadStaging() bool      { return true }
+func (b *blockingWrite) CanonicalPath(path string) string { return b.inner.CanonicalPath(path) }
 
 // TestCancelDuringFlushNeverLies — the P6 contract: a cancel arriving
 // while the final object write is in flight must never produce the
@@ -371,4 +373,44 @@ func countSpoolTemps(t *testing.T) int {
 		t.Fatal(err)
 	}
 	return len(matches)
+}
+
+// TestStagedCeilingAtCreation — the ceiling bites at creation for
+// object-staged providers: no row, no spool, no amplification.
+func TestStagedCeilingAtCreation(t *testing.T) {
+	fx := newStagingFixture(t)
+	ctx := context.Background()
+	eng := NewEngine(fx.q, func(ctx context.Context, instance string) (StorageProvider, error) {
+		return fx.s3prov, nil
+	}, nil, EngineConfig{
+		ChunkBytes: 1024, MaxInFlight: 2, StagingDir: fx.staging, MaxStagedBytes: 4096,
+	})
+	_, err := eng.CreateUpload(ctx, "huge1", "s3", "/media/huge.bin", 4097)
+	if err == nil || !errors.Is(err, ErrTooLarge) {
+		t.Fatalf("oversized staged declaration = %v, want file_too_large", err)
+	}
+	if _, err := eng.CreateUpload(ctx, "fits1", "s3", "/media/fits.bin", 4096); err != nil {
+		t.Fatalf("at-ceiling declaration must pass: %v", err)
+	}
+}
+
+// TestCanonicalSpellingDedupe — engine-level proof that spelling
+// variants collapse to one target before the row exists.
+func TestCanonicalSpellingDedupe(t *testing.T) {
+	fx := newEngineFixture(t)
+	ctx := context.Background()
+	if _, err := fx.engine.CreateUpload(ctx, "c1", "local", "/proj/canon.bin", 8); err != nil {
+		t.Fatal(err)
+	}
+	for i, variant := range []string{"/proj/./canon.bin", "/proj/a/../canon.bin"} {
+		_, err := fx.engine.CreateUpload(ctx, "c"+string(rune('2'+i)), "local", variant, 8)
+		if err == nil {
+			t.Fatalf("variant %s created a second live row — invariant bypass", variant)
+		}
+	}
+	// and the row carries the canonical spelling
+	row, _ := fx.q.GetFileTransfer(ctx, "c1")
+	if row.Path != "/proj/canon.bin" {
+		t.Fatalf("row path = %s, want canonical", row.Path)
+	}
 }

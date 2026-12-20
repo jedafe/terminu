@@ -209,7 +209,7 @@ func newSoakRig(t *testing.T) *soakRig {
 	}
 
 	s.SetFiles(localProv, s3Prov, 64, 64)
-	if err := s.EnableFileEngine(bus, 1, 2); err != nil {
+	if err := s.EnableFileEngine(bus, 1, 2, 4); err != nil {
 		t.Fatal(err)
 	}
 

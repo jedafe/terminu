@@ -40,9 +40,16 @@ import (
 
 // EngineConfig carries the catalogued knobs.
 type EngineConfig struct {
-	ChunkBytes  int64 // TU_FILE_TRANSFER_CHUNK_KB
-	MaxInFlight int   // TU_FILE_TRANSFER_MAX_IN_FLIGHT — deployment-wide
-	StagingDir  string
+	ChunkBytes int64 // TU_FILE_TRANSFER_CHUNK_KB
+	// MaxStagedBytes bounds declared totals for object-staged uploads
+	// (TU_FILE_TRANSFER_STAGED_MAX_MB) — the spool amplifies server-side
+	// disk per in-flight object, and an unbounded client-declared total
+	// is a disk-exhaustion vector on the deployment itself. Positional
+	// providers write where the operator pointed; the amplification
+	// argument does not apply.
+	MaxStagedBytes int64
+	MaxInFlight    int // TU_FILE_TRANSFER_MAX_IN_FLIGHT — deployment-wide
+	StagingDir     string
 }
 
 // ProviderResolver resolves an instance id to its provider. The server
@@ -151,8 +158,20 @@ func (e *Engine) CreateUpload(ctx context.Context, id, instance, path string, to
 	if total < 0 {
 		return gen.FileTransfer{}, fmt.Errorf("negative total %d", total)
 	}
-	if _, err := e.resolve(ctx, instance); err != nil {
+	prov, err := e.resolve(ctx, instance)
+	if err != nil {
 		return gen.FileTransfer{}, err
+	}
+	// Rows carry the canonical spelling — the live-target invariant is
+	// only as strong as its keys, and spelling-exact keys are no keys at
+	// all when /a/./b and /a//b write one underlying file. The provider
+	// is the sole authority on which spellings collapse (posix-shaped
+	// providers clean lexically; object keys are literal).
+	path = prov.CanonicalPath(path)
+	if e.cfg.MaxStagedBytes > 0 && total > 0 {
+		if staging, serr := e.providerNeedsStaging(prov); serr == nil && staging && total > e.cfg.MaxStagedBytes {
+			return gen.FileTransfer{}, fmt.Errorf("%w: declared total exceeds the catalogued staged-transfer ceiling", ErrTooLarge)
+		}
 	}
 	row, err := e.q.CreateFileTransfer(ctx, gen.CreateFileTransferParams{
 		ID: id, Instance: instance, Direction: "upload", Path: path,
@@ -214,6 +233,7 @@ func (e *Engine) CreateDownload(ctx context.Context, id, instance, path string) 
 	if err != nil {
 		return gen.FileTransfer{}, err
 	}
+	path = prov.CanonicalPath(path)
 	meta, err := prov.Stat(ctx, path)
 	if err != nil {
 		return gen.FileTransfer{}, err
@@ -238,6 +258,16 @@ func (e *Engine) requiresStaging(ctx context.Context, instance string) (bool, St
 		return sr.RequiresUploadStaging(), prov, nil
 	}
 	return false, prov, nil
+}
+
+// providerNeedsStaging is the resolution-free half — creation already
+// holds the provider and must not re-resolve through the instance
+// vocabulary just to ask the same question.
+func (e *Engine) providerNeedsStaging(prov StorageProvider) (bool, error) {
+	if sr, ok := prov.(StagingReporter); ok {
+		return sr.RequiresUploadStaging(), nil
+	}
+	return false, nil
 }
 
 // stagingPath is deterministic per row id — retry generations share it
@@ -540,6 +570,14 @@ func (e *Engine) StreamDownload(ctx context.Context, id string, off int64, w io.
 	prov, err := e.resolve(ctx, row.Instance)
 	if err != nil {
 		return err
+	}
+	// A resume offset beyond the declared end is not a coherent byte
+	// truth: zero bytes would stream yet the cursor would mark done at
+	// a position past total — a lying cursor. Refuse before the first
+	// byte moves. Equality is legal (the final resume shape — EOF
+	// completes immediately at exactly total).
+	if row.TotalBytes.Valid && off > row.TotalBytes.Int64 {
+		return fmt.Errorf("%w: resume offset %d beyond declared total %d", ErrTransferConflict, off, row.TotalBytes.Int64)
 	}
 	rc, err := prov.Read(ctx, row.Path, off)
 	if err != nil {

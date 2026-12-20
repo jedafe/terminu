@@ -9,8 +9,14 @@ package files
 import (
 	"context"
 	"io"
+	"path"
 	"time"
 )
+
+// pathCleanPOSIX cleans at package scope, where no method-signature
+// path parameter shadows the package name. Both posix-shaped providers
+// share it as their canonicalization truth.
+func pathCleanPOSIX(p string) string { return path.Clean(p) }
 
 // Entry kinds — the closed vocabulary. `other` is the honest kind for
 // anything that is not a regular file, directory, or symlink (sockets,
@@ -31,6 +37,16 @@ type StorageProvider interface {
 	Mkdir(ctx context.Context, path string) error
 	Rename(ctx context.Context, from, to string) error
 	Delete(ctx context.Context, path string, recursive bool) error
+	// CanonicalPath is the dedupe-key truth: the spelling the provider
+	// will actually act on. Posix-shaped providers (local, sftp) clean
+	// lexically — /a/./b, /a//b, and /a/c/../b are one underlying file
+	// and MUST share one dedupe key, or the live-target invariant is
+	// spelling-deep while the filesystem is semantic. Object storage
+	// keys are literal — /a/./b is a genuinely different object — so
+	// s3 answers identity. The residual is priced with the provider's
+	// own: symlink-shaped aliasing is semantic, not lexical, and no
+	// lexical key can see it.
+	CanonicalPath(path string) string
 }
 
 type FileEntry struct {

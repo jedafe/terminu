@@ -191,6 +191,14 @@ func (p *Local) resolve(path string, followTerminal bool) (string, error) {
 	return lexical, nil
 }
 
+// CanonicalPath — the instance spelling is posix-shaped regardless of
+// host OS; lexical cleaning is exactly the dedupe truth the live-target
+// invariant needs. Symlink aliasing is the priced residual, same as the
+// resolution contract itself.
+func (p *Local) CanonicalPath(path string) string {
+	return pathCleanPOSIX(path)
+}
+
 // atInstanceRoot reports whether the path names a declared root's
 // boundary itself (/alias). Mutating the confinement boundary is not a
 // file operation — delete/rename/write of the root are rejected

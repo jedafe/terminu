@@ -70,6 +70,7 @@ type Config struct {
 	PinProbeOutputMaxKB         int
 	AuditProbeRetentionDays     int
 	FileTransferRetentionDays   int
+	FileTransferStagedMaxMB     int
 	LogLevel                    string
 	SecretsKey                  string
 	SecretsKeyRotateFrom        string
@@ -233,6 +234,7 @@ func Load() (*Config, error) {
 		PinProbeOutputMaxKB:         64,
 		AuditProbeRetentionDays:     90,
 		FileTransferRetentionDays:   7,
+		FileTransferStagedMaxMB:     4096,
 		RateReadPerMin:              300,
 		RateMutatePerMin:            120,
 		NodeEnrollTTLSec:            900,
@@ -322,6 +324,7 @@ func Load() (*Config, error) {
 	c.PinProbeOutputMaxKB = getint("TU_PIN_PROBE_OUTPUT_MAX_KB", c.PinProbeOutputMaxKB)
 	c.AuditProbeRetentionDays = getint("TU_AUDIT_PROBE_RETENTION_DAYS", c.AuditProbeRetentionDays)
 	c.FileTransferRetentionDays = getint("TU_FILE_TRANSFER_RETENTION_DAYS", c.FileTransferRetentionDays)
+	c.FileTransferStagedMaxMB = getint("TU_FILE_TRANSFER_STAGED_MAX_MB", c.FileTransferStagedMaxMB)
 	c.LogLevel = getenv("TU_LOG_LEVEL", c.LogLevel)
 	c.SecretsKey = getenv("TU_SECRETS_KEY", c.SecretsKey)
 	c.SecretsKeyRotateFrom = getenv("TU_SECRETS_KEY_ROTATE_FROM", c.SecretsKeyRotateFrom)
@@ -407,6 +410,9 @@ func Load() (*Config, error) {
 	}
 	if c.SSHInsertProbeTimeoutMS < 1 {
 		return nil, fmt.Errorf("TU_SSH_INSERT_PROBE_TIMEOUT_MS must be positive, got %d", c.SSHInsertProbeTimeoutMS)
+	}
+	if c.FileTransferStagedMaxMB < 0 {
+		return nil, fmt.Errorf("TU_FILE_TRANSFER_STAGED_MAX_MB must be >= 0 (0 disables the ceiling — disk-exhaustion exposure priced as the operator's own)")
 	}
 	if c.FileTransferRetentionDays < 0 {
 		return nil, fmt.Errorf("TU_FILE_TRANSFER_RETENTION_DAYS must be >= 0 (0 keeps every terminal row — strict append-only)")

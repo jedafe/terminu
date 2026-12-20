@@ -167,7 +167,7 @@ func run() error {
 			}
 		}
 		srv.SetFiles(localProv, s3Prov, cfg.FilePreviewMaxKB, cfg.FileWriteMaxKB)
-		if err := srv.EnableFileEngine(bus, cfg.FileTransferChunkKB, cfg.FileTransferMaxInFlight); err != nil {
+		if err := srv.EnableFileEngine(bus, cfg.FileTransferChunkKB, cfg.FileTransferMaxInFlight, cfg.FileTransferStagedMaxMB); err != nil {
 			return fmt.Errorf("file engine: %w", err)
 		}
 	}

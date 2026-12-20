@@ -526,6 +526,14 @@ func SweepSpoolOrphans() {
 	}
 }
 
+// CanonicalPath is identity by namespace truth: object keys are literal
+// byte strings, so /b/./x and /b/x are genuinely different objects —
+// collapsing them would dedupe apart keys that share no bytes. The
+// invariant this feeds is per-key-exact here, which is exact per object.
+func (s *S3) CanonicalPath(path string) string {
+	return path
+}
+
 func (s *S3) Mkdir(ctx context.Context, path string) error {
 	if err := ctx.Err(); err != nil {
 		return err

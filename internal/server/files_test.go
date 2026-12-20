@@ -81,7 +81,7 @@ func newFileRig(t *testing.T, enableFiles bool) *fileRig {
 			t.Fatal(err)
 		}
 		s.SetFiles(localProv, nil, 64, 64)
-		if err := s.EnableFileEngine(bus, 1, 2); err != nil { // 1KB chunks — small-chunk assembly exercised honestly
+		if err := s.EnableFileEngine(bus, 1, 2, 4); err != nil { // 1KB chunks — small-chunk assembly exercised honestly
 			t.Fatal(err)
 		}
 	}

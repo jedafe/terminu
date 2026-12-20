@@ -54,7 +54,7 @@ func (s *Server) SetFiles(local *files.Local, s3p *files.S3, previewMaxKB, write
 // surface, publishes progress through the events bus, and runs boot
 // recovery — rows live across the restart become honest interrupted
 // truth before the first request lands.
-func (s *Server) EnableFileEngine(bus *session.EventBus, chunkKB, maxInFlight int) error {
+func (s *Server) EnableFileEngine(bus *session.EventBus, chunkKB, maxInFlight, stagedMaxMB int) error {
 	if s.files == nil {
 		return errors.New("file surface not wired")
 	}
@@ -102,9 +102,10 @@ func (s *Server) EnableFileEngine(bus *session.EventBus, chunkKB, maxInFlight in
 		})
 	}
 	eng := files.NewEngine(s.q, s.files.resolveProvider, emit, files.EngineConfig{
-		ChunkBytes:  int64(chunkKB) * 1024,
-		MaxInFlight: maxInFlight,
-		StagingDir:  filepath.Join(s.cfg.DataDir, "file-staging"),
+		ChunkBytes:     int64(chunkKB) * 1024,
+		MaxInFlight:    maxInFlight,
+		StagingDir:     filepath.Join(s.cfg.DataDir, "file-staging"),
+		MaxStagedBytes: int64(stagedMaxMB) * 1024 * 1024,
 	})
 	s.files.engine = eng
 	n, err := eng.RecoverAtBoot(context.Background())
@@ -378,7 +379,7 @@ func (s *Server) writeFile(w http.ResponseWriter, r *http.Request) {
 	// Replace semantics: write-at-zero is replacement across every provider.
 	// Brokered controlled — argv carries the byte count, never content.
 	instance := r.PathValue("instance")
-	if !s.guardTransferInterleaving(w, r, instance, path) {
+	if !s.guardTransferInterleaving(w, r, prov, instance, path) {
 		return
 	}
 	op := broker.Op{
@@ -461,7 +462,7 @@ func (s *Server) renameFile(w http.ResponseWriter, r *http.Request) {
 	// Both spellings guard: the source resurrects chunk-by-chunk when an
 	// upload keeps writing after the move; the target collides with
 	// bytes already in flight toward it.
-	if !s.guardTransferInterleaving(w, r, instance, req.From) || !s.guardTransferInterleaving(w, r, instance, req.To) {
+	if !s.guardTransferInterleaving(w, r, prov, instance, req.From) || !s.guardTransferInterleaving(w, r, prov, instance, req.To) {
 		return
 	}
 	op := broker.Op{
@@ -504,7 +505,7 @@ func (s *Server) deleteFile(w http.ResponseWriter, r *http.Request) {
 	// posting; this audit row is the confirmed intent record — the same
 	// shape as node revocation.
 	instance := r.PathValue("instance")
-	if !s.guardTransferInterleaving(w, r, instance, path) {
+	if !s.guardTransferInterleaving(w, r, prov, instance, path) {
 		return
 	}
 	op := broker.Op{
@@ -709,9 +710,12 @@ func (s *Server) createFileTransfer(w http.ResponseWriter, r *http.Request) {
 // shapes, and the consequence is the same incoherence the operator
 // could equally well create by hand — the guard exists for the
 // realistic case, not the adversarial microsecond.
-func (s *Server) guardTransferInterleaving(w http.ResponseWriter, r *http.Request, instance, path string) bool {
+func (s *Server) guardTransferInterleaving(w http.ResponseWriter, r *http.Request, prov files.StorageProvider, instance, path string) bool {
+	// The probe spelling canonicalizes through the same provider truth
+	// the rows were written with — a /a/./b mutation probing for a
+	// /a/b transfer is the same file or the invariant means nothing.
 	n, err := s.q.CountLiveFileTransfersByTarget(r.Context(), gen.CountLiveFileTransfersByTargetParams{
-		Instance: instance, Path: path,
+		Instance: instance, Path: prov.CanonicalPath(path),
 	})
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "internal", "live-transfer probe failed")
