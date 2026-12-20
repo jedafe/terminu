@@ -7,57 +7,20 @@ package files
 // correct host-absolute symlink semantics; the kernel layer (Linux
 // openat2 RESOLVE_BENEATH) makes resolution atomic with use, closing the
 // evaluation/use gap. Every helper here branches exactly once per process
-// on probe truth: kernel enforcement where available, portable
-// evaluate-then-use elsewhere — the portable path is the documented
-// priced race, never a silent downgrade of the honesty layer.
+// on probe truth: kernel enforcement where available, fd-anchored
+// component walking (local_fdwalk.go) on kernels older than 5.6 — race-
+// proof either way; the racy evaluate-then-use path no longer exists on
+// any posix platform.
 
 import (
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"syscall"
-	"time"
 
 	"golang.org/x/sys/unix"
 )
-
-// fdFileInfo adapts a syscall.Stat_t to os.FileInfo so downstream truth
-// (kind, identity, size/mtime) flows through the same shapes regardless
-// of which confinement layer produced it.
-type fdFileInfo struct {
-	name string
-	st   syscall.Stat_t
-}
-
-func (fi *fdFileInfo) Name() string { return fi.name }
-func (fi *fdFileInfo) Size() int64  { return fi.st.Size }
-func (fi *fdFileInfo) Mode() os.FileMode {
-	m := os.FileMode(fi.st.Mode & 0777)
-	switch fi.st.Mode & syscall.S_IFMT {
-	case syscall.S_IFDIR:
-		m |= os.ModeDir
-	case syscall.S_IFLNK:
-		m |= os.ModeSymlink
-	case syscall.S_IFCHR:
-		m |= os.ModeCharDevice
-	case syscall.S_IFBLK:
-		m |= os.ModeDevice
-	case syscall.S_IFIFO:
-		m |= os.ModeNamedPipe
-	case syscall.S_IFSOCK:
-		m |= os.ModeSocket
-	}
-	return m
-}
-func (fi *fdFileInfo) ModTime() time.Time {
-	return time.Unix(fi.st.Mtim.Sec, fi.st.Mtim.Nsec)
-}
-func (fi *fdFileInfo) IsDir() bool            { return fi.Mode().IsDir() }
-func (fi *fdFileInfo) Sys() interface{}       { return &fi.st }
-func (fi *fdFileInfo) nlink() uint64          { return fi.st.Nlink }
-func (fi *fdFileInfo) statT() *syscall.Stat_t { return &fi.st }
 
 // mapKernelErr translates openat2/at-operation failures into the
 // provider contract vocabulary. EXDEV with RESOLVE_BENEATH is the kernel
@@ -94,7 +57,7 @@ func withRootFd(root string, fn func(rfd int) error) error {
 // a symlink is stat-ed as the link object it is, never what it points at.
 func statObjectFd(cp confinedPath) (os.FileInfo, error) {
 	if !openat2Supported() {
-		return os.Lstat(cp.lexical)
+		return fdwalkStatObject(cp)
 	}
 	var info os.FileInfo
 	err := withRootFd(cp.root, func(rfd int) error {
@@ -110,8 +73,8 @@ func statObjectFd(cp confinedPath) (os.FileInfo, error) {
 			return mapKernelErr(err)
 		}
 		defer unix.Close(objfd)
-		var st syscall.Stat_t
-		if err := syscall.Fstat(objfd, &st); err != nil {
+		var st unix.Stat_t
+		if err := unix.Fstat(objfd, &st); err != nil {
 			return mapKernelErr(err)
 		}
 		info = &fdFileInfo{name: cp.base, st: st}
@@ -126,7 +89,7 @@ func statObjectFd(cp confinedPath) (os.FileInfo, error) {
 // bytes the read/write path would reach.
 func statFollowFd(cp confinedPath) (os.FileInfo, error) {
 	if !openat2Supported() {
-		return os.Stat(cp.lexical)
+		return fdwalkStatFollow(cp)
 	}
 	var info os.FileInfo
 	err := withRootFd(cp.root, func(rfd int) error {
@@ -135,8 +98,8 @@ func statFollowFd(cp confinedPath) (os.FileInfo, error) {
 			return mapKernelErr(err)
 		}
 		defer unix.Close(objfd)
-		var st syscall.Stat_t
-		if err := syscall.Fstat(objfd, &st); err != nil {
+		var st unix.Stat_t
+		if err := unix.Fstat(objfd, &st); err != nil {
 			return mapKernelErr(err)
 		}
 		info = &fdFileInfo{name: filepath.Base(cp.lexical), st: st}
@@ -150,22 +113,7 @@ func statFollowFd(cp confinedPath) (os.FileInfo, error) {
 // callers share one downstream flow.
 func openReadFd(cp confinedPath, off int64) (*os.File, error) {
 	if !openat2Supported() {
-		st, err := os.Stat(cp.lexical)
-		if err != nil {
-			return nil, mapErr(err)
-		}
-		if st.IsDir() {
-			return nil, fmt.Errorf("%w: directory is not a byte stream", ErrUnsupported)
-		}
-		f, err := os.Open(cp.lexical)
-		if err != nil {
-			return nil, mapErr(err)
-		}
-		if _, err := f.Seek(off, 0); err != nil {
-			f.Close()
-			return nil, err
-		}
-		return f, nil
+		return fdwalkOpenRead(cp, off)
 	}
 	var file *os.File
 	err := withRootFd(cp.root, func(rfd int) error {
@@ -199,11 +147,7 @@ func openReadFd(cp confinedPath, off int64) (*os.File, error) {
 // userspace already resolved the chain with correct host semantics.
 func openWriteFd(cp confinedPath, off int64) (*os.File, error) {
 	if !openat2Supported() {
-		f, err := os.OpenFile(cp.lexical, os.O_WRONLY|os.O_CREATE, 0644)
-		if err != nil {
-			return nil, mapErr(err)
-		}
-		return gateHardlinkedWrite(f, off, cp.lexical)
+		return fdwalkOpenWrite(cp, off)
 	}
 	var file *os.File
 	err := withRootFd(cp.root, func(rfd int) error {
@@ -226,11 +170,7 @@ func openWriteFd(cp confinedPath, off int64) (*os.File, error) {
 // portable path produced.
 func openDirFd(cp confinedPath) (*os.File, error) {
 	if !openat2Supported() {
-		f, err := os.Open(cp.lexical)
-		if err != nil {
-			return nil, mapErr(err)
-		}
-		return f, nil
+		return fdwalkOpenDir(cp)
 	}
 	var file *os.File
 	err := withRootFd(cp.root, func(rfd int) error {
@@ -244,18 +184,9 @@ func openDirFd(cp confinedPath) (*os.File, error) {
 	return file, err
 }
 
-// splitParentBase splits a root-relative evaluated spelling for the
-// at-syscall layer. The result is posix-shaped because evalRel is built
-// from host filepath cleaning on a posix host.
-func splitParentBase(rel string) (string, string) {
-	dir := filepath.Dir(rel)
-	base := filepath.Base(rel)
-	return dir, base
-}
-
 func mkdirFd(cp confinedPath) error {
 	if !openat2Supported() {
-		return mapErr(os.Mkdir(cp.lexical, 0755))
+		return fdwalkMkdir(cp)
 	}
 	return withRootFd(cp.root, func(rfd int) error {
 		parentRel, base := splitParentBase(cp.evalRel)
@@ -268,33 +199,9 @@ func mkdirFd(cp confinedPath) error {
 	})
 }
 
-// objectExistsFd probes the terminal object without following it —
-// rename's never-replaces pre-check.
-func objectExistsFd(parentfd int, base string) (bool, error) {
-	fd, err := unix.Openat2(parentfd, base, &unix.OpenHow{
-		Flags: unix.O_PATH | unix.O_NOFOLLOW | unix.O_CLOEXEC,
-	})
-	if err == nil {
-		unix.Close(fd)
-		return true, nil
-	}
-	if errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ENOTDIR) {
-		return false, nil
-	}
-	return false, err
-}
-
 func renameFd(cpFrom, cpTo confinedPath) error {
 	if !openat2Supported() {
-		if _, err := os.Lstat(cpTo.lexical); err == nil {
-			return fmt.Errorf("%w: rename target exists", ErrExist)
-		} else if !os.IsNotExist(err) {
-			return mapErr(err)
-		}
-		if _, err := os.Lstat(cpFrom.lexical); err != nil {
-			return mapErr(err)
-		}
-		return mapErr(os.Rename(cpFrom.lexical, cpTo.lexical))
+		return fdwalkRename(cpFrom, cpTo)
 	}
 	return withRootFd(cpFrom.root, func(rfdFrom int) error {
 		return withRootFd(cpTo.root, func(rfdTo int) error {
@@ -308,38 +215,18 @@ func renameFd(cpFrom, cpTo confinedPath) error {
 				return mapKernelErr(err)
 			}
 			defer unix.Close(newParent)
-			// Contract rename never replaces: target collision is ErrExist,
-			// checked before the kernel's silently-replacing semantics run.
-			// Same check/act gap as the portable path — honesty, not security,
-			// because confinement is proven atomically for both ends.
-			exists, err := objectExistsFd(newParent, cpTo.base)
-			if err != nil {
-				return mapKernelErr(err)
-			}
-			if exists {
-				return fmt.Errorf("%w: rename target exists", ErrExist)
-			}
-			exists, err = objectExistsFd(oldParent, cpFrom.base)
-			if err != nil {
-				return mapKernelErr(err)
-			}
-			if !exists {
-				return fmt.Errorf("%w: rename source", ErrNotExist)
-			}
-			return mapKernelErr(unix.Renameat(oldParent, cpFrom.base, newParent, cpTo.base))
+			// Contract rename never replaces — RENAME_NOREPLACE makes
+			// the kernel itself the collision verdict, closing even the
+			// honesty gap the check-then-act shape priced. Confinement
+			// is already proven atomically for both pinned parents.
+			return renameNoReplace(oldParent, cpFrom.base, newParent, cpTo.base)
 		})
 	})
 }
 
 func deleteFd(cp confinedPath, recursive bool) error {
 	if !openat2Supported() {
-		if _, err := os.Lstat(cp.lexical); err != nil {
-			return mapErr(err)
-		}
-		if recursive {
-			return mapErr(os.RemoveAll(cp.lexical))
-		}
-		return mapErr(os.Remove(cp.lexical))
+		return fdwalkDelete(cp, recursive)
 	}
 	return withRootFd(cp.root, func(rfd int) error {
 		parentfd, err := openatInRoot(rfd, cp.evalParentRel, unix.O_PATH|unix.O_DIRECTORY, 0)
@@ -359,88 +246,4 @@ func deleteFd(cp confinedPath, recursive bool) error {
 		}
 		return mapKernelErr(err)
 	})
-}
-
-// removeAllAtFd is the race-safe recursive delete: descent pins each
-// directory by descriptor, terminal symlinks are never followed (a link
-// is deleted as the object it is), and no path string is ever
-// re-resolved — a hostile swap inside the tree cannot redirect the walk
-// outside the pinned chain, because there is no chain but the pinned
-// one. Directory hard links do not exist on posix, so cycles are
-// impossible by construction.
-func removeAllAtFd(parentfd int, base string) error {
-	objfd, err := unix.Openat2(parentfd, base, &unix.OpenHow{
-		Flags: unix.O_PATH | unix.O_NOFOLLOW | unix.O_CLOEXEC,
-	})
-	if err != nil {
-		return mapKernelErr(err)
-	}
-	var st syscall.Stat_t
-	ferr := syscall.Fstat(objfd, &st)
-	unix.Close(objfd)
-	if ferr != nil {
-		return mapKernelErr(ferr)
-	}
-	if st.Mode&syscall.S_IFMT != syscall.S_IFDIR {
-		return mapKernelErr(unix.Unlinkat(parentfd, base, 0))
-	}
-	// A real directory — O_NOFOLLOW above proved the object is not a link.
-	// Open it for enumeration with the same nofollow discipline: a swap
-	// between the stat and this open fails honestly instead of redirecting.
-	dirfd, err := unix.Openat2(parentfd, base, &unix.OpenHow{
-		Flags: unix.O_RDONLY | unix.O_DIRECTORY | unix.O_NOFOLLOW | unix.O_CLOEXEC,
-	})
-	if err != nil {
-		return mapKernelErr(err)
-	}
-	dir := os.NewFile(uintptr(dirfd), base)
-	// Deleting while enumerating is position-stable on Linux filesystems
-	// in practice, but posix does not promise it — a skipped entry would
-	// strand the final rmdir with ENOTEMPTY. The pass loop is the total
-	// answer: re-enumerate after a non-empty verdict, bounded so a
-	// hostile refill shape fails honestly rather than spinning forever.
-	var walkErr error
-	for pass := 0; pass < 8; pass++ {
-		if _, err := dir.Seek(0, 0); err != nil {
-			dir.Close()
-			return mapKernelErr(err)
-		}
-		for {
-			names, rerr := dir.Readdirnames(256)
-			for _, name := range names {
-				if err := removeAllAtFd(dirfd, name); err != nil && walkErr == nil {
-					walkErr = err
-				}
-			}
-			if rerr != nil {
-				// io.EOF is enumeration completion; every other error is
-				// a real read failure and must surface — treating it as
-				// completion would report a partial deletion as done.
-				if rerr != io.EOF && walkErr == nil {
-					walkErr = rerr
-				}
-				break
-			}
-		}
-		if walkErr != nil {
-			break
-		}
-		err = unix.Unlinkat(parentfd, base, unix.AT_REMOVEDIR)
-		if err == nil {
-			dir.Close()
-			return nil
-		}
-		if !errors.Is(err, syscall.ENOTEMPTY) {
-			dir.Close()
-			return mapKernelErr(err)
-		}
-		// ENOTEMPTY after a full pass: either enumeration skipped
-		// (positional instability) or a hostile/concurrent writer is
-		// refilling. Rewind and take another pass; the bound decides.
-	}
-	dir.Close()
-	if walkErr != nil {
-		return mapKernelErr(walkErr)
-	}
-	return fmt.Errorf("%w: directory did not empty after bounded passes", mapKernelErr(syscall.ENOTEMPTY))
 }

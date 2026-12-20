@@ -1,11 +1,14 @@
-//go:build !linux
+//go:build !linux && !darwin && !freebsd && !netbsd && !openbsd
 
 package files
 
-// Portable operation bodies: no kernel confinement exists off Linux, so
-// every operation is the evaluate-then-use path with its documented
-// priced race. The helpers mirror local_fdops.go exactly so operation
-// code in local.go stays platform-blind.
+// Portable operation bodies for platforms outside the posix openat
+// family (windows and the unenumerated remainder): the fd-anchored walk
+// cannot exist without the at-syscall family, so every operation here is
+// the evaluate-then-use path with its documented priced race — the one
+// platform shape where the evaluation/use gap genuinely remains. The
+// helpers mirror local_fdops.go exactly so operation code in local.go
+// stays platform-blind.
 
 import (
 	"fmt"
