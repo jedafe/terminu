@@ -92,6 +92,23 @@ type promptClearMsg struct {
 // bounds revoked-session writes without a DB read per keystroke.
 const wsAuthzCadence = 10 * time.Second
 
+// terminalInputAllowed is the session-socket write gate. Attaching is
+// read-tier and remains viewer-legal; every byte or control frame that
+// mutates the terminal is operator-tier. Unknown/absent roles fail closed —
+// the socket is not a place to reinterpret §09.
+func terminalInputAllowed(p *auth.Principal) bool {
+	return p != nil && (p.Role == "admin" || p.Role == "operator")
+}
+
+// denyTerminalInput makes an unauthorized write attempt explicit, then
+// closes the attach. The catalog's error frame is fatal-for-attach: there
+// is no honest softer answer because silently dropping input would make the
+// terminal and the operator disagree about what was typed.
+func denyTerminalInput(c *websocket.Conn) {
+	_ = sendCtl(c, errMsg{Type: "error", Code: "action_restricted", Message: "viewer role is read-only"})
+	_ = c.Close(websocket.StatusPolicyViolation, "viewer role is read-only")
+}
+
 // compressionMode maps TU_WS_COMPRESSION onto the library's negotiation
 // modes. `message` (no context takeover) is the default: resync replay
 // frames are large enough to compress well per-message, the flate writer
@@ -292,13 +309,22 @@ func (s *Server) wsSession(w http.ResponseWriter, r *http.Request) {
 		// accepting more input — a revoked session dies mid-stream, not
 		// at the next reconnect.
 		if cookieToken != "" && time.Since(lastAuthz) > wsAuthzCadence {
-			if _, err := s.auth.AuthenticateToken(ctx, cookieToken); err != nil {
+			p, err := s.auth.AuthenticateToken(ctx, cookieToken)
+			if err != nil {
 				_ = c.Close(websocket.StatusPolicyViolation, "session expired")
 				return
 			}
+			// Re-resolution is authorization truth, not just liveness: role
+			// revocation/downgrade must gate subsequent input on this same
+			// attach rather than riding the upgrade-time snapshot forever.
+			actor = p
 			lastAuthz = time.Now()
 		}
 		if mt == websocket.MessageBinary {
+			if !terminalInputAllowed(actor) {
+				denyTerminalInput(c)
+				continue
+			}
 			if err := sess.Write(data); err != nil {
 				return
 			}
@@ -312,10 +338,22 @@ func (s *Server) wsSession(w http.ResponseWriter, r *http.Request) {
 		case "input":
 			// JSON input variant: {type:"input", data:"..."} — reserved.
 		case "prompt_answer":
+			if !terminalInputAllowed(actor) {
+				denyTerminalInput(c)
+				continue
+			}
 			s.auditPromptAnswer(ctx, actor, id, m)
 		case "insert_text":
+			if !terminalInputAllowed(actor) {
+				denyTerminalInput(c)
+				continue
+			}
 			s.handleInsertText(ctx, c, actor, sess, id, m)
 		case "resize":
+			if !terminalInputAllowed(actor) {
+				denyTerminalInput(c)
+				continue
+			}
 			// Same bounds as spawn — the screen model allocates
 			// cols×rows cells on resize too.
 			if m.Cols > 0 && m.Cols <= maxSpawnCols && m.Rows > 0 && m.Rows <= maxSpawnRows {

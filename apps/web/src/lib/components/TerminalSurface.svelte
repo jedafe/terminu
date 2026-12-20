@@ -369,7 +369,7 @@
 			// The gate drops terminal-generated answers during ring replay —
 			// see suppressResponses in the data handler below.
 			term.onData((d) => {
-				if (!suppressResponses) client?.send(d);
+				if (!suppressResponses) send(d);
 			});
 			term.onScroll(() => updateThumb());
 
@@ -1138,7 +1138,7 @@
 	function sendResize() {
 		try {
 			fit?.fit();
-			if (term?.cols && term?.rows) client?.resize(term.cols, term.rows);
+			if (canWrite && term?.cols && term?.rows) client?.resize(term.cols, term.rows);
 			// Width changes rewrap the buffer and rescale the byte cost of a
 			// row — the eviction threshold moves, so the at-cap calibration
 			// starts over rather than firing against a stale maximum.
@@ -1155,18 +1155,21 @@
 
 	// Raw input path — no focus steal (the InputLine owns the keyboard).
 	export function send(seq: string): boolean {
+		if (!canWrite) return false;
 		return client?.send(seq) ?? false;
 	}
 
 	// The right panel answers through the pane's connection — the
 	// declaration and the bytes must travel in order on one wire.
 	export function promptAnswer(kind: string, label: string, mode: 'send' | 'insert'): boolean {
+		if (!canWrite) return false;
 		return client?.promptAnswer(kind, label, mode) ?? false;
 	}
 
 	// insertText carries one insert-no-enter invocation through the
 	// validate-grant-bytes dance on this pane's own connection (ADR-015).
 	export function insertText(payload: string): Promise<import('$lib/ws').InsertResult> {
+		if (!canWrite) return Promise.resolve({ outcome: 'denied', reason: 'action_restricted' });
 		if (!client) return Promise.resolve({ outcome: 'denied', reason: 'evidence_unavailable' });
 		return client.requestInsert(payload);
 	}
@@ -1363,6 +1366,11 @@
 	// opted in (server strips every byte at emission) is a different
 	// truth from this adapter simply not knowing a safe sequence.
 	let actuationOff = $derived($me !== null && $me.prompt_actions === false);
+	// Viewer attach is read-only by §09. The server is the enforcement
+	// boundary; this gate keeps honest clients from emitting bytes that would
+	// correctly cost the attach, and makes the mode visible instead of
+	// discovered by experiment.
+	let canWrite = $derived($me !== null && ($me.role === 'admin' || $me.role === 'operator'));
 
 	function toast(m: string) {
 		toastMsg = m;
@@ -1403,6 +1411,9 @@
 		></div>
 	{/each}
 
+	{#if !canWrite}
+		<div class="banner">read-only viewer attach</div>
+	{/if}
 	{#if status === 'reconnecting'}
 		<div class="banner">reconnecting…</div>
 	{/if}
@@ -1437,8 +1448,10 @@
 							class="popt"
 							class:def={o.default}
 							class:armed={isArmed(o)}
-							disabled={!o.input}
-							title={o.input
+							disabled={!canWrite || !o.input}
+							title={!canWrite
+								? 'read-only viewer attach'
+								: o.input
 								? o.hint
 									? `input: ${o.hint}`
 									: 'answer'
@@ -1461,7 +1474,7 @@
 					text through the validated insert invocation — never the adapter-
 					curated answer path, never a commit byte. Visible exactly when the
 					card is a freetext wait and the operator opted in. -->
-			{#if prompt.kind === 'freetext' && ($me?.insert_text ?? false)}
+			{#if prompt.kind === 'freetext' && canWrite && ($me?.insert_text ?? false)}
 				<PromptCompose
 					oninsert={(t) => insertText(t)}
 					onapplied={() => term?.focus()}

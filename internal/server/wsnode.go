@@ -242,13 +242,19 @@ func (s *Server) wsNodeSession(w http.ResponseWriter, r *http.Request, rec *doma
 			return
 		}
 		if cookieToken != "" && time.Since(lastAuthz) > wsAuthzCadence {
-			if _, err := s.auth.AuthenticateToken(ctx, cookieToken); err != nil {
+			p, err := s.auth.AuthenticateToken(ctx, cookieToken)
+			if err != nil {
 				_ = c.Close(websocket.StatusPolicyViolation, "session expired")
 				return
 			}
+			actor = p
 			lastAuthz = time.Now()
 		}
 		if mt == websocket.MessageBinary {
+			if !terminalInputAllowed(actor) {
+				denyTerminalInput(c)
+				continue
+			}
 			// input forwarding: the outcome is exact per-frame truth —
 			// backpressure is a registered control notice, never silence
 			if out := s.nodes.ForwardInput(mir.SessionID, data); out != nodecentral.InputSent {
@@ -266,8 +272,16 @@ func (s *Server) wsNodeSession(w http.ResponseWriter, r *http.Request, rec *doma
 		}
 		switch m.Type {
 		case "prompt_answer":
+			if !terminalInputAllowed(actor) {
+				denyTerminalInput(c)
+				continue
+			}
 			s.auditPromptAnswer(ctx, actor, mir.SessionID, m)
 		case "insert_text":
+			if !terminalInputAllowed(actor) {
+				denyTerminalInput(c)
+				continue
+			}
 			// ADR-015 amendment A8: node sessions classify node-local
 			// through the registered machine-channel round trip — the
 			// privacy architecture is preserved exactly because only the
@@ -275,6 +289,10 @@ func (s *Server) wsNodeSession(w http.ResponseWriter, r *http.Request, rec *doma
 			// the round trip completes asynchronously off the read loop.
 			s.handleNodeInsertText(ctx, c, actor, mir.SessionID, m)
 		case "resize":
+			if !terminalInputAllowed(actor) {
+				denyTerminalInput(c)
+				continue
+			}
 			if m.Cols > 0 && m.Cols <= maxSpawnCols && m.Rows > 0 && m.Rows <= maxSpawnRows {
 				_ = s.nodes.DispatchResize(mir.SessionID, m.Cols, m.Rows)
 			}

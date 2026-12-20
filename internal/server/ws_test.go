@@ -15,12 +15,24 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/jedafe/terminu/internal/adapter"
+	"github.com/jedafe/terminu/internal/auth"
 	"github.com/jedafe/terminu/internal/config"
 	"github.com/jedafe/terminu/internal/db"
 	"github.com/jedafe/terminu/internal/db/gen"
 	"github.com/jedafe/terminu/internal/domain"
 	"github.com/jedafe/terminu/internal/session"
 )
+
+// withTestPrincipal gives direct handler tests the same principal shape the
+// production requireAuth wrapper injects. The handler must still fail closed
+// when it is absent — this helper exists so tests state the intended role
+// explicitly.
+func withTestPrincipal(role string, next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		p := &auth.Principal{Username: "test-" + role, Role: role, UserID: 1}
+		next(w, r.WithContext(context.WithValue(r.Context(), ctxPrincipal, p)))
+	}
+}
 
 // The catalog contract: a waiting match emits state+prompt; its
 // resolution emits state+prompt_clear carrying the prompt's region.
@@ -141,7 +153,7 @@ func TestWsBinaryInputReachesPTY(t *testing.T) {
 	}
 	s := &Server{mgr: mgr, cfg: &config.Config{}}
 	mux := http.NewServeMux()
-	mux.HandleFunc("/ws/session/{id}", s.wsSession)
+	mux.HandleFunc("/ws/session/{id}", withTestPrincipal("operator", s.wsSession))
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 
@@ -216,7 +228,7 @@ func TestWsDeadAttach(t *testing.T) {
 	}
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("/ws/session/{id}", s.wsSession)
+	mux.HandleFunc("/ws/session/{id}", withTestPrincipal("operator", s.wsSession))
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 	c, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http")+"/ws/session/"+rec.ID, nil)
@@ -333,7 +345,7 @@ func TestWsCompressionNegotiation(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			s := &Server{mgr: mgr, cfg: &config.Config{WSCompression: tc.serverMode}}
 			mux := http.NewServeMux()
-			mux.HandleFunc("/ws/session/{id}", s.wsSession)
+			mux.HandleFunc("/ws/session/{id}", withTestPrincipal("operator", s.wsSession))
 			srv := httptest.NewServer(mux)
 			defer srv.Close()
 

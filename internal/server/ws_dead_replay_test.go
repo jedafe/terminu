@@ -78,7 +78,7 @@ func TestWsDeadReplayResync(t *testing.T) {
 	lastSeq := frames[k-1].Seq
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("/ws/session/{id}", s.wsSession)
+	mux.HandleFunc("/ws/session/{id}", withTestPrincipal("operator", s.wsSession))
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 	c, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http")+"/ws/session/"+rec.ID, nil)
