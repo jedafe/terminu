@@ -73,6 +73,17 @@ const (
 	DenyPayloadTooLarge     Denial = "payload_too_large"
 	DenyPayloadControlBytes Denial = "payload_control_bytes"
 	DenyPayloadInvalidUTF8  Denial = "payload_invalid_utf8"
+	// DenyPayloadNonprintable is the Unicode-policy denial: the payload is
+	// valid control-free UTF-8 but carries codepoints outside the printable
+	// contract — bidi/reordering controls, zero-width or invisible
+	// formatting, line/paragraph separators, non-ASCII spaces, tag
+	// characters, unassigned/noncharacter codepoints. The ADR-015 §3
+	// operator-review invariant: what the operator reads on the line must
+	// be byte-identical in effect to what the shell executes, and these
+	// classes exist precisely to break that identity. The narrow
+	// rendering-legitimate exceptions — ZWJ/ZWNJ and the variation
+	// selectors — are admitted deliberately and priced in the ADR.
+	DenyPayloadNonprintable Denial = "payload_nonprintable"
 	// DenyPayloadTooLargeForContext is the canonical-input kernel line
 	// capacity denial: the payload passed the general byte policy but
 	// cannot fit the line discipline's guaranteed per-line capacity even
@@ -110,7 +121,7 @@ func ValidDenial(denial Denial) bool {
 		DenyForegroundNotShell, DenyImmediateKey, DenyEvidenceUnavailable,
 		DenyClassificationBusy, DenyComposerOptInOff, DenyPayloadEmpty,
 		DenyPayloadTooLarge, DenyPayloadControlBytes, DenyPayloadInvalidUTF8,
-		DenyPayloadTooLargeForContext, DenyUnknownSession:
+		DenyPayloadNonprintable, DenyPayloadTooLargeForContext, DenyUnknownSession:
 		return true
 	default:
 		return false
@@ -301,6 +312,37 @@ func Sanitize(payload string) Denial {
 		if unicode.IsControl(r) {
 			return DenyPayloadControlBytes
 		}
+		if !printablePayloadRune(r) {
+			return DenyPayloadNonprintable
+		}
 	}
 	return ""
+}
+
+// printablePayloadRune is the ADR-015 §3 Unicode policy on one rune. The
+// base truth is Unicode's own printability classification — letters,
+// marks, numbers, punctuation, symbols, and ASCII space (the only
+// permitted space, which closes the tokenization-deception class of
+// non-breaking and Unicode spaces by construction). Exactly one exception
+// family is admitted past it: the runes with a real rendering role that no
+// printable codepoint can substitute — ZWJ/ZWNJ (emoji sequences, script
+// shaping) and the variation selectors (emoji presentation, CJK ideograph
+// variants). Everything else non-printable — bidi/reordering controls,
+// zero-width formatting, line/paragraph separators, tag characters,
+// unassigned and noncharacter codepoints — refuses, because the feature's
+// safety ends with the operator reading the inserted line and these
+// classes exist to make what is read differ from what executes.
+func printablePayloadRune(r rune) bool {
+	if unicode.IsPrint(r) {
+		return true
+	}
+	switch {
+	case r == '\u200c' || r == '\u200d':
+		return true
+	case r >= '\ufe00' && r <= '\ufe0f':
+		return true
+	case r >= '\U000e0100' && r <= '\U000e01ef':
+		return true
+	}
+	return false
 }

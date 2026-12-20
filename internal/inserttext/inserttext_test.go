@@ -216,3 +216,73 @@ func TestTooLargeForContextIsRegisteredDenial(t *testing.T) {
 		t.Fatal("payload_too_large_for_context must be in the closed wire vocabulary")
 	}
 }
+
+// TestSanitizeUnicodePolicyMatrix pins the ADR-015 §3 operator-review
+// invariant: the classification is Unicode printability plus the narrow
+// rendering-legitimate exception family, never ad-hoc. Every deception
+// class that breaks the identity between what the operator reads on the
+// line and what the shell executes refuses with payload_nonprintable;
+// legitimate international text — including combining marks, emoji
+// sequences, script shaping, and ideograph variants — passes. Runes are
+// written as explicit escapes because the refused codepoints are invisible
+// or visually ambiguous by definition.
+func TestSanitizeUnicodePolicyMatrix(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		payload string
+		want    Denial
+	}{
+		// Refused — bidi/reordering controls (the trojan-source class:
+		// displayed order diverges from byte order).
+		{"arabic letter mark", "ls \u061c-la", DenyPayloadNonprintable},
+		{"ltr embedding", "ls \u202a-la", DenyPayloadNonprintable},
+		{"right-to-left override", "ls \u202e-la", DenyPayloadNonprintable},
+		{"pop directional formatting", "ls \u202c-la", DenyPayloadNonprintable},
+		{"rtl isolate", "ls \u2067-la", DenyPayloadNonprintable},
+		{"pop directional isolate", "ls \u2069-la", DenyPayloadNonprintable},
+		// Refused — invisible/zero-width formatting.
+		{"zero-width space hidden in token", "rm\u200b-rf /tmp/x", DenyPayloadNonprintable},
+		{"word joiner", "ls\u2060-la", DenyPayloadNonprintable},
+		{"bom/zwnbsp", "\ufeffls", DenyPayloadNonprintable},
+		{"soft hyphen", "ls\u00ad-la", DenyPayloadNonprintable},
+		{"mongolian vowel separator", "ls\u180e-la", DenyPayloadNonprintable},
+		{"tag character", "ls\U000e0001-la", DenyPayloadNonprintable},
+		{"tag letter", "ls\U000e0065-la", DenyPayloadNonprintable},
+		// Refused — line/paragraph separators (the feature's name is the
+		// single-line invariant).
+		{"line separator", "ls\u2028-la", DenyPayloadNonprintable},
+		{"paragraph separator", "ls\u2029-la", DenyPayloadNonprintable},
+		// Refused — non-ASCII spaces: visually a token boundary, byte-wise
+		// part of the argument — shell tokenization deception.
+		{"non-breaking space token split", "rm\u00a0-rf /tmp/x", DenyPayloadNonprintable},
+		{"em space", "ls\u2003-la", DenyPayloadNonprintable},
+		{"narrow no-break space", "ls\u202f-la", DenyPayloadNonprintable},
+		{"medium mathematical space", "ls\u205f-la", DenyPayloadNonprintable},
+		{"ideographic space", "ls\u3000-la", DenyPayloadNonprintable},
+		// Refused — no rendering contract at all.
+		{"unassigned codepoint", "ls\u0378-la", DenyPayloadNonprintable},
+		{"noncharacter", "ls\uffff-la", DenyPayloadNonprintable},
+		{"private use", "ls\ue000-la", DenyPayloadNonprintable},
+		// Admitted — the printable base truth: letters, marks, numbers,
+		// punctuation, symbols, ASCII space.
+		{"combining marks", "cafe\u0301-n\u0303", ""},
+		{"hangul filler letter", "ls\u115f-la", ""}, // Lo — orthographic role in incomplete jamo syllables, admitted with the letter base truth
+		{"cjk text", "ls \u6587\u5b57", ""},
+		{"arabic text", "ls \u0627\u0644\u0639\u0631\u0628\u064a\u0629", ""},
+		{"devanagari", "ls \u0928\u092e\u0938\u094d\u0924\u0947", ""},
+		{"ascii punctuation and symbols", "git log --oneline | head -5 && echo 'ok'", ""},
+		// Admitted — the priced exception family (ADR-015 §3: real
+		// rendering role, no printable substitute, deception channel thin
+		// because shell-critical syntax is ASCII).
+		{"zwj emoji sequence", "ls \U0001f468\u200d\U0001f4bb-file", ""},
+		{"zwnj persian shaping", "ls \u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645", ""},
+		{"free-standing zwnj admitted", "ls\u200c", ""},
+		{"emoji variation selector", "ls \u2764\ufe0f-file", ""},
+		{"text variation selector", "ls \u0030\ufe0e", ""},
+		{"cjk supplementary variation selector", "ls \u8fa3\U000e0100-file", ""},
+	} {
+		if got := Sanitize(tc.payload); got != tc.want {
+			t.Errorf("%s: got %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}

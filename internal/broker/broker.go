@@ -1,8 +1,11 @@
 // Ref: .teos/sections/09-security-execution-broker.md, .teos/adr/ADR-004-execution-broker-only-path.md
 // The ONLY path for privileged work. Every op: identity → policy → audit.
-// The §09 confirmation stage is spec'd but unexercised: no current op
-// requires a token (ADR-007 removed the execute path that consumed it);
-// the HMAC machinery returns when a gated op needs it.
+// Confirmation is two shapes per §09: token-bound (the HMAC machinery —
+// currently unexercised, because no live op decouples confirmation from
+// execution) and same-request browser-rendered (file-manager delete,
+// node revocation — the audit row carrying the exact target is the
+// confirmed intent record). The token machinery returns when an op whose
+// confirmation decouples in time or party needs it.
 package broker
 
 import (
