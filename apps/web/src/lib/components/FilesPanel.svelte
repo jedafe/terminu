@@ -16,6 +16,7 @@
 		ApiError
 	} from '$lib/api';
 	import { fileTransfersLive, me } from '$lib/stores';
+	import { detectBinary } from '$lib/file-binary';
 
 	// ---- state --------------------------------------------------------
 	let instances: FileInstance[] = [];
@@ -28,9 +29,39 @@
 	let notice = '';
 	let loading = false;
 
-	// preview/buffer-save overlay
-	let preview: { path: string; text: string; truncated: boolean; dirty: boolean } | null = null;
+	// preview/buffer-save overlay. binaryReason set means the file is
+	// download/upload-only by contract — the textarea must never exist
+	// for it, because non-fatal UTF-8 decoding plus re-encoding silently
+	// rewrites bytes on save.
+	let preview: {
+		path: string;
+		text: string;
+		truncated: boolean;
+		dirty: boolean;
+		binaryReason?: string;
+	} | null = null;
 	let previewBusy = false;
+
+	// Upload loops in flight right now, by transfer id. Reactive copies
+	// drive the affordances; the set itself is loop bookkeeping. A live
+	// row with no running loop is exactly the dropped-upload shape the
+	// resume affordance exists for.
+	let activeLoops: Set<string> = new Set();
+	function loopEnter(id: string) {
+		activeLoops = new Set(activeLoops).add(id);
+	}
+	function loopLeave(id: string) {
+		const next = new Set(activeLoops);
+		next.delete(id);
+		activeLoops = next;
+	}
+
+	// Reselect-and-resume byte truth: after a browser reload the File
+	// object is gone, so the row's bytes cannot continue until the user
+	// points at the same file again. reselectFor is the transfer id the
+	// picker is currently serving.
+	let reselectFor: string | null = null;
+	let reselectInput: HTMLInputElement;
 
 	// upload input
 	let fileInput: HTMLInputElement;
@@ -152,7 +183,17 @@
 		error = '';
 		try {
 			const { bytes, truncated } = await fileReadBytes(instance, path);
-			const text = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+			const verdict = detectBinary(bytes);
+			if (verdict.binary) {
+				// Binary is download/upload-only — never decode, never a
+				// textarea. The non-fatal-decode shape is the corruption
+				// vector: U+FFFD replacement characters re-encode to
+				// different bytes, so merely opening and saving rewrote
+				// the file before this guard existed.
+				preview = { path, text: '', truncated, dirty: false, binaryReason: verdict.reason };
+				return;
+			}
+			const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
 			preview = { path, text, truncated, dirty: false };
 		} catch (e) {
 			error = e instanceof Error ? e.message : String(e);
@@ -218,19 +259,23 @@ there is no undo`)) return;
 
 	// ---- transfers ---------------------------------------------------------
 	async function startDownload(entry: FileEntryView) {
+		await downloadPath(joinPath(cwd, entry.name), entry.name);
+	}
+
+	async function downloadPath(path: string, name: string) {
 		error = '';
 		try {
 			const t = await api.fileTransferCreate({
 				instance,
 				direction: 'download',
-				path: joinPath(cwd, entry.name)
+				path
 			});
 			await refreshTransfers();
 			// Browser-native streaming — no memory copy; the engine tracks
 			// served bytes in the row.
 			const a = document.createElement('a');
 			a.href = fileTransferDownloadURL(t.id);
-			a.download = entry.name;
+			a.download = name;
 			a.click();
 		} catch (e) {
 			error = e instanceof Error ? e.message : String(e);
@@ -268,15 +313,95 @@ there is no undo`)) return;
 	// chunkUpload walks the client byte truth in offset order starting at
 	// the server cursor — initial uploads start at zero, resumes start
 	// wherever committed truth ends. Never re-sends committed bytes.
+	// Loop registration keeps the resume affordance honest: a row whose
+	// loop is still running is not droppable-resumable, and double loops
+	// would fight over the cursor in chunk conflicts.
 	async function chunkUpload(id: string, f: File, resumeFrom: number) {
 		// Throws to the caller — error display is the caller's job, once.
-		let off = resumeFrom;
-		while (off < f.size) {
-			const end = Math.min(off + chunkBytes(), f.size);
-			await fileAdmitChunk(id, off, f.slice(off, end));
-			off = end;
+		loopEnter(id);
+		try {
+			let off = resumeFrom;
+			while (off < f.size) {
+				const end = Math.min(off + chunkBytes(), f.size);
+				await fileAdmitChunk(id, off, f.slice(off, end));
+				off = end;
+			}
+			pendingUploads.delete(id);
+		} finally {
+			loopLeave(id);
 		}
-		pendingUploads.delete(id);
+	}
+
+	// resumeUpload continues a LIVE row — the drop-resume contract: a
+	// dropped connection leaves the row active server-side with the
+	// cursor intact, and the client reads detail and continues at server
+	// truth. Retry is for terminal rows, never for drops.
+	async function resumeUpload(id: string) {
+		error = '';
+		const f = pendingUploads.get(id);
+		if (!f) {
+			error = 'upload byte truth lives in the client — re-select the file to continue.';
+			return;
+		}
+		if (activeLoops.has(id)) return;
+		try {
+			const res = await api.fileTransfers();
+			const row = res.transfers.find((t) => t.id === id);
+			if (!row) {
+				error = 'transfer row is gone';
+				return;
+			}
+			if (row.state !== 'queued' && row.state !== 'active') {
+				// The row moved on since the render — terminal rows resume
+				// through retry, not the live continuation path.
+				await retryTransfer(id);
+				return;
+			}
+			await chunkUpload(id, f, row.completed_bytes ?? 0);
+			await refreshTransfers();
+			await browse(cwd);
+		} catch (e) {
+			error = `resume ${f.name}: ` + (e instanceof Error ? e.message : String(e));
+			await refreshTransfers();
+		}
+	}
+
+	// reselectUpload opens the picker for a row whose client byte truth
+	// died with the page. Validation is honest about what it proves:
+	// name and size equality are strong practical evidence, not a content
+	// proof — a same-name same-size different file would splice, and the
+	// confirmation copy says so rather than pretending certainty.
+	function reselectUpload(id: string) {
+		reselectFor = id;
+		reselectInput.value = '';
+		reselectInput.click();
+	}
+
+	async function reselectPicked(filesList: FileList | null) {
+		const id = reselectFor;
+		reselectFor = null;
+		if (!id || !filesList || filesList.length === 0) return;
+		const f = filesList[0];
+		const row = transfers.find((t) => t.id === id);
+		if (!row) {
+			error = 'transfer row is gone';
+			return;
+		}
+		const base = row.path.split('/').pop() ?? '';
+		if (f.name !== base) {
+			error = `reselect mismatch: the transfer is for ${base}, not ${f.name} — cancel and upload fresh if this is a different file`;
+			return;
+		}
+		if (row.total_bytes != null && f.size !== row.total_bytes) {
+			error = `reselect mismatch: ${f.name} is ${f.size} bytes but the transfer expects ${row.total_bytes} — cancel and upload fresh if the file changed`;
+			return;
+		}
+		pendingUploads.set(id, f);
+		if (row.state === 'queued' || row.state === 'active') {
+			await resumeUpload(id);
+		} else {
+			await retryTransfer(id);
+		}
 	}
 
 	async function cancelTransfer(id: string) {
@@ -298,7 +423,7 @@ there is no undo`)) return;
 			(row.completed_bytes ?? 0) < (row.total_bytes ?? 0)
 		) {
 			error =
-				'upload byte truth lives in the client — the original file selection is gone. cancel this transfer, then re-select the file to upload it fresh.';
+				'upload byte truth lives in the client — re-select the original file to resume, or cancel and upload fresh.';
 			return;
 		}
 		try {
@@ -362,6 +487,7 @@ there is no undo`)) return;
 			<button class="mini" onclick={newFolder} title="new folder">+ dir</button>
 			<button class="mini" onclick={bookmarkCwd} title="bookmark this path">☆</button>
 			<input bind:this={fileInput} type="file" multiple hidden onchange={(e) => startUploads(e.currentTarget.files)} />
+			<input bind:this={reselectInput} type="file" hidden onchange={(e) => reselectPicked(e.currentTarget.files)} />
 		</div>
 
 		{#if bookmarks.filter((b) => b.instance === instance).length > 0}
@@ -441,10 +567,21 @@ there is no undo`)) return;
 							{#if t.error}<span class="t-error">{t.error}</span>{/if}
 							<span class="t-ops">
 								{#if t.state === 'queued' || t.state === 'active'}
+									{#if t.direction === 'upload' && !activeLoops.has(t.id)}
+										{#if pendingUploads.has(t.id)}
+											<button class="mini" onclick={() => resumeUpload(t.id)} title="continue at the server cursor">resume</button>
+										{:else}
+											<button class="mini" onclick={() => reselectUpload(t.id)} title="re-select the original file to continue">reselect</button>
+										{/if}
+									{/if}
 									<button class="mini" onclick={() => cancelTransfer(t.id)}>cancel</button>
 								{/if}
 								{#if t.state === 'error' || t.state === 'cancelled'}
-									<button class="mini" onclick={() => retryTransfer(t.id)}>retry</button>
+									{#if t.direction === 'upload' && !pendingUploads.has(t.id) && (t.completed_bytes ?? 0) < (t.total_bytes ?? 0)}
+										<button class="mini" onclick={() => reselectUpload(t.id)} title="re-select the original file to resume">reselect</button>
+									{:else}
+										<button class="mini" onclick={() => retryTransfer(t.id)}>retry</button>
+									{/if}
 								{/if}
 							</span>
 						</div>
@@ -461,21 +598,34 @@ there is no undo`)) return;
 		<div class="editor">
 			<div class="ed-head">
 				<span class="ed-path">{preview.path}</span>
-				{#if preview.truncated}<span class="warn">truncated at preview cap — saving disabled</span>{/if}
+				{#if preview.truncated && !preview.binaryReason}<span class="warn">truncated at preview cap — saving disabled</span>{/if}
 				<span class="ed-ops">
-					{#if preview.dirty && !preview.truncated}
+					{#if preview.binaryReason}
+						<button
+							class="mini"
+							onclick={() => {
+								if (preview) downloadPath(preview.path, preview.path.split('/').pop() ?? 'download');
+							}}>download</button>
+					{:else if preview.dirty && !preview.truncated}
 						<button class="mini" disabled={previewBusy} onclick={savePreview}>save</button>
 					{/if}
 					<button class="mini" onclick={() => (preview = null)}>close</button>
 				</span>
 			</div>
-			<textarea
-				class="ed-body"
-				bind:value={preview.text}
-				readonly={preview.truncated}
-				oninput={() => preview && (preview.dirty = true)}
-				spellcheck="false"
-			></textarea>
+			{#if preview.binaryReason}
+				<div class="ed-binary">
+					<p>{preview.binaryReason}</p>
+					<p class="hint">editing is disabled because decoding binary bytes as text and re-saving would silently rewrite the file's bytes. download it, or edit-in-terminal.</p>
+				</div>
+			{:else}
+				<textarea
+					class="ed-body"
+					bind:value={preview.text}
+					readonly={preview.truncated}
+					oninput={() => preview && (preview.dirty = true)}
+					spellcheck="false"
+				></textarea>
+			{/if}
 		</div>
 	</div>
 {/if}
@@ -773,6 +923,14 @@ there is no undo`)) return;
 	.ed-ops {
 		display: flex;
 		gap: 4px;
+	}
+	.ed-binary {
+		padding: 24px 16px;
+		font-size: 12px;
+		line-height: 1.5;
+	}
+	.ed-binary .hint {
+		margin-top: 8px;
 	}
 	.ed-body {
 		flex: 1;
