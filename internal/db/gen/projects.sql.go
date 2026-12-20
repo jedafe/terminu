@@ -22,10 +22,19 @@ func (q *Queries) CountProjectActiveScopes(ctx context.Context, projectID string
 }
 
 const countProjectNeedsYou = `-- name: CountProjectNeedsYou :one
-SELECT COUNT(*) FROM sessions
-WHERE project_id = ? AND state = 'waiting-for-input'
+SELECT COUNT(*) FROM sessions s
+WHERE s.project_id = ? AND s.state = 'waiting-for-input'
+AND COALESCE((
+    SELECT l.confidence FROM session_state_log l
+    WHERE l.session_id = s.id
+    ORDER BY l.id DESC LIMIT 1
+), 'high') != 'low'
 `
 
+// Needs-you follows the shell rule documented in sections/16: low-confidence
+// waits never count. The latest state-log row for a session currently waiting
+// is the detection write that opened the episode, so its confidence is the
+// episode confidence; absent log truth counts, matching the shell.
 func (q *Queries) CountProjectNeedsYou(ctx context.Context, projectID sql.NullString) (int64, error) {
 	row := q.db.QueryRowContext(ctx, countProjectNeedsYou, projectID)
 	var count int64
@@ -513,7 +522,7 @@ func (q *Queries) ListProfilesByProject(ctx context.Context, projectID sql.NullS
 const listProjectHealthRunIDs = `-- name: ListProjectHealthRunIDs :many
 SELECT id FROM project_health_runs
 WHERE project_id = ?
-ORDER BY started_at DESC, id DESC
+ORDER BY started_at DESC, rowid DESC
 `
 
 func (q *Queries) ListProjectHealthRunIDs(ctx context.Context, projectID string) ([]string, error) {

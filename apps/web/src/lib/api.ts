@@ -157,6 +157,8 @@ export const api = {
 		req<{ status: string; files_untouched: boolean }>(`/api/projects/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 	planProject: (body: ProjectPlanRequest) =>
 		req<{ plan: ProjectCorpusPlan | null; enabled?: boolean }>('/api/projects/plan', { method: 'POST', body: JSON.stringify(body) }),
+	projectCopyPrompt: (body: ProjectMetadata) =>
+		req<{ text: string; source: string }>('/api/projects/copy-prompt', { method: 'POST', body: JSON.stringify(body) }),
 	projectCorpusPlan: (id: string, overrides: Record<string, string> = {}) =>
 		req<{ plan: ProjectCorpusPlan }>(`/api/projects/${encodeURIComponent(id)}/corpus/plan`, {
 			method: 'POST',
@@ -799,6 +801,7 @@ export interface ProjectInspection {
 	stack_evidence: ProjectEvidenceFact[];
 	agents: string[];
 	secret_file_count: number;
+	enumeration_error?: string;
 	open_questions: string[];
 }
 

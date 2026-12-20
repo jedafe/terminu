@@ -205,13 +205,16 @@ func renderTemplate(text string, in Input, bridgePath string) string {
 	for k := range repl {
 		keys = append(keys, k)
 	}
-	// Longest-first avoids a future token that is a prefix of another. The
-	// replacement is single-pass: substituted user text is never reparsed.
+	// strings.Replacer is genuinely single-pass: replacement bytes are never
+	// rescanned, so operator metadata containing a literal token spelling is
+	// preserved verbatim. Longest-first ordering keeps same-position matches
+	// deterministic when one token spelling prefixes another.
 	sort.Slice(keys, func(i, j int) bool { return len(keys[i]) > len(keys[j]) })
+	oldnew := make([]string, 0, len(keys)*2)
 	for _, k := range keys {
-		text = strings.ReplaceAll(text, "{{"+k+"}}", repl[k])
+		oldnew = append(oldnew, "{{"+k+"}}", repl[k])
 	}
-	return text
+	return strings.NewReplacer(oldnew...).Replace(text)
 }
 
 func bulletLines(items []string, empty string) string {

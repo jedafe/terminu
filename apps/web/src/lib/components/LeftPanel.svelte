@@ -79,7 +79,10 @@
 		const p = $sshProfiles.find((x) => String(x.id) === s.target?.id);
 		return p ? `⌁ ${p.name}` : '⌁ ssh';
 	};
-	const unassigned = $derived($orderedSessions.filter((s) => !s.project_id));
+	// When the §16 gate is off the feature is absent — associations must not
+	// hide sessions either, so they fall back to the ordinary buckets.
+	const projectsOn = $derived(!!$me?.projects_enabled);
+	const unassigned = $derived($orderedSessions.filter((s) => !s.project_id || !projectsOn));
 	const needs = $derived(unassigned.filter(needsYou));
 	const running = $derived(unassigned.filter((s) => isLive(s) && !needsYou(s)));
 	const finished = $derived(unassigned.filter(isFinished));
@@ -88,6 +91,7 @@
 	// comes from orderedSessions, so a waiting agent surfaces first without
 	// impersonating enforcement or scheduling.
 	const projectGroups = $derived.by(() => {
+		if (!projectsOn) return [];
 		const byID = new Map<string, Session[]>();
 		for (const sess of $orderedSessions) {
 			if (!sess.project_id) continue;
@@ -195,7 +199,7 @@
 </script>
 
 <div class="pwrap">
-	{#if $leftView === 'projects'}
+	{#if $leftView === 'projects' && $me?.projects_enabled}
 		<div class="dhead">
 			<button class="tb" onclick={() => leftView.set('sessions')}>‹ back</button>
 			<span>projects</span>
@@ -316,15 +320,17 @@
 			{/each}
 		</div>
 
-		{#each projectGroups as group (group.id)}
-			<div class="ghead">
-				<button class="projectlink" onclick={() => showProject(group.id)}>project · {group.name}</button>
-				<span>{group.needs ? `${group.needs} needs` : `${group.rows.length}`}</span>
-			</div>
-			{#each group.rows as s (s.id)}
-				{@render srow(s)}
+		{#if $me?.projects_enabled}
+			{#each projectGroups as group (group.id)}
+				<div class="ghead">
+					<button class="projectlink" onclick={() => showProject(group.id)}>project · {group.name}</button>
+					<span>{group.needs ? `${group.needs} needs` : `${group.rows.length}`}</span>
+				</div>
+				{#each group.rows as s (s.id)}
+					{@render srow(s)}
+				{/each}
 			{/each}
-		{/each}
+		{/if}
 
 		{#if unacked.length > 0}
 			<div class="ghead"><span>alerts</span></div>

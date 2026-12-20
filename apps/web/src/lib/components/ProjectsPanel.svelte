@@ -33,7 +33,7 @@
 	let selectedID = $state('');
 	let detail = $state<ProjectDetail | null>(null);
 	let detailLoading = $state(false);
-	let scanning = $state(false);
+	let scanningIDs = $state<Record<string, boolean>>({});
 	let detailSeq = 0;
 	let copiedRepair = $state(false);
 	let deleteArmed = $state(false);
@@ -45,6 +45,7 @@
 	let corpusBusy = $state(false);
 	let corpusReviewed = $state(false);
 	let corpusMsg = $state('');
+	let corpusPartial = $state<string[] | null>(null);
 	let corpusSeq = 0;
 
 	let scopeSession = $state('');
@@ -92,6 +93,16 @@
 	function apiErr(e: unknown, fallback: string) {
 		return e instanceof ApiError ? e.message : fallback;
 	}
+	// §16 partial-write truth: a failed write is never implied-rolled-back —
+	// the exact verified file list reaches the operator and a fresh reviewed
+	// plan is required before any further write.
+	function partialWriteOf(e: unknown): string[] | null {
+		if (!(e instanceof ApiError)) return null;
+		const d = e.detail as { partial_written?: unknown } | undefined;
+		return Array.isArray(d?.partial_written) && d.partial_written.length > 0
+			? (d.partial_written as string[])
+			: null;
+	}
 	function sevRank(sev: string): number {
 		return sev === 'high' ? 0 : sev === 'medium' ? 1 : sev === 'low' ? 2 : 3;
 	}
@@ -115,6 +126,16 @@
 		const full = fullSession(id);
 		return full ? sessionLabel(full) : id;
 	}
+	// List-row counts derive from the live session registry rather than the
+	// server's snapshot: the shell's needs-you rule (live + waiting +
+	// non-low confidence) is client-side truth and never goes stale between
+	// project-list refreshes.
+	function liveSessionCount(projectID: string): number {
+		return $sessions.filter((s) => s.project_id === projectID).length;
+	}
+	function liveNeedsCount(projectID: string): number {
+		return $sessions.filter((s) => s.project_id === projectID && needsYou(s)).length;
+	}
 
 	function pathsFromInput(text: string): string[] {
 		return text.split(/[\n,]+/).map((x) => x.trim()).filter(Boolean);
@@ -135,19 +156,26 @@
 		}
 	}
 
+	// Scan serialization is per project, never global: a slow scan on one
+	// project must not suppress the exactly-one view-open scan of another.
 	async function scan(id: string, trigger: 'manual' | 'view_open') {
-		if (scanning) return;
-		scanning = true;
+		if (scanningIDs[id]) return;
+		scanningIDs = { ...scanningIDs, [id]: true };
 		err = '';
 		try {
 			const r = await api.scanProject(id, trigger);
 			if (detail?.project.id === id) detail = { ...detail, health: r.health };
 			await refreshProjects();
 		} catch (e) {
-			err = apiErr(e, 'project scan failed');
+			if (detail?.project.id === id || !detail) err = apiErr(e, 'project scan failed');
 		} finally {
-			scanning = false;
+			const next = { ...scanningIDs };
+			delete next[id];
+			scanningIDs = next;
 		}
+	}
+	function scanningProject(id: string): boolean {
+		return !!scanningIDs[id];
 	}
 
 	async function openProject(id: string) {
@@ -159,6 +187,7 @@
 		corpusOverrides = {};
 		corpusReviewed = false;
 		corpusMsg = '';
+		corpusPartial = null;
 		resetScopeForm();
 		eventSeen = $projectEventsVersion[id] ?? 0;
 		await loadDetail(id);
@@ -206,6 +235,10 @@
 		try {
 			const r = await api.projectCorpusPlan(detail.project.id, corpusOverrides);
 			if (seq !== corpusSeq) return false;
+			// A changed plan is different review evidence: the prior explicit
+			// confirmation applied to bytes the operator is no longer looking
+			// at, so it never carries across a rebuild.
+			if (!corpusPlan || r.plan.plan_hash !== corpusPlan.plan_hash) corpusReviewed = false;
 			corpusPlan = r.plan;
 			return true;
 		} catch (e) {
@@ -221,6 +254,7 @@
 		corpusOverrides = {};
 		corpusReviewed = false;
 		corpusMsg = '';
+		corpusPartial = null;
 		await rebuildCorpusPlan();
 	}
 	async function corpusDecision(path: string, mode: 'merge' | 'replace' | 'skip') {
@@ -232,6 +266,7 @@
 		corpusBusy = true;
 		err = '';
 		corpusMsg = '';
+		corpusPartial = null;
 		try {
 			const r = await api.writeProjectCorpus(detail.project.id, corpusPlan.plan_hash, corpusOverrides);
 			const successMsg = `${r.result.written.length} files written, ${r.result.bytes} bytes read-back verified — prior scan findings may predate this write; scan now for fresh truth, then review and commit through the project's normal workflow`;
@@ -241,6 +276,7 @@
 			// erase the write outcome the operator is meant to act on next.
 			corpusMsg = successMsg;
 		} catch (e) {
+			corpusPartial = partialWriteOf(e);
 			err = apiErr(e, 'corpus write failed');
 		} finally {
 			corpusBusy = false;
@@ -365,7 +401,7 @@
 		<section class="card">
 			<div class="sech">
 				<span class="sectitle">health scan</span>
-				<button disabled={scanning} onclick={() => void scan(selectedID, 'manual')}>{scanning ? 'scanning…' : 'scan now'}</button>
+				<button disabled={scanningProject(selectedID)} onclick={() => void scan(selectedID, 'manual')}>{scanningProject(selectedID) ? 'scanning…' : 'scan now'}</button>
 			</div>
 			{#if detail.health}
 				<div class="healthsum">
@@ -393,7 +429,7 @@
 					</details>
 				{/if}
 			{:else}
-				<div class="muted">no health scan has run{scanning ? ' — first view-open scan in progress' : ''}</div>
+				<div class="muted">no health scan has run{scanningProject(selectedID) ? ' — first view-open scan in progress' : ''}</div>
 			{/if}
 		</section>
 
@@ -404,6 +440,13 @@
 			</div>
 			{#if corpusOpen}
 				{#if corpusMsg}<div class="okline">{corpusMsg}</div>{/if}
+				{#if corpusPartial}
+					<div class="partialwrite" role="alert">
+						<b>partial write — not rolled back:</b> {corpusPartial.length} file{corpusPartial.length === 1 ? '' : 's'} were written and read-back verified before the failure:
+						{#each corpusPartial as path}<code>{path}</code>{/each}
+						<span>Reconcile repository truth, then review a fresh plan — never assume either success or clean rollback.</span>
+					</div>
+				{/if}
 				<ProjectPlanReview plan={corpusPlan} overrides={corpusOverrides} busy={corpusBusy} ondecision={(path, mode) => void corpusDecision(path, mode)} />
 				{#if corpusPlan}
 					<label class="confirm"><input type="checkbox" bind:checked={corpusReviewed} /> I reviewed the exact plan/diff and approve these repository writes</label>
@@ -508,8 +551,8 @@
 						<small>{p.stage} · {p.repo_state} · {p.rigor}</small>
 					</span>
 					<span class="pstats">
-						<span>{p.session_count ?? 0} sess</span>
-						{#if (p.needs_you_count ?? 0) > 0}<span class="needs">{p.needs_you_count} needs</span>{/if}
+						<span>{liveSessionCount(p.id)} sess</span>
+						{#if liveNeedsCount(p.id) > 0}<span class="needs">{liveNeedsCount(p.id)} needs</span>{/if}
 						<span>{p.active_scope_count ?? 0} scopes</span>
 						{#if (p.overlap_count ?? 0) > 0}<span class="needs">{p.overlap_count} overlaps</span>{/if}
 						{#if p.health_state}<span class="health {healthTone(p)}">{p.health_state}</span>{/if}
@@ -521,5 +564,5 @@
 </div>
 
 <style>
-	.projwrap{display:flex;flex-direction:column;gap:10px;min-height:0;color:#d7e1f0;font:13px ui-monospace,monospace}.phead{display:flex;align-items:center;gap:7px}.ptitle{flex:1;min-width:0;color:#e6f2ff;font-size:14px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.listhead{padding-bottom:2px}.tb,.phead button,.sech button,.actions button,.rowactions button,.repair button{min-height:44px;border:1px solid #22304a;border-radius:8px;background:#0d1622;color:#c9d7e8;padding:7px 10px;font:inherit}.primary{background:#12395f!important;color:#e6f2ff}.danger{color:#ff9b9b!important}.perr{padding:8px;border:1px solid #664422;border-radius:8px;background:#241b0d;color:#ffd28a;font-size:11px}.muted,.empty,.truthnote,.scope small,.paths,.smallrow{color:#7b8ca3;font-size:10px;line-height:1.35}.empty{padding:28px 4px}.prow{display:flex;align-items:flex-start;justify-content:space-between;gap:8px;width:100%;min-height:64px;border:1px solid #22304a;border-radius:9px;background:#0d1622;color:#d7e1f0;padding:9px;text-align:left;font:inherit}.pmain{display:flex;min-width:0;flex-direction:column;gap:2px}.pname{color:#e6f2ff;font-weight:600}.pmain code,.pmain small{color:#7b8ca3;font-size:10px;overflow-wrap:anywhere}.pstats{display:flex;flex:0 0 auto;flex-direction:column;align-items:flex-end;gap:2px;color:#8fa3bd;font-size:9px}.needs{color:#f0b429}.health.ok{color:#83e0aa}.health.warn{color:#ffd28a}.health.bad{color:#ff9b9b}.card{border:1px solid #22304a;border-radius:10px;background:#0a101a;padding:9px}.sectitle{color:#9fc4ff;font-size:11px;font-weight:600}.sech{display:flex;align-items:center;justify-content:space-between;gap:8px}.meta{display:grid;grid-template-columns:auto 1fr;gap:5px 10px;margin-top:7px;font-size:11px}.meta span{color:#7b8ca3}.meta b,.meta code{min-width:0;color:#d7e1f0;font-weight:400;overflow-wrap:anywhere}.minortitle{color:#9aabc2;font-size:10px;font-weight:600;margin-top:8px}.question{border-bottom:1px solid #172033;padding:5px 0;color:#c9d7e8;font-size:11px}.healthsum{display:flex;align-items:center;gap:8px;margin:7px 0;color:#8fa3bd;font-size:11px}.pill{border:1px solid #22304a;border-radius:6px;padding:2px 6px;color:#8fa3bd;font-size:10px}.pill.ok,.okline{color:#83e0aa}.pill.warn{color:#ffd28a}.pill.bad{color:#ff9b9b}.finding{margin-top:7px;border-top:1px solid #172033;padding-top:7px}.finding>div{display:flex;flex-wrap:wrap;gap:6px;align-items:center}.finding code{color:#d7e1f0}.fpath{color:#7b8ca3;font-size:10px}.sev{border-radius:5px;padding:1px 5px;font-size:9px}.sev.high{background:#3a1519;color:#ff9b9b}.sev.medium{background:#3a2b12;color:#ffd28a}.sev.low{background:#172b45;color:#9fc4ff}.sev.info{background:#172033;color:#8fa3bd}.finding p{margin:4px 0;font-size:11px}.finding small{display:block;color:#7b8ca3;font-size:9px;line-height:1.35}.repair summary{min-height:44px;color:#9fc4ff}.repair pre{max-height:180px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;border-radius:7px;background:#070b10;padding:8px;font-size:10px}.confirm{display:flex;align-items:center;gap:9px;min-height:44px;margin-top:8px;border:1px solid #664422;border-radius:8px;background:#241b0d;padding:8px;color:#ffd28a;font-size:11px}.confirm input{width:20px;min-height:20px}.actions{display:flex;gap:7px;margin-top:8px}.actions button{flex:1}.actions button:disabled,.sech button:disabled{opacity:.45}.overlaps{margin:7px 0;padding:8px;border:1px solid #664422;border-radius:8px;background:#241b0d;color:#ffd28a;font-size:10px}.scopeform{display:flex;flex-direction:column;gap:7px;border-top:1px solid #172033;margin-top:8px;padding-top:7px}label{display:flex;flex-direction:column;gap:4px;color:#9aabc2;font-size:10px}input,select,textarea{box-sizing:border-box;width:100%;min-height:44px;border:1px solid #22304a;border-radius:8px;background:#0d1117;color:#d7e1f0;padding:9px;font:inherit}textarea{resize:vertical;line-height:1.35}.scope{margin-top:8px;border-top:1px solid #172033;padding-top:8px}.scope.inactive{opacity:.65}.scopehead{display:flex;align-items:center;justify-content:space-between;gap:8px}.sessionlink{min-height:44px;border:0;background:transparent;color:#9fc4ff;font:inherit;text-align:left;padding:0}.scopetask{color:#e6f2ff;font-size:11px;margin-top:3px}.scope p{margin:4px 0;font-size:11px}.rowactions{display:flex;flex-wrap:wrap;gap:4px;margin-top:6px}.rowactions button{min-height:44px;padding:4px 8px;font-size:10px}.sessrow{display:flex;align-items:center;gap:8px;width:100%;min-height:44px;border:0;border-bottom:1px solid #172033;background:transparent;color:#d7e1f0;padding:6px 0;text-align:left;font:inherit}.sessrow>span:nth-child(2){flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.sessrow small{color:#7b8ca3;font-size:9px}.dot{width:8px;height:8px;border-radius:50%;background:#5a3540;flex:0 0 auto}.dot.live{background:#3ddc84}.dot.needs{background:#f0b429}.splitgrid{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:8px}.smallrow{padding:3px 0;overflow-wrap:anywhere}
+	.projwrap{display:flex;flex-direction:column;gap:10px;min-height:0;color:#d7e1f0;font:13px ui-monospace,monospace}.phead{display:flex;align-items:center;gap:7px}.ptitle{flex:1;min-width:0;color:#e6f2ff;font-size:14px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.listhead{padding-bottom:2px}.tb,.phead button,.sech button,.actions button,.rowactions button,.repair button{min-height:44px;border:1px solid #22304a;border-radius:8px;background:#0d1622;color:#c9d7e8;padding:7px 10px;font:inherit}.primary{background:#12395f!important;color:#e6f2ff}.danger{color:#ff9b9b!important}.perr{padding:8px;border:1px solid #664422;border-radius:8px;background:#241b0d;color:#ffd28a;font-size:11px}.partialwrite{display:flex;flex-direction:column;gap:5px;padding:9px;border:1px solid #8a3030;border-radius:8px;background:#2a1212;color:#ff9b9b;font-size:11px;line-height:1.4}.partialwrite code{color:#ffd28a;overflow-wrap:anywhere}.partialwrite span{color:#e8b9b9;font-size:10px}.muted,.empty,.truthnote,.scope small,.paths,.smallrow{color:#7b8ca3;font-size:10px;line-height:1.35}.empty{padding:28px 4px}.prow{display:flex;align-items:flex-start;justify-content:space-between;gap:8px;width:100%;min-height:64px;border:1px solid #22304a;border-radius:9px;background:#0d1622;color:#d7e1f0;padding:9px;text-align:left;font:inherit}.pmain{display:flex;min-width:0;flex-direction:column;gap:2px}.pname{color:#e6f2ff;font-weight:600}.pmain code,.pmain small{color:#7b8ca3;font-size:10px;overflow-wrap:anywhere}.pstats{display:flex;flex:0 0 auto;flex-direction:column;align-items:flex-end;gap:2px;color:#8fa3bd;font-size:9px}.needs{color:#f0b429}.health.ok{color:#83e0aa}.health.warn{color:#ffd28a}.health.bad{color:#ff9b9b}.card{border:1px solid #22304a;border-radius:10px;background:#0a101a;padding:9px}.sectitle{color:#9fc4ff;font-size:11px;font-weight:600}.sech{display:flex;align-items:center;justify-content:space-between;gap:8px}.meta{display:grid;grid-template-columns:auto 1fr;gap:5px 10px;margin-top:7px;font-size:11px}.meta span{color:#7b8ca3}.meta b,.meta code{min-width:0;color:#d7e1f0;font-weight:400;overflow-wrap:anywhere}.minortitle{color:#9aabc2;font-size:10px;font-weight:600;margin-top:8px}.question{border-bottom:1px solid #172033;padding:5px 0;color:#c9d7e8;font-size:11px}.healthsum{display:flex;align-items:center;gap:8px;margin:7px 0;color:#8fa3bd;font-size:11px}.pill{border:1px solid #22304a;border-radius:6px;padding:2px 6px;color:#8fa3bd;font-size:10px}.pill.ok,.okline{color:#83e0aa}.pill.warn{color:#ffd28a}.pill.bad{color:#ff9b9b}.finding{margin-top:7px;border-top:1px solid #172033;padding-top:7px}.finding>div{display:flex;flex-wrap:wrap;gap:6px;align-items:center}.finding code{color:#d7e1f0}.fpath{color:#7b8ca3;font-size:10px}.sev{border-radius:5px;padding:1px 5px;font-size:9px}.sev.high{background:#3a1519;color:#ff9b9b}.sev.medium{background:#3a2b12;color:#ffd28a}.sev.low{background:#172b45;color:#9fc4ff}.sev.info{background:#172033;color:#8fa3bd}.finding p{margin:4px 0;font-size:11px}.finding small{display:block;color:#7b8ca3;font-size:9px;line-height:1.35}.repair summary{min-height:44px;color:#9fc4ff}.repair pre{max-height:180px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;border-radius:7px;background:#070b10;padding:8px;font-size:10px}.confirm{display:flex;align-items:center;gap:9px;min-height:44px;margin-top:8px;border:1px solid #664422;border-radius:8px;background:#241b0d;padding:8px;color:#ffd28a;font-size:11px}.confirm input{width:20px;min-height:20px}.actions{display:flex;gap:7px;margin-top:8px}.actions button{flex:1}.actions button:disabled,.sech button:disabled{opacity:.45}.overlaps{margin:7px 0;padding:8px;border:1px solid #664422;border-radius:8px;background:#241b0d;color:#ffd28a;font-size:10px}.scopeform{display:flex;flex-direction:column;gap:7px;border-top:1px solid #172033;margin-top:8px;padding-top:7px}label{display:flex;flex-direction:column;gap:4px;color:#9aabc2;font-size:10px}input,select,textarea{box-sizing:border-box;width:100%;min-height:44px;border:1px solid #22304a;border-radius:8px;background:#0d1117;color:#d7e1f0;padding:9px;font:inherit}textarea{resize:vertical;line-height:1.35}.scope{margin-top:8px;border-top:1px solid #172033;padding-top:8px}.scope.inactive{opacity:.65}.scopehead{display:flex;align-items:center;justify-content:space-between;gap:8px}.sessionlink{min-height:44px;border:0;background:transparent;color:#9fc4ff;font:inherit;text-align:left;padding:0}.scopetask{color:#e6f2ff;font-size:11px;margin-top:3px}.scope p{margin:4px 0;font-size:11px}.rowactions{display:flex;flex-wrap:wrap;gap:4px;margin-top:6px}.rowactions button{min-height:44px;padding:4px 8px;font-size:10px}.sessrow{display:flex;align-items:center;gap:8px;width:100%;min-height:44px;border:0;border-bottom:1px solid #172033;background:transparent;color:#d7e1f0;padding:6px 0;text-align:left;font:inherit}.sessrow>span:nth-child(2){flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.sessrow small{color:#7b8ca3;font-size:9px}.dot{width:8px;height:8px;border-radius:50%;background:#5a3540;flex:0 0 auto}.dot.live{background:#3ddc84}.dot.needs{background:#f0b429}.splitgrid{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:8px}.smallrow{padding:3px 0;overflow-wrap:anywhere}
 </style>

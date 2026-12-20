@@ -25,11 +25,20 @@ func mergeManagedBlock(existing []byte, rel, desiredBlock string) (string, error
 	text := string(existing)
 	firstStart := strings.Index(text, startMarker)
 	if firstStart < 0 {
-		prefix := strings.TrimRight(text, "\n")
-		if prefix == "" {
+		if text == "" {
 			return desiredBlock, nil
 		}
-		return prefix + "\n\n" + desiredBlock, nil
+		// Byte-for-byte preservation: existing content is never trimmed or
+		// re-terminated. The append inserts only separator bytes — enough
+		// newlines to end the final existing line plus one blank line —
+		// before the opening marker.
+		sep := "\n\n"
+		if strings.HasSuffix(text, "\n\n") {
+			sep = ""
+		} else if strings.HasSuffix(text, "\n") {
+			sep = "\n"
+		}
+		return text + sep + desiredBlock, nil
 	}
 	if strings.Index(text[firstStart+len(startMarker):], startMarker) >= 0 {
 		return "", fmt.Errorf("multiple managed blocks for %s", rel)

@@ -71,6 +71,7 @@
 	let createdID = $state('');
 	let outcomeLines = $state<string[]>([]);
 	let writeResult = $state('');
+	let writePartial = $state<string[] | null>(null);
 	let planSeq = 0;
 
 	const selectedProfile = $derived(profileInfos.find((p) => p.profile === rigor));
@@ -94,6 +95,14 @@
 
 	function apiErr(e: unknown, fallback: string) {
 		return e instanceof ApiError ? e.message : fallback;
+	}
+	// §16 partial-write truth — never imply either success or clean rollback.
+	function partialWriteOf(e: unknown): string[] | null {
+		if (!(e instanceof ApiError)) return null;
+		const d = e.detail as { partial_written?: unknown } | undefined;
+		return Array.isArray(d?.partial_written) && d.partial_written.length > 0
+			? (d.partial_written as string[])
+			: null;
 	}
 	function lines(text: string): string[] {
 		return text.split(/\n+/).map((x) => x.trim()).filter(Boolean);
@@ -170,34 +179,16 @@
 		return list.includes(item) ? list.filter((x) => x !== item) : [...list, item];
 	}
 
+	// Copy-mode is a Project OS baseline path: the backend assembles the
+	// canonical embedded seed shape without requiring the prompt-builder
+	// feature. Nothing is pasted, typed, or sent — the text is inert.
 	async function prepareCopyPrompt(): Promise<boolean> {
 		copyPrompt = '';
 		copySource = '';
 		try {
-			const schema = await api.builderSchema();
-			const pack = schema.enabled ? schema.packs.find((p) => p.pack === 'project-os-bootstrap') : undefined;
-			const wanted = repoState === 'damaged' ? 'repair-project-os' : 'bootstrap-project-os';
-			const tmpl = pack?.templates.find((t) => t.key === wanted) ?? pack?.templates[0];
-			if (!pack || !tmpl) {
-				err = 'the backend prompt-builder Project OS pack is unavailable; use direct-write review or enable the prompt builder';
-				return false;
-			}
-			const meta = metadataBody();
-			const assembled = await api.assemblePrompt({
-				template_id: tmpl.id,
-				values: {
-					project_name: meta.name,
-					project_goal: meta.purpose ?? '',
-					rigor: meta.rigor ?? 'standard',
-					corpus_dir: meta.corpus_dir ?? '.project-os',
-					repo_state: meta.repo_state ?? 'uncertain',
-					evidence: (meta.evidence ?? []).join('\n'),
-					open_questions: (meta.open_questions ?? []).join('\n'),
-					handoff_notes: `Provider root: ${meta.root_path}`
-				}
-			});
+			const assembled = await api.projectCopyPrompt(metadataBody());
 			copyPrompt = assembled.text;
-			copySource = `${pack.pack}/${tmpl.key}`;
+			copySource = assembled.source;
 			return true;
 		} catch (e) {
 			err = apiErr(e, 'copy-mode prompt assembly failed');
@@ -212,6 +203,9 @@
 		try {
 			const r = await api.planProject({ ...metadataBody(), overrides });
 			if (seq !== planSeq) return false;
+			// A changed plan is different review evidence — the prior explicit
+			// confirmation never carries across a rebuild.
+			if (!r.plan || !plan || r.plan.plan_hash !== plan.plan_hash) reviewed = false;
 			plan = r.plan;
 			if (!plan) {
 				err = 'project planning is unavailable';
@@ -278,6 +272,7 @@
 		createdID = '';
 		outcomeLines = [];
 		writeResult = '';
+		writePartial = null;
 		try {
 			const created = await api.createProject({
 				...metadataBody(),
@@ -299,6 +294,7 @@
 			await refreshProjects();
 			oncreated(created.project.id);
 		} catch (e) {
+			writePartial = partialWriteOf(e);
 			err = apiErr(e, 'project setup failed');
 		} finally {
 			busy = false;
@@ -328,6 +324,13 @@
 		{#each stepNames as _, i}<span class:on={i <= step}></span>{/each}
 	</div>
 	{#if err}<div class="werr">{err}</div>{/if}
+	{#if writePartial}
+		<div class="werr" role="alert">
+			<b>partial write — not rolled back:</b> {writePartial.length} file{writePartial.length === 1 ? '' : 's'} were written and read-back verified before the failure:
+			{#each writePartial as path}<code class="pwpath">{path}</code>{/each}
+			Reconcile repository truth, then review a fresh plan from the project detail surface.
+		</div>
+	{/if}
 	{#if notice}<div class="wnote">{notice}</div>{/if}
 
 	{#if step === 0}
@@ -352,8 +355,11 @@
 					<span>directory</span><b>{inspection.is_dir ? 'yes' : 'no'}</b>
 					<span>creation required</span><b>{inspection.requires_create ? 'yes' : 'no'}</b>
 					<span>git present</span><b>{inspection.git ? 'yes' : 'no'}</b>
-					<span>secret-shaped files</span><b>{inspection.secret_file_count}</b>
+					<span>secret-shaped files</span><b>{inspection.enumeration_error ? 'unknown' : inspection.secret_file_count}</b>
 				</div>
+				{#if inspection.enumeration_error}
+					<div class="werr">root directory could not be fully enumerated ({inspection.enumeration_error}) — secret-file count and top-level truth are partial, not zero</div>
+				{/if}
 				{#if existingRegistration}
 					<div class="werr">this root is already registered as {existingRegistration.name}; continuing will conflict at creation</div>
 				{/if}
@@ -495,5 +501,5 @@
 </div>
 
 <style>
-	.wiz{display:flex;flex-direction:column;min-height:0;flex:1;color:#d7e1f0;font:13px ui-monospace,monospace}.whead{display:flex;align-items:flex-start;gap:8px;padding:2px 2px 8px}.wtitle{color:#e6f2ff;font-size:14px;font-weight:600}.wstep,.whint{color:#7b8ca3;font-size:10px;line-height:1.35}.wx{margin-left:auto;min-width:44px;min-height:44px;border:0;background:transparent;color:#4a5568}.wdots{display:grid;grid-template-columns:repeat(7,1fr);gap:4px;margin-bottom:10px}.wdots span{height:3px;border-radius:2px;background:#172033}.wdots span.on{background:#2b7fff}.werr{margin:6px 0;padding:8px;border:1px solid #664422;border-radius:8px;background:#241b0d;color:#ffd28a;font-size:11px}.wnote{color:#83e0aa;font-size:11px}.wsec{display:flex;flex-direction:column;gap:9px;padding-bottom:12px}.wlabel{color:#9fc4ff;font-size:11px;font-weight:600;margin-top:4px}label{display:flex;flex-direction:column;gap:4px;color:#9aabc2;font-size:11px}input,select,textarea{box-sizing:border-box;width:100%;min-height:44px;border:1px solid #22304a;border-radius:8px;background:#0d1117;color:#d7e1f0;padding:9px;font:inherit}textarea{resize:vertical;line-height:1.35}.modegrid,.twocol{display:grid;grid-template-columns:1fr 1fr;gap:7px}.modegrid button,.chips button,.secondary,.primary,.choice,.stackrow button{min-height:44px;border:1px solid #22304a;border-radius:8px;background:#0d1622;color:#c9d7e8;padding:8px 10px;font:inherit}.modegrid button.on,.chips button.on,.choice.on{border-color:#2b7fff;background:#102a4a;color:#e6f2ff}.facts{display:grid;grid-template-columns:auto 1fr;gap:5px 10px;font-size:11px}.facts span,.kvlist span{color:#7b8ca3}.facts code,.kvlist code,.summary code{color:#d7e1f0;overflow-wrap:anywhere}.kvlist{display:grid;grid-template-columns:1fr 1fr;gap:5px}.kvlist div{display:flex;justify-content:space-between;gap:8px;border-bottom:1px solid #172033;padding:4px 0}.evrow,.question,.resultrow{padding:6px 0;border-bottom:1px solid #172033}.evrow b{display:block;font-size:11px}.evrow span{color:#7b8ca3;font-size:10px}.chiplist{display:flex;flex-wrap:wrap;gap:5px}.chiplist span,.chiplist em{border:1px solid #22304a;border-radius:6px;padding:5px 8px;color:#9aabc2}.chips{display:flex;flex-wrap:wrap;gap:6px}.stackrow{display:grid;grid-template-columns:1fr 1.4fr 44px;gap:5px;align-items:center}.choice{display:flex;flex-direction:column;align-items:flex-start;gap:5px;text-align:left}.choice span{color:#7b8ca3;font-size:10px;line-height:1.35}.prompt{white-space:pre-wrap;overflow-wrap:anywhere;max-height:38vh;overflow:auto;margin:0;padding:10px;border:1px solid #22304a;border-radius:8px;background:#090d13;color:#e6f2ff;font-size:10px;line-height:1.4}.prompt.small{max-height:24vh}.check{display:flex;flex-direction:row;align-items:center;gap:9px;min-height:44px;color:#d7e1f0}.check input{width:20px;min-height:20px}.confirmcheck{border:1px solid #664422;border-radius:8px;background:#241b0d;padding:8px;color:#ffd28a}.summary{display:flex;flex-direction:column;gap:6px}.summary div{display:flex;justify-content:space-between;gap:10px;border-bottom:1px solid #172033;padding:5px 0}.summary span{color:#7b8ca3}.summary b{text-align:right}.resultrow.write{color:#83e0aa}.commitnote{padding:9px;border:1px solid #1f5b38;border-radius:8px;background:#0d2418;color:#83e0aa;line-height:1.4}.wnav{position:sticky;bottom:0;display:grid;grid-template-columns:1fr 1fr;gap:8px;padding:10px 0 2px;background:#0a0f16}.primary{background:#12395f;color:#e6f2ff}.primary:disabled,.secondary:disabled{opacity:.45}.wide{width:100%}
+	.wiz{display:flex;flex-direction:column;min-height:0;flex:1;color:#d7e1f0;font:13px ui-monospace,monospace}.whead{display:flex;align-items:flex-start;gap:8px;padding:2px 2px 8px}.wtitle{color:#e6f2ff;font-size:14px;font-weight:600}.wstep,.whint{color:#7b8ca3;font-size:10px;line-height:1.35}.wx{margin-left:auto;min-width:44px;min-height:44px;border:0;background:transparent;color:#4a5568}.wdots{display:grid;grid-template-columns:repeat(7,1fr);gap:4px;margin-bottom:10px}.wdots span{height:3px;border-radius:2px;background:#172033}.wdots span.on{background:#2b7fff}.werr{margin:6px 0;padding:8px;border:1px solid #664422;border-radius:8px;background:#241b0d;color:#ffd28a;font-size:11px}.wnote{color:#83e0aa;font-size:11px}.wsec{display:flex;flex-direction:column;gap:9px;padding-bottom:12px}.wlabel{color:#9fc4ff;font-size:11px;font-weight:600;margin-top:4px}label{display:flex;flex-direction:column;gap:4px;color:#9aabc2;font-size:11px}input,select,textarea{box-sizing:border-box;width:100%;min-height:44px;border:1px solid #22304a;border-radius:8px;background:#0d1117;color:#d7e1f0;padding:9px;font:inherit}textarea{resize:vertical;line-height:1.35}.modegrid,.twocol{display:grid;grid-template-columns:1fr 1fr;gap:7px}.modegrid button,.chips button,.secondary,.primary,.choice,.stackrow button{min-height:44px;border:1px solid #22304a;border-radius:8px;background:#0d1622;color:#c9d7e8;padding:8px 10px;font:inherit}.modegrid button.on,.chips button.on,.choice.on{border-color:#2b7fff;background:#102a4a;color:#e6f2ff}.facts{display:grid;grid-template-columns:auto 1fr;gap:5px 10px;font-size:11px}.facts span,.kvlist span{color:#7b8ca3}.facts code,.kvlist code,.summary code{color:#d7e1f0;overflow-wrap:anywhere}.kvlist{display:grid;grid-template-columns:1fr 1fr;gap:5px}.kvlist div{display:flex;justify-content:space-between;gap:8px;border-bottom:1px solid #172033;padding:4px 0}.evrow,.question,.resultrow{padding:6px 0;border-bottom:1px solid #172033}.evrow b{display:block;font-size:11px}.evrow span{color:#7b8ca3;font-size:10px}.chiplist{display:flex;flex-wrap:wrap;gap:5px}.chiplist span,.chiplist em{border:1px solid #22304a;border-radius:6px;padding:5px 8px;color:#9aabc2}.chips{display:flex;flex-wrap:wrap;gap:6px}.stackrow{display:grid;grid-template-columns:1fr 1.4fr 44px;gap:5px;align-items:center}.choice{display:flex;flex-direction:column;align-items:flex-start;gap:5px;text-align:left}.choice span{color:#7b8ca3;font-size:10px;line-height:1.35}.pwpath{display:block;color:#ffd28a;overflow-wrap:anywhere;margin-top:2px}.prompt{white-space:pre-wrap;overflow-wrap:anywhere;max-height:38vh;overflow:auto;margin:0;padding:10px;border:1px solid #22304a;border-radius:8px;background:#090d13;color:#e6f2ff;font-size:10px;line-height:1.4}.prompt.small{max-height:24vh}.check{display:flex;flex-direction:row;align-items:center;gap:9px;min-height:44px;color:#d7e1f0}.check input{width:20px;min-height:20px}.confirmcheck{border:1px solid #664422;border-radius:8px;background:#241b0d;padding:8px;color:#ffd28a}.summary{display:flex;flex-direction:column;gap:6px}.summary div{display:flex;justify-content:space-between;gap:10px;border-bottom:1px solid #172033;padding:5px 0}.summary span{color:#7b8ca3}.summary b{text-align:right}.resultrow.write{color:#83e0aa}.commitnote{padding:9px;border:1px solid #1f5b38;border-radius:8px;background:#0d2418;color:#83e0aa;line-height:1.4}.wnav{position:sticky;bottom:0;display:grid;grid-template-columns:1fr 1fr;gap:8px;padding:10px 0 2px;background:#0a0f16}.primary{background:#12395f;color:#e6f2ff}.primary:disabled,.secondary:disabled{opacity:.45}.wide{width:100%}
 </style>

@@ -180,30 +180,40 @@ func (s *Server) requireFiles(w http.ResponseWriter) bool {
 
 // providerError maps the closed sentinel vocabulary onto the registered
 // API error codes exactly — never a sentence-shaped leak.
-func providerError(w http.ResponseWriter, err error) bool {
+// classifyProviderError maps provider failures onto the catalog's fixed
+// response shapes — never the provider's own string, which can carry host
+// paths, endpoint topology, or network detail across the response boundary.
+func classifyProviderError(err error) (status int, code, msg string, ok bool) {
 	switch {
 	case errors.Is(err, errInstanceUnknown):
-		writeErr(w, http.StatusNotFound, "not_found", "unknown file instance")
+		return http.StatusNotFound, "not_found", "unknown file instance", true
 	case errors.Is(err, files.ErrNotExist):
-		writeErr(w, http.StatusNotFound, "file_not_found", "path does not exist in the provider")
+		return http.StatusNotFound, "file_not_found", "path does not exist in the provider", true
 	case errors.Is(err, files.ErrExist):
-		writeErr(w, http.StatusConflict, "file_exists", "target exists")
+		return http.StatusConflict, "file_exists", "target exists", true
 	case errors.Is(err, files.ErrNotEmpty):
-		writeErr(w, http.StatusConflict, "file_not_empty", "directory is not empty")
+		return http.StatusConflict, "file_not_empty", "directory is not empty", true
 	case errors.Is(err, files.ErrEscapesRoot):
-		writeErr(w, http.StatusForbidden, "path_escapes_root", "path escapes the declared root")
+		return http.StatusForbidden, "path_escapes_root", "path escapes the declared root", true
 	case errors.Is(err, files.ErrTooLarge):
-		writeErr(w, http.StatusRequestEntityTooLarge, "file_too_large", "payload exceeds the catalogued cap")
+		return http.StatusRequestEntityTooLarge, "file_too_large", "payload exceeds the catalogued cap", true
 	case errors.Is(err, files.ErrUnsupported):
-		writeErr(w, http.StatusConflict, "provider_unsupported_op", "operation unsupported by provider")
+		return http.StatusConflict, "provider_unsupported_op", "operation unsupported by provider", true
 	case errors.Is(err, files.ErrPermission):
-		writeErr(w, http.StatusForbidden, "file_permission_denied", "the backing account refused the operation")
+		return http.StatusForbidden, "file_permission_denied", "the backing account refused the operation", true
 	case errors.Is(err, files.ErrTransferConflict):
 		slog.Warn("transfer conflict", "err", err)
-		writeErr(w, http.StatusConflict, "transfer_conflict", "the transfer's state or cursor does not admit this operation")
-	default:
+		return http.StatusConflict, "transfer_conflict", "the transfer's state or cursor does not admit this operation", true
+	}
+	return 0, "", "", false
+}
+
+func providerError(w http.ResponseWriter, err error) bool {
+	status, code, msg, ok := classifyProviderError(err)
+	if !ok {
 		return false
 	}
+	writeErr(w, status, code, msg)
 	return true
 }
 

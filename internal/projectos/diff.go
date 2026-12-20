@@ -9,6 +9,11 @@ import (
 // minimal Myers diff; it is exact display evidence. The hunk spans the first
 // through last changed line plus context, so separated edits remain inside
 // one truthful hunk rather than being silently reordered.
+//
+// Lines compare with their terminators: a change limited to the final
+// newline is a real byte change and renders the conventional
+// "\ No newline at end of file" marker instead of an empty or context-only
+// hunk that would hide the change from the reviewing operator.
 func UnifiedDiff(rel string, before, after []byte) string {
 	if string(before) == string(after) {
 		return ""
@@ -35,27 +40,47 @@ func UnifiedDiff(rel string, before, after []byte) string {
 	var out strings.Builder
 	fmt.Fprintf(&out, "--- a/%s\n+++ b/%s\n@@ -%d,%d +%d,%d @@\n", rel, rel, aStart+1, aCount, bStart+1, bCount)
 	for i := aStart; i < prefix && i < len(a); i++ {
-		fmt.Fprintf(&out, " %s\n", a[i])
+		emitDiffLine(&out, ' ', a[i])
 	}
 	for i := prefix; i < aEnd && i < len(a); i++ {
-		fmt.Fprintf(&out, "-%s\n", a[i])
+		emitDiffLine(&out, '-', a[i])
 	}
 	for i := prefix; i < bEnd && i < len(b); i++ {
-		fmt.Fprintf(&out, "+%s\n", b[i])
+		emitDiffLine(&out, '+', b[i])
 	}
 	for i := aEnd; i < aStop && i < len(a); i++ {
-		fmt.Fprintf(&out, " %s\n", a[i])
+		emitDiffLine(&out, ' ', a[i])
 	}
 	return out.String()
 }
 
+func emitDiffLine(out *strings.Builder, prefix byte, line string) {
+	out.WriteByte(prefix)
+	if strings.HasSuffix(line, "\n") {
+		out.WriteString(line)
+		return
+	}
+	out.WriteString(line)
+	out.WriteString("\n\\ No newline at end of file\n")
+}
+
+// splitLines splits after every newline so each element keeps its own
+// terminator; a final unterminated line compares unequal to the same text
+// with a trailing newline, which is exactly the byte truth being reviewed.
 func splitLines(s string) []string {
 	if s == "" {
 		return nil
 	}
-	parts := strings.Split(s, "\n")
-	if len(parts) > 0 && parts[len(parts)-1] == "" {
-		parts = parts[:len(parts)-1]
+	lines := []string{}
+	start := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\n' {
+			lines = append(lines, s[start:i+1])
+			start = i + 1
+		}
 	}
-	return parts
+	if start < len(s) {
+		lines = append(lines, s[start:])
+	}
+	return lines
 }

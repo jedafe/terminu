@@ -96,7 +96,11 @@ func Inspect(ctx context.Context, prov files.StorageProvider, rootPath string, e
 		return out
 	}
 	entries, listErr := prov.List(ctx, rootPath)
-	if listErr == nil {
+	if listErr != nil {
+		// Presence probes below still answer individually, but the secret
+		// count and top-level truth are partial — never implied-zero.
+		out.EnumerationError = inspectErrorText(listErr)
+	} else {
 		for _, ent := range entries {
 			if SecretShaped(ent.Name) && ent.Kind == files.KindFile {
 				out.SecretFileCount++

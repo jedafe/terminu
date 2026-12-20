@@ -49,10 +49,13 @@ func Scan(ctx context.Context, prov files.StorageProvider, rootPath string, raw 
 	}
 	st := &scanState{
 		prov: prov, root: rootPath, limits: limits,
-		artifacts: map[string]scanArtifact{},
+		artifacts:  map[string]scanArtifact{},
+		unlisted:   map[string]bool{},
+		unreadable: map[string]bool{},
 	}
 	st.walk(ctx, "")
 	res := ScanResult{FileCount: st.files, ByteCount: st.bytes, Capped: st.capped, Findings: []Finding{}}
+	emitUnreadableFindings(st, &res)
 	if st.capped {
 		res.Findings = append(res.Findings, Finding{
 			Code: "scan_budget_exceeded", Severity: "info", Path: "",
@@ -81,6 +84,11 @@ type scanState struct {
 	files     int64
 	bytes     int64
 	capped    bool
+	// unlisted records relative directories ("" is the root) whose listing
+	// failed; unreadable records files whose bytes could not be read. Both
+	// make dependent truth unknown — never positive absence.
+	unlisted   map[string]bool
+	unreadable map[string]bool
 }
 
 func (s *scanState) consumeEntry() bool {
@@ -102,6 +110,7 @@ func (s *scanState) walk(ctx context.Context, relDir string) {
 	fullDir := joinInstance(s.root, relDir)
 	entries, err := s.prov.List(ctx, fullDir)
 	if err != nil {
+		s.unlisted[relDir] = true
 		return
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Name < entries[j].Name })
@@ -138,7 +147,11 @@ func (s *scanState) walk(ctx context.Context, relDir string) {
 			return
 		}
 		body, truncated, err := readLimited(ctx, s.prov, joinInstance(s.root, rel), allow)
-		if err != nil || truncated || !utf8.Valid(body) {
+		if err != nil {
+			s.unreadable[rel] = true
+			continue
+		}
+		if truncated || !utf8.Valid(body) {
 			continue
 		}
 		s.bytes += int64(len(body))
@@ -160,11 +173,65 @@ func artifact(st *scanState, rel string) (scanArtifact, bool) {
 	return a, ok
 }
 
+// enumerationKnown reports whether the absence of rel is positively known:
+// every ancestor directory up to the project root must have been listed
+// successfully. An unlisted ancestor makes absence unknown, never negative
+// truth.
+func enumerationKnown(st *scanState, rel string) bool {
+	if st.unlisted[""] {
+		return false
+	}
+	dir := path.Dir(rel)
+	for dir != "." && dir != "" && dir != "/" {
+		if st.unlisted[dir] {
+			return false
+		}
+		dir = path.Dir(dir)
+	}
+	return true
+}
+
+func emitUnreadableFindings(st *scanState, res *ScanResult) {
+	dirs := make([]string, 0, len(st.unlisted))
+	for rel := range st.unlisted {
+		dirs = append(dirs, rel)
+	}
+	sort.Strings(dirs)
+	for _, rel := range dirs {
+		shown := rel
+		if shown == "" {
+			shown = "(project root)"
+		}
+		res.Findings = append(res.Findings, Finding{
+			Code: "scan_unreadable", Severity: "high", Path: rel,
+			Message:  "directory could not be listed; scan truth inside it is unknown rather than absent",
+			Evidence: "the confined provider failed to enumerate " + shown,
+			Repair:   "fix backing permissions or ownership so the scan can enumerate truth; absence findings inside this tree are suppressed as unknown",
+		})
+	}
+	filesOut := make([]string, 0, len(st.unreadable))
+	for rel := range st.unreadable {
+		filesOut = append(filesOut, rel)
+	}
+	sort.Strings(filesOut)
+	for _, rel := range filesOut {
+		res.Findings = append(res.Findings, Finding{
+			Code: "scan_unreadable", Severity: "medium", Path: rel,
+			Message:  "text artifact could not be read; content checks against it are unknown",
+			Evidence: "the confined provider failed to read the file bytes",
+			Repair:   "fix backing permissions or replace the unreadable file; do not treat its contents as verified",
+		})
+	}
+}
+
 func checkCorpusShape(in Input, st *scanState, res *ScanResult) {
 	if st.capped {
 		return
 	}
 	if a, ok := artifact(st, in.CorpusDir); !ok || a.kind != files.KindDir {
+		if !ok && !enumerationKnown(st, in.CorpusDir) {
+			return
+		}
 		res.Findings = append(res.Findings, Finding{
 			Code: "corpus_dir_missing", Severity: "high", Path: in.CorpusDir,
 			Message:  "declared corpus directory is absent",
@@ -177,6 +244,9 @@ func checkCorpusShape(in Input, st *scanState, res *ScanResult) {
 	}
 	master := in.CorpusDir + "/PROJECT-OS.md"
 	if _, ok := artifact(st, master); !ok {
+		if !enumerationKnown(st, master) {
+			return
+		}
 		res.Findings = append(res.Findings, Finding{
 			Code: "master_index_missing", Severity: "high", Path: master,
 			Message:  "standard/deep corpus master index is absent",
@@ -189,7 +259,7 @@ func checkCorpusShape(in Input, st *scanState, res *ScanResult) {
 func checkEntrypoint(st *scanState, res *ScanResult) {
 	a, ok := artifact(st, "AGENTS.md")
 	if !ok || a.kind != files.KindFile {
-		if !st.capped {
+		if !st.capped && (ok || enumerationKnown(st, "AGENTS.md")) {
 			res.Findings = append(res.Findings, Finding{
 				Code: "entrypoint_missing", Severity: "high", Path: "AGENTS.md",
 				Message:  "root AGENTS.md entrypoint is absent",
@@ -197,6 +267,9 @@ func checkEntrypoint(st *scanState, res *ScanResult) {
 				Repair:   "create a small always-on agent entrypoint that points into the corpus",
 			})
 		}
+		return
+	}
+	if st.unreadable["AGENTS.md"] {
 		return
 	}
 	if a.content == "" {
@@ -247,6 +320,9 @@ func checkMarkdownAndRefs(in Input, st *scanState, res *ScanResult) {
 					continue
 				}
 				if _, ok := st.artifacts[target]; !ok {
+					if !enumerationKnown(st, target) {
+						continue
+					}
 					res.Findings = append(res.Findings, Finding{
 						Code: "broken_master_link", Severity: "high", Path: rel,
 						Message:  "relative master-index link does not resolve",
@@ -257,22 +333,20 @@ func checkMarkdownAndRefs(in Input, st *scanState, res *ScanResult) {
 			}
 		}
 		for _, m := range refRe.FindAllStringSubmatch(a.content, -1) {
-			ref := strings.Trim(strings.TrimSpace(m[1]), ".,;'\"")
+			ref := strings.TrimRight(strings.TrimSpace(m[1]), ".,;'\"")
 			if ignorableLink(ref) || !strings.Contains(ref, "/") {
 				continue
 			}
-			target := resolveProjectLink(rel, ref)
-			if target == "" || (!strings.HasPrefix(target, in.CorpusDir+"/") && target != in.CorpusDir && !strings.HasPrefix(target, ".") && !strings.Contains(target, "/")) {
+			targets := resolveRefCandidates(in, st, ref)
+			if len(targets) == 0 {
 				continue
 			}
-			if _, ok := st.artifacts[target]; !ok {
-				res.Findings = append(res.Findings, Finding{
-					Code: "broken_reference", Severity: "medium", Path: rel,
-					Message:  "Ref: project path does not resolve",
-					Evidence: ref + " resolves to missing project path " + target,
-					Repair:   "correct the reference or create the referenced corpus file",
-				})
-			}
+			res.Findings = append(res.Findings, Finding{
+				Code: "broken_reference", Severity: "medium", Path: rel,
+				Message:  "Ref: project path does not resolve",
+				Evidence: ref + " resolves to missing project path " + strings.Join(targets, " or "),
+				Repair:   "correct the reference or create the referenced corpus file",
+			})
 		}
 	}
 }
@@ -287,16 +361,51 @@ func resolveProjectLink(fromRel, link string) string {
 	if link == "" {
 		return ""
 	}
-	var target string
+	// Absolute URIs are outside the relative-file checking contract: a
+	// leading slash is not a project-relative spelling and is never
+	// rewritten into one.
 	if strings.HasPrefix(link, "/") {
-		target = path.Clean(strings.TrimPrefix(link, "/"))
-	} else {
-		target = path.Clean(path.Join(path.Dir(fromRel), link))
+		return ""
 	}
+	target := path.Clean(path.Join(path.Dir(fromRel), link))
 	if target == "." || strings.HasPrefix(target, "../") || target == ".." {
 		return ""
 	}
 	return target
+}
+
+// resolveRefCandidates implements the §16 Ref: contract: spellings already
+// rooted at the corpus directory check as written; other slash-containing
+// spellings check project-relative first and corpus-relative second. It
+// returns the missing candidate spellings only when every candidate is
+// positively known-absent — an existing candidate resolves the reference,
+// and an unlisted parent chain makes resolution unknown rather than broken.
+func resolveRefCandidates(in Input, st *scanState, ref string) []string {
+	clean := path.Clean(strings.ReplaceAll(ref, "\\", "/"))
+	if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") || strings.HasPrefix(clean, "/") {
+		return nil
+	}
+	var candidates []string
+	if clean == in.CorpusDir || strings.HasPrefix(clean, in.CorpusDir+"/") {
+		candidates = []string{clean}
+	} else {
+		candidates = []string{clean, in.CorpusDir + "/" + clean}
+	}
+	absent := []string{}
+	unknown := false
+	for _, c := range candidates {
+		if _, ok := st.artifacts[c]; ok {
+			return nil // resolves — no finding
+		}
+		if !enumerationKnown(st, c) {
+			unknown = true
+		}
+		absent = append(absent, c)
+	}
+	if unknown {
+		return nil
+	}
+	return absent
 }
 
 func checkCatalogDuplicates(in Input, st *scanState, res *ScanResult) {
@@ -353,6 +462,9 @@ func checkBridges(in Input, st *scanState, res *ScanResult) {
 		}
 		a, ok := artifact(st, rel)
 		if !ok || a.kind != files.KindFile {
+			if !ok && !enumerationKnown(st, rel) {
+				continue
+			}
 			res.Findings = append(res.Findings, Finding{
 				Code: "bridge_drift", Severity: "medium", Path: rel,
 				Message:  "selected compatibility bridge is missing",
@@ -361,7 +473,12 @@ func checkBridges(in Input, st *scanState, res *ScanResult) {
 			})
 			continue
 		}
-		if a.content != "" && !strings.Contains(a.content, "AGENTS.md") {
+		if st.unreadable[rel] {
+			continue
+		}
+		// An empty bridge is readable truth: it cannot point at canonical
+		// input, so it is drift exactly like a content-diverged one.
+		if !strings.Contains(a.content, "AGENTS.md") {
 			res.Findings = append(res.Findings, Finding{
 				Code: "bridge_drift", Severity: "medium", Path: rel,
 				Message:  "compatibility bridge no longer points at canonical agent instructions",
@@ -380,6 +497,9 @@ func checkCurrentPhase(in Input, st *scanState, res *ScanResult) {
 	roadPath := in.CorpusDir + "/ROADMAP.md"
 	cur, ok := artifact(st, curPath)
 	if !ok || cur.kind != files.KindFile {
+		if !ok && !enumerationKnown(st, curPath) {
+			return
+		}
 		res.Findings = append(res.Findings, Finding{
 			Code: "current_phase_missing", Severity: "medium", Path: curPath,
 			Message:  "live current-phase tracker is absent",

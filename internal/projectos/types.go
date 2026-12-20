@@ -227,19 +227,20 @@ type EvidenceFact struct {
 }
 
 type Inspection struct {
-	Valid           bool              `json:"valid"`
-	Error           string            `json:"error,omitempty"`
-	Path            string            `json:"path"`
-	RootKey         string            `json:"root_key,omitempty"`
-	Exists          bool              `json:"exists"`
-	IsDir           bool              `json:"is_dir"`
-	RequiresCreate  bool              `json:"requires_create"`
-	Git             bool              `json:"git"`
-	Existing        map[string]string `json:"existing"`
-	StackEvidence   []EvidenceFact    `json:"stack_evidence"`
-	Agents          []string          `json:"agents"`
-	SecretFileCount int               `json:"secret_file_count"`
-	OpenQuestions   []string          `json:"open_questions"`
+	Valid            bool              `json:"valid"`
+	Error            string            `json:"error,omitempty"`
+	EnumerationError string            `json:"enumeration_error,omitempty"`
+	Path             string            `json:"path"`
+	RootKey          string            `json:"root_key,omitempty"`
+	Exists           bool              `json:"exists"`
+	IsDir            bool              `json:"is_dir"`
+	RequiresCreate   bool              `json:"requires_create"`
+	Git              bool              `json:"git"`
+	Existing         map[string]string `json:"existing"`
+	StackEvidence    []EvidenceFact    `json:"stack_evidence"`
+	Agents           []string          `json:"agents"`
+	SecretFileCount  int               `json:"secret_file_count"`
+	OpenQuestions    []string          `json:"open_questions"`
 }
 
 type Finding struct {

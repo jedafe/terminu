@@ -32,9 +32,18 @@ DELETE FROM projects WHERE id = ?;
 -- name: CountProjectSessions :one
 SELECT COUNT(*) FROM sessions WHERE project_id = ?;
 
+-- Needs-you follows the shell rule documented in sections/16: low-confidence
+-- waits never count. The latest state-log row for a session currently waiting
+-- is the detection write that opened the episode, so its confidence is the
+-- episode confidence; absent log truth counts, matching the shell.
 -- name: CountProjectNeedsYou :one
-SELECT COUNT(*) FROM sessions
-WHERE project_id = ? AND state = 'waiting-for-input';
+SELECT COUNT(*) FROM sessions s
+WHERE s.project_id = ? AND s.state = 'waiting-for-input'
+AND COALESCE((
+    SELECT l.confidence FROM session_state_log l
+    WHERE l.session_id = s.id
+    ORDER BY l.id DESC LIMIT 1
+), 'high') != 'low';
 
 -- name: CountProjectActiveScopes :one
 SELECT COUNT(*) FROM project_scopes WHERE project_id = ? AND status = 'active';
@@ -112,7 +121,7 @@ ORDER BY started_at DESC, id DESC LIMIT 1;
 -- name: ListProjectHealthRunIDs :many
 SELECT id FROM project_health_runs
 WHERE project_id = ?
-ORDER BY started_at DESC, id DESC;
+ORDER BY started_at DESC, rowid DESC;
 
 -- name: DeleteProjectHealthRun :execrows
 DELETE FROM project_health_runs WHERE id = ? AND project_id = ?;

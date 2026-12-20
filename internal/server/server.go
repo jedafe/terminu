@@ -437,6 +437,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/projects/profiles", s.requireAuth(s.listProjectProfiles))
 	s.mux.HandleFunc("POST /api/projects/inspect", s.requireAuth(s.inspectProject))
 	s.mux.HandleFunc("POST /api/projects/plan", s.requireAuth(s.planProject))
+	s.mux.HandleFunc("POST /api/projects/copy-prompt", s.requireAuth(s.projectCopyPrompt))
 	s.mux.HandleFunc("GET /api/projects/{id}", s.requireAuth(s.projectDetail))
 	s.mux.HandleFunc("PATCH /api/projects/{id}", s.requireAuth(s.patchProject))
 	s.mux.HandleFunc("DELETE /api/projects/{id}", s.requireAuth(s.deleteProject))

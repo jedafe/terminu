@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	pathpkg "path"
 	"reflect"
@@ -761,10 +762,13 @@ func (s *Server) projectDetail(w http.ResponseWriter, r *http.Request) {
 	}
 	nullID := sql.NullString{String: row.ID, Valid: true}
 	sessionsOut := []projectSessionOut{}
-	if rows, err := s.q.ListSessionsByProject(r.Context(), nullID); err == nil {
-		for _, sr := range rows {
-			sessionsOut = append(sessionsOut, projectSessionOut{ID: sr.ID, Name: sr.Name, State: sr.State, Tool: sr.Tool, Cwd: sr.Cwd, CreatedAt: sr.CreatedAt})
-		}
+	sessionRows, err := s.q.ListSessionsByProject(r.Context(), nullID)
+	if err != nil {
+		s.internalErr(w, err)
+		return
+	}
+	for _, sr := range sessionRows {
+		sessionsOut = append(sessionsOut, projectSessionOut{ID: sr.ID, Name: sr.Name, State: sr.State, Tool: sr.Tool, Cwd: sr.Cwd, CreatedAt: sr.CreatedAt})
 	}
 	workspaceRows, err := s.q.ListWorkspacesByProject(r.Context(), nullID)
 	if err != nil {
@@ -1111,18 +1115,25 @@ func (s *Server) writeProjectCorpus(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusForbidden, "action_restricted", "role may not write project corpus files")
 			return
 		}
+		// §16: failure after one or more verified writes always carries the
+		// partial truth — regardless of which failure class ended the apply —
+		// because the operator must reconcile repository state, never assume
+		// either success or clean rollback.
+		detail := partialWriteDetail(execErr)
 		if errors.Is(execErr, projectos.ErrPlanStale) {
-			writeErrDetail(w, http.StatusConflict, "project_plan_stale", "base bytes changed during application; partial write truth is in detail and a fresh plan is required", partialWriteDetail(execErr))
+			writeErrDetail(w, http.StatusConflict, "project_plan_stale", "base bytes changed during application; partial write truth is in detail and a fresh plan is required", detail)
 			return
 		}
 		if errors.Is(execErr, projectos.ErrWriteForbidden) {
-			writeErr(w, http.StatusForbidden, "project_write_forbidden", execErr.Error())
+			writeErrDetail(w, http.StatusForbidden, "project_write_forbidden", execErr.Error(), detail)
 			return
 		}
-		if providerError(w, execErr) {
+		if status, code, msg, ok := classifyProviderError(execErr); ok {
+			writeErrDetail(w, status, code, msg, detail)
 			return
 		}
-		s.internalErr(w, execErr)
+		slog.Error("corpus write failed", "err", execErr)
+		writeErrDetail(w, http.StatusInternalServerError, "internal", "internal error", detail)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "result": result, "plan_hash": plan.PlanHash})
@@ -1233,16 +1244,16 @@ func (s *Server) scanProject(w http.ResponseWriter, r *http.Request) {
 		s.internalErr(w, err)
 		return
 	}
-	ids, err := s.q.ListProjectHealthRunIDs(r.Context(), row.ID)
-	if err != nil {
-		s.internalErr(w, err)
-		return
-	}
-	if len(ids) > 20 {
+	// Retention pruning is housekeeping, never scan truth: the run above
+	// really happened and must stay visible even when a prune delete fails.
+	// A failed prune self-heals on the next scan rather than erasing the
+	// operator's scan result behind a 500.
+	if ids, err := s.q.ListProjectHealthRunIDs(r.Context(), row.ID); err != nil {
+		slog.Warn("project health retention listing failed", "project", row.ID, "error", err)
+	} else if len(ids) > 20 {
 		for _, stale := range ids[20:] {
 			if _, err := s.q.DeleteProjectHealthRun(r.Context(), gen.DeleteProjectHealthRunParams{ID: stale, ProjectID: row.ID}); err != nil {
-				s.internalErr(w, err)
-				return
+				slog.Warn("project health retention prune failed", "project", row.ID, "run", stale, "error", err)
 			}
 		}
 	}
