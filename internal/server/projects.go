@@ -261,7 +261,7 @@ func projectOverlapWarnings(rows []gen.ProjectScope) []overlapOut {
 			if a.row.SessionID == b.row.SessionID {
 				continue
 			}
-			if a.path == b.path || strings.HasPrefix(a.path, b.path+"/") || strings.HasPrefix(b.path, a.path+"/") {
+			if projectos.PathsOverlap(a.path, b.path) {
 				out = append(out, overlapOut{
 					ScopeA: a.row.ID, ScopeB: b.row.ID, SessionA: a.row.SessionID,
 					SessionB: b.row.SessionID, PathA: a.path, PathB: b.path,

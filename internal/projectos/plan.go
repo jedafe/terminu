@@ -108,6 +108,9 @@ func renderTargets(in Input, doc ProfileDoc) (map[string]writeTarget, error) {
 			return nil, fmt.Errorf("%w: rendered invalid path %q", ErrInvalidPlan, rel)
 		}
 		body := renderTemplate(f.Content, in, "")
+		if err := checkReservedMarkers(body); err != nil {
+			return nil, fmt.Errorf("%w: %s content: %v", ErrInvalidPlan, rel, err)
+		}
 		out[rel] = writeTarget{rel: rel, content: managedBlock(rel, body), merge: f.Merge}
 	}
 	selected := map[string]bool{}
@@ -123,9 +126,23 @@ func renderTargets(in Input, doc ProfileDoc) (map[string]writeTarget, error) {
 			return nil, fmt.Errorf("%w: rendered invalid bridge path %q", ErrInvalidPlan, rel)
 		}
 		body := renderTemplate(b.Content, in, rel)
+		if err := checkReservedMarkers(body); err != nil {
+			return nil, fmt.Errorf("%w: %s content: %v", ErrInvalidPlan, rel, err)
+		}
 		out[rel] = writeTarget{rel: rel, content: managedBlock(rel, body), merge: b.Merge, bridge: true}
 	}
 	return out, nil
+}
+
+// checkReservedMarkers enforces the §16 reserved-marker rule: rendered
+// content must never embed the managed-block markers — including when they
+// arrive through operator metadata — because an embedded end marker freezes
+// the managed region across every later merge.
+func checkReservedMarkers(body string) error {
+	if strings.Contains(body, "<!-- project-os:managed") || strings.Contains(body, managedEnd) {
+		return fmt.Errorf("content contains reserved managed-block marker bytes")
+	}
+	return nil
 }
 
 func planOne(ctx context.Context, prov files.StorageProvider, rootPath, rel, desired, mode string, maxBytes int64) (Operation, string, error) {

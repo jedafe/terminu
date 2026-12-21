@@ -650,7 +650,7 @@ func checkScopeOverlap(scopes []ScopeDeclaration, res *ScanResult) {
 	for i := 0; i < len(active); i++ {
 		for j := i + 1; j < len(active); j++ {
 			a, b := active[i], active[j]
-			if a.scope.SessionID == b.scope.SessionID || !pathsOverlap(a.path, b.path) {
+			if a.scope.SessionID == b.scope.SessionID || !PathsOverlap(a.path, b.path) {
 				continue
 			}
 			key := a.scope.ID + ":" + b.scope.ID + ":" + a.path + ":" + b.path
@@ -695,7 +695,10 @@ func normalizeScopePath(p string) string {
 	return strings.TrimSuffix(p, "/")
 }
 
-func pathsOverlap(a, b string) bool {
+// PathsOverlap is the single canonical overlap predicate — slash-boundary
+// prefix or equality. The scanner's findings and the server's registry
+// warnings share it so the two surfaces can never diverge.
+func PathsOverlap(a, b string) bool {
 	return a == b || strings.HasPrefix(a, b+"/") || strings.HasPrefix(b, a+"/")
 }
 

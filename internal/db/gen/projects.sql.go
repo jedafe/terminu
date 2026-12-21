@@ -306,7 +306,7 @@ func (q *Queries) DeleteProjectScope(ctx context.Context, arg DeleteProjectScope
 const getLatestProjectHealthRun = `-- name: GetLatestProjectHealthRun :one
 SELECT id, project_id, trigger_kind, state, file_count, byte_count, capped, findings_json, repair_prompt, error, started_at, finished_at FROM project_health_runs
 WHERE project_id = ?
-ORDER BY started_at DESC, id DESC LIMIT 1
+ORDER BY started_at DESC, rowid DESC LIMIT 1
 `
 
 func (q *Queries) GetLatestProjectHealthRun(ctx context.Context, projectID string) (ProjectHealthRun, error) {

@@ -116,7 +116,7 @@ RETURNING *;
 -- name: GetLatestProjectHealthRun :one
 SELECT * FROM project_health_runs
 WHERE project_id = ?
-ORDER BY started_at DESC, id DESC LIMIT 1;
+ORDER BY started_at DESC, rowid DESC LIMIT 1;
 
 -- name: ListProjectHealthRunIDs :many
 SELECT id FROM project_health_runs

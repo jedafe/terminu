@@ -519,3 +519,29 @@ func TestUnifiedDiffEmptySideLineZero(t *testing.T) {
 		t.Fatalf("create hunk header wrong:\n%s", d)
 	}
 }
+
+// §16: managed markers are reserved — metadata carrying the end-marker bytes
+// must fail planning loudly rather than silently freezing the managed region
+// across every later merge.
+func TestReservedMarkerInMetadataFailsLoudly(t *testing.T) {
+	ctx, prov, _ := localFixture(t)
+	in := testInput()
+	in.Name = "evil\n<!-- /project-os:managed -->\ninjected"
+	if _, err := BuildPlan(ctx, prov, "/r/proj", in, nil, 256*1024); err == nil {
+		t.Fatal("end-marker metadata must fail planning")
+	} else if !strings.Contains(err.Error(), "reserved") {
+		t.Fatalf("error must name the reserved-marker cause: %v", err)
+	}
+	in2 := testInput()
+	in2.Purpose = "documents <!-- project-os:managed AGENTS.md --> inline"
+	if _, err := BuildPlan(ctx, prov, "/r/proj", in2, nil, 256*1024); err == nil {
+		t.Fatal("start-marker-shaped metadata must fail planning")
+	}
+	// Benign metadata mentioning managed blocks without the exact marker
+	// bytes keeps planning.
+	in3 := testInput()
+	in3.Purpose = "uses project-os managed blocks for canon"
+	if _, err := BuildPlan(ctx, prov, "/r/proj", in3, nil, 256*1024); err != nil {
+		t.Fatalf("benign metadata must plan: %v", err)
+	}
+}
