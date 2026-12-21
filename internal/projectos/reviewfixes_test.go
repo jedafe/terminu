@@ -3,6 +3,7 @@ package projectos
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -774,4 +775,305 @@ func TestCorpusDirRejectsVCSControlDirs(t *testing.T) {
 			t.Fatalf("invalid corpus_dir %q accepted", bad)
 		}
 	}
+}
+
+// TestTruncatedListingNeverFabricatesAbsenceTruth — a directory whose
+// listing hits the provider enumeration soft cap is INCOMPLETELY
+// enumerated: entries beyond the cap were never observed, so absence
+// inside it is unknowable exactly as if the listing had failed. Before
+// the fix the scan consumed the truncated page as if complete, and with
+// an operator-raised scan budget (no capped-scan suppression to hide
+// behind) reported fabricated *_missing findings for files that exist in
+// the invisible tail. The honest shape: suppression plus a loud
+// scan_listing_truncated finding naming the degraded directory.
+func TestTruncatedListingNeverFabricatesAbsenceTruth(t *testing.T) {
+	ctx, prov, proj := localFixture(t)
+	corpus := filepath.Join(proj, ".project-os")
+	if err := os.MkdirAll(corpus, 0755); err != nil {
+		t.Fatal(err)
+	}
+	// PROJECT-OS.md is deliberately absent. Whether it would sort into the
+	// consumed page is filesystem-order happenstance — the honest behavior
+	// must not depend on it: absence inside a truncated directory is
+	// unknown either way.
+	for i := 0; i < files.ListSoftCap+5; i++ {
+		if err := os.WriteFile(filepath.Join(corpus, fmt.Sprintf("A%05d.bin", i)), nil, 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	in := testInput()
+	in.Rigor = RigorStandard
+	res, err := Scan(ctx, prov, "/r/proj", in, nil, ScanLimits{
+		MaxFiles: int64(files.ListSoftCap) + 2000, MaxFileBytes: 4096, MaxTotalBytes: 1 << 20,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Capped {
+		t.Fatalf("scan must complete in this shape — the regression needs a non-capped scan")
+	}
+	var truncFound bool
+	for _, f := range res.Findings {
+		if f.Code == "master_index_missing" {
+			t.Fatalf("absence fabricated from incomplete enumeration: %+v", f)
+		}
+		if f.Code == "scan_listing_truncated" {
+			truncFound = true
+			if f.Path != ".project-os" {
+				t.Fatalf("truncation finding must name the degraded directory, got %q", f.Path)
+			}
+		}
+	}
+	if !truncFound {
+		t.Fatalf("scan_listing_truncated must surface the degraded enumeration honestly: %+v", res.Findings)
+	}
+}
+
+// TestUntruncatedListingKeepsAbsenceTruth — the complement: below the cap,
+// absence findings fire exactly as before. The suppression must never
+// overreach into complete enumerations.
+func TestUntruncatedListingKeepsAbsenceTruth(t *testing.T) {
+	ctx, prov, proj := localFixture(t)
+	if err := os.MkdirAll(filepath.Join(proj, ".project-os"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	in := testInput()
+	in.Rigor = RigorStandard
+	res, err := Scan(ctx, prov, "/r/proj", in, nil, ScanLimits{
+		MaxFiles: 2000, MaxFileBytes: 4096, MaxTotalBytes: 1 << 20,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var missing, trunc bool
+	for _, f := range res.Findings {
+		if f.Code == "master_index_missing" {
+			missing = true
+		}
+		if f.Code == "scan_listing_truncated" {
+			trunc = true
+		}
+	}
+	if !missing {
+		t.Fatal("complete enumeration must keep honest absence truth")
+	}
+	if trunc {
+		t.Fatal("untruncated listing must never cry truncation")
+	}
+}
+
+// TestCorpusSkipCollisionTruth — corpus dirs colliding with the scan's
+// generated-output skip list are a fabrication class the system closes at
+// two independent layers. Validation rejects the known hidden members
+// (.turbo/.next) so new projects can never carry them, and every surface —
+// plan, scan, write — fails loudly for a hypothetical legacy project rather
+// than fabricating findings. Independently, the walk itself never skips the
+// declared corpus root: scan truth is structurally immune even if the
+// validation set and the skip list ever diverge in the future, because
+// absence truth must not depend on two registries staying in sync.
+func TestCorpusSkipCollisionTruth(t *testing.T) {
+	limits := ScanLimits{MaxFiles: 2000, MaxFileBytes: 4096, MaxTotalBytes: 1 << 20}
+
+	t.Run("rejected inputs fail loudly end to end", func(t *testing.T) {
+		ctx, prov, proj := localFixture(t)
+		if err := os.MkdirAll(filepath.Join(proj, ".turbo"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		in := testInput()
+		in.Rigor = RigorStandard
+		in.CorpusDir = ".turbo"
+		if _, err := Scan(ctx, prov, "/r/proj", in, nil, limits); err == nil {
+			t.Fatal("scan of a validation-rejected corpus dir must fail loudly, never scan blind")
+		}
+	})
+
+	t.Run("walk never skips the declared corpus root", func(t *testing.T) {
+		ctx, prov, proj := localFixture(t)
+		corpus := filepath.Join(proj, ".turbo")
+		if err := os.MkdirAll(corpus, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(corpus, "PROJECT-OS.md"), []byte("# master\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		// White-box: construct the walk directly, bypassing input
+		// validation — the immunity must live in the walk itself so truth
+		// survives any future divergence of the validation and skip sets.
+		st := &scanState{
+			prov: prov, root: "/r/proj", limits: limits, corpusDir: ".turbo",
+			artifacts:      map[string]scanArtifact{},
+			unlisted:       map[string]bool{},
+			unreadable:     map[string]bool{},
+			contentUnknown: map[string]string{},
+			truncatedList:  map[string]bool{},
+		}
+		st.walk(ctx, "")
+		if _, ok := artifact(st, ".turbo/PROJECT-OS.md"); !ok {
+			t.Fatal("corpus root named like generated output must still be descended")
+		}
+	})
+
+	t.Run("nested same-named directories still skip", func(t *testing.T) {
+		ctx, prov, proj := localFixture(t)
+		nested := filepath.Join(proj, ".turbo", "node_modules")
+		if err := os.MkdirAll(nested, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(nested, "junk.md"), []byte("x\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		st := &scanState{
+			prov: prov, root: "/r/proj", limits: limits, corpusDir: ".turbo",
+			artifacts:      map[string]scanArtifact{},
+			unlisted:       map[string]bool{},
+			unreadable:     map[string]bool{},
+			contentUnknown: map[string]string{},
+			truncatedList:  map[string]bool{},
+		}
+		st.walk(ctx, "")
+		if _, ok := artifact(st, ".turbo/node_modules/junk.md"); ok {
+			t.Fatal("skip-listed directories inside the corpus must still skip — the exception is exactly the corpus root")
+		}
+		if _, ok := artifact(st, ".turbo/node_modules"); !ok {
+			t.Fatal("the skipped directory itself is still presence truth")
+		}
+	})
+}
+
+// TestCorpusDirRejectsGeneratedOutputDirs — toolchain-owned output and
+// cache namespaces are wiped or rewritten by routine builds and correctly
+// treated as disposable by every consumer. Canon inside them is
+// data-loss-by-design wearing a valid configuration; validation rejects
+// the closed set while tool config dirs remain deliberate bridging homes.
+func TestCorpusDirRejectsGeneratedOutputDirs(t *testing.T) {
+	for _, dir := range []string{".next", ".turbo"} {
+		if err := ValidateCorpusDir(dir); err == nil {
+			t.Fatalf("corpus_dir %s accepted — toolchain operations would destroy the canon", dir)
+		}
+	}
+	for _, dir := range []string{".project-os", ".devin", ".canon"} {
+		if err := ValidateCorpusDir(dir); err != nil {
+			t.Fatalf("legitimate corpus_dir %s rejected: %v", dir, err)
+		}
+	}
+}
+
+// TestUnobservedRegionsNeverFabricateBrokenLinks — enumeration truth must
+// hold for every region the walk never observes, not only failed or
+// truncated listings. Generated-output directories are deliberately
+// skipped and symlinks deliberately unfollowed, so targets through them
+// are outside the observation window: a link into either may resolve fine
+// and reporting it broken fabricates truth. At the same time genuinely
+// certain absence must still report — suppression must never swallow true
+// findings, or the scanner trades fabrication for blindness.
+func TestUnobservedRegionsNeverFabricateBrokenLinks(t *testing.T) {
+	limits := ScanLimits{MaxFiles: 2000, MaxFileBytes: 256 * 1024, MaxTotalBytes: 8 * 1024 * 1024}
+
+	build := func(t *testing.T, mutate func(proj string)) ScanResult {
+		ctx, prov, proj := localFixture(t)
+		in := testInput()
+		plan, err := BuildPlan(ctx, prov, "/r/proj", in, nil, 256*1024)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ApplyPlan(ctx, prov, "/r/proj", in, plan, 256*1024); err != nil {
+			t.Fatal(err)
+		}
+		mutate(proj)
+		res, err := Scan(ctx, prov, "/r/proj", in, nil, limits)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res
+	}
+	linkInto := func(proj, target string) {
+		master := filepath.Join(proj, ".project-os", "PROJECT-OS.md")
+		body, err := os.ReadFile(master)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(master, []byte(string(body)+"\n[x]("+target+")\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	brokenLinks := func(res ScanResult) []string {
+		var out []string
+		for _, f := range res.Findings {
+			if f.Code == "broken_master_link" {
+				out = append(out, f.Evidence)
+			}
+		}
+		return out
+	}
+
+	t.Run("link into a skipped directory is undetermined", func(t *testing.T) {
+		res := build(t, func(proj string) {
+			nm := filepath.Join(proj, "node_modules")
+			if err := os.MkdirAll(nm, 0755); err != nil {
+				t.Fatal(err)
+			}
+			// The target EXISTS — proof positive the finding would be a
+			// fabrication rather than a mere unverifiable claim.
+			if err := os.WriteFile(filepath.Join(nm, "real.md"), []byte("x\n"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			linkInto(proj, "../node_modules/real.md")
+		})
+		for _, ev := range brokenLinks(res) {
+			if strings.Contains(ev, "node_modules") {
+				t.Fatalf("fabricated broken link for an existing file inside a skipped directory: %s", ev)
+			}
+		}
+	})
+
+	t.Run("link through a symlinked directory is undetermined", func(t *testing.T) {
+		res := build(t, func(proj string) {
+			real := filepath.Join(proj, "realdir")
+			if err := os.MkdirAll(real, 0755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(real, "real.md"), []byte("x\n"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink("realdir", filepath.Join(proj, "linkdir")); err != nil {
+				t.Fatal(err)
+			}
+			linkInto(proj, "../linkdir/real.md")
+		})
+		for _, ev := range brokenLinks(res) {
+			if strings.Contains(ev, "linkdir") {
+				t.Fatalf("fabricated broken link through a symlink the scan never follows: %s", ev)
+			}
+		}
+	})
+
+	t.Run("certain absence in an enumerated tree still reports", func(t *testing.T) {
+		res := build(t, func(proj string) {
+			linkInto(proj, "../definitely-absent-target.md")
+		})
+		found := false
+		for _, ev := range brokenLinks(res) {
+			if strings.Contains(ev, "definitely-absent-target") {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatal("true broken link in a fully enumerated tree must still report")
+		}
+	})
+
+	t.Run("target through a regular file is certainly absent", func(t *testing.T) {
+		res := build(t, func(proj string) {
+			linkInto(proj, "../AGENTS.md/impossible-child.md")
+		})
+		found := false
+		for _, ev := range brokenLinks(res) {
+			if strings.Contains(ev, "impossible-child") {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatal("nothing can exist inside a regular file — absence is certain and must report")
+		}
+	})
 }

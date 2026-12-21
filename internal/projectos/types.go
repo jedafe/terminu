@@ -179,7 +179,24 @@ func ValidateCorpusDir(dir string) error {
 	if vcsControlDirs[dir] {
 		return fmt.Errorf("corpus_dir must not be a version-control control directory")
 	}
+	// Generated-output and cache directories are never corpus homes either:
+	// the build toolchains that own them wipe or rewrite them routinely,
+	// agents correctly treat their contents as disposable, and the scan's
+	// own skip list names them as generated output — canon there is
+	// data-loss-by-design wearing a valid configuration. This set mirrors
+	// the hidden members of the scan's skipScanDirs; if that list grows a
+	// hidden name, it must grow here too.
+	if generatedOutputDirs[dir] {
+		return fmt.Errorf("corpus_dir must not be a generated-output or cache directory")
+	}
 	return nil
+}
+
+// generatedOutputDirs is the closed set of hidden toolchain-owned output
+// namespaces corpus writes may never target.
+var generatedOutputDirs = map[string]bool{
+	".next":  true,
+	".turbo": true,
 }
 
 // vcsControlDirs is the closed set of version-control metadata directories

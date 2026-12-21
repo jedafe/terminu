@@ -48,11 +48,12 @@ func Scan(ctx context.Context, prov files.StorageProvider, rootPath string, raw 
 		return ScanResult{}, fmt.Errorf("project root is not a directory")
 	}
 	st := &scanState{
-		prov: prov, root: rootPath, limits: limits,
+		prov: prov, root: rootPath, limits: limits, corpusDir: in.CorpusDir,
 		artifacts:      map[string]scanArtifact{},
 		unlisted:       map[string]bool{},
 		unreadable:     map[string]bool{},
 		contentUnknown: map[string]string{},
+		truncatedList:  map[string]bool{},
 	}
 	st.walk(ctx, "")
 	// Cancellation is never partial truth: a walk cut short leaves
@@ -100,6 +101,15 @@ type scanState struct {
 	unlisted       map[string]bool
 	unreadable     map[string]bool
 	contentUnknown map[string]string
+	// corpusDir is the declared corpus root, immune to the generated-output
+	// skip list: canon must always be descended or absence truth inside it
+	// would fabricate. truncatedList records directories whose provider
+	// listing was cut at the enumeration soft cap. Unlike unlisted the
+	// listing succeeded — the consumed entries are real presence truth —
+	// but entries beyond the cap were never observed, so absence inside is
+	// exactly as unknowable as if the listing had failed.
+	corpusDir     string
+	truncatedList map[string]bool
 }
 
 func (s *scanState) consumeEntry() bool {
@@ -124,6 +134,15 @@ func (s *scanState) walk(ctx context.Context, relDir string) {
 		s.unlisted[relDir] = true
 		return
 	}
+	if len(entries) > files.ListSoftCap {
+		// The provider contract returns at most cap+1 entries — the
+		// plus-one is truncation evidence, never a complete enumeration.
+		// Entries beyond the cap were never observed: presence truth for
+		// what was consumed stands, but absence inside this directory is
+		// unknowable exactly as if the listing had failed, and the scan
+		// must say so rather than fabricate it.
+		s.truncatedList[relDir] = true
+	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Name < entries[j].Name })
 	for _, ent := range entries {
 		if s.capped || ctx.Err() != nil {
@@ -138,7 +157,7 @@ func (s *scanState) walk(ctx context.Context, relDir string) {
 		}
 		s.artifacts[rel] = scanArtifact{kind: ent.Kind, modTime: ent.ModTime, size: ent.Size}
 		if ent.Kind == files.KindDir {
-			if skipScanDirs[ent.Name] {
+			if skipScanDirs[ent.Name] && rel != s.corpusDir {
 				continue
 			}
 			s.walk(ctx, rel)
@@ -200,22 +219,55 @@ func artifact(st *scanState, rel string) (scanArtifact, bool) {
 	return a, ok
 }
 
-// enumerationKnown reports whether the absence of rel is positively known:
-// every ancestor directory up to the project root must have been listed
-// successfully. An unlisted ancestor makes absence unknown, never negative
-// truth.
+// enumerationKnown reports whether the absence of rel is positively known.
+// Absence is certain exactly when the scan completely enumerated the deepest
+// existing ancestor of rel: the listing succeeded, was not cut at the
+// enumeration soft cap, and the ancestor was a real directory the walk
+// actually descended — not skipped as generated output (the declared corpus
+// root excepted), not a symlink the scan never follows. A file or other
+// non-directory ancestor settles the question the opposite way: nothing can
+// exist inside it, so absence is certain without any enumeration at all.
+// Anything less and absence is undetermined — the scan never claims what it
+// did not observe.
 func enumerationKnown(st *scanState, rel string) bool {
-	if st.unlisted[""] {
-		return false
-	}
 	dir := path.Dir(rel)
-	for dir != "." && dir != "" && dir != "/" {
-		if st.unlisted[dir] {
-			return false
-		}
-		dir = path.Dir(dir)
+	if dir == "." {
+		dir = ""
 	}
-	return true
+	for {
+		if dir == "" {
+			// Every ancestor above the root floor is absent, so the whole
+			// chain is certainly absent exactly when the root enumeration
+			// itself is complete.
+			return !st.unlisted[""] && !st.truncatedList[""]
+		}
+		if art, ok := st.artifacts[dir]; ok {
+			switch art.kind {
+			case files.KindDir:
+				if skipScanDirs[path.Base(dir)] && dir != st.corpusDir {
+					// Generated-output directories are never descended, so
+					// their contents are outside the observation window.
+					return false
+				}
+				return !st.unlisted[dir] && !st.truncatedList[dir]
+			case files.KindSymlink:
+				// The scan never follows symlinks, so nothing beyond one
+				// is observed — a target through it may well exist.
+				return false
+			default:
+				// Files and non-directory artifacts cannot contain rel:
+				// its absence is certain regardless of enumeration.
+				return true
+			}
+		}
+		// dir itself was never observed as an artifact — whether that
+		// absence is true depends on its own parent, so climb.
+		nd := path.Dir(dir)
+		if nd == "." {
+			nd = ""
+		}
+		dir = nd
+	}
 }
 
 // corpusRelevantRead reports whether an unread text artifact matters to
@@ -235,6 +287,23 @@ func corpusRelevantRead(in Input, rel string) bool {
 }
 
 func emitUnreadableFindings(in Input, st *scanState, res *ScanResult) {
+	truncDirs := make([]string, 0, len(st.truncatedList))
+	for rel := range st.truncatedList {
+		truncDirs = append(truncDirs, rel)
+	}
+	sort.Strings(truncDirs)
+	for _, rel := range truncDirs {
+		shown := rel
+		if shown == "" {
+			shown = "(project root)"
+		}
+		res.Findings = append(res.Findings, Finding{
+			Code: "scan_listing_truncated", Severity: "medium", Path: rel,
+			Message:  "directory enumeration truncated at the provider listing cap; absence truth inside it is unknown rather than verified",
+			Evidence: fmt.Sprintf("more than %d entries exist in %s; entries beyond the cap were never observed", files.ListSoftCap, shown),
+			Repair:   "this shape is almost always generated or vendored output — exclude it through the scan's skip discipline, split it, or accept that absence findings inside this tree are suppressed as unknown",
+		})
+	}
 	dirs := make([]string, 0, len(st.unlisted))
 	for rel := range st.unlisted {
 		dirs = append(dirs, rel)
