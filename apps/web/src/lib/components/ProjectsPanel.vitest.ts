@@ -59,7 +59,7 @@ describe('ProjectsPanel scanner and coordination surface', () => {
 		projectEventsVersion.set({});
 	});
 
-	function installFetch(scanCalls: string[], scopePosts: unknown[] = [], corpusPlanCalls: unknown[] = [], corpusWriteBodies: unknown[] = []) {
+	function installFetch(scanCalls: string[], scopePosts: unknown[] = [], corpusPlanCalls: unknown[] = [], corpusWriteBodies: unknown[] = [], listRows: Project[] = [project()]) {
 		return vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
 			const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
 			if (url.endsWith('/api/projects/prj1/corpus/plan') && init?.method === 'POST') {
@@ -88,7 +88,7 @@ describe('ProjectsPanel scanner and coordination surface', () => {
 				return jsonResponse({ health: health(body.trigger_kind) });
 			}
 			if (url.endsWith('/api/projects/prj1')) return jsonResponse(detail());
-			if (url.endsWith('/api/projects')) return jsonResponse({ enabled: true, projects: [project()] });
+			if (url.endsWith('/api/projects')) return jsonResponse({ enabled: true, projects: listRows });
 			return jsonResponse({});
 		});
 	}
@@ -145,6 +145,18 @@ describe('ProjectsPanel scanner and coordination surface', () => {
 		expect(screen.getByText(/review and commit through the project's normal workflow/)).toBeTruthy();
 		expect(corpusWriteBodies).toEqual([{ plan_hash: 'review-hash', overrides: {}, confirm: true }]);
 		await waitFor(() => expect(corpusPlanCalls.length).toBe(2));
+	});
+
+	it('paints an errored scan as unknown truth, never healthy', async () => {
+		// An errored run carries no findings — the severity counts are
+		// empty — so the pre-fix tone fallthrough painted scan failure
+		// healthy-green. Unknown health is a warning, not an all-clear.
+		const errored: Project = { ...project(), health_state: 'error', health_high_count: 0, health_medium_count: 0 };
+		installFetch([], [], [], [], [errored]);
+		render(ProjectsPanel, { onopensession: vi.fn() });
+		const badge = await screen.findByText('error', { selector: '.health' });
+		expect(badge.className).toContain('warn');
+		expect(badge.className).not.toContain('ok');
 	});
 
 });

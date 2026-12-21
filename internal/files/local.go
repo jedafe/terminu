@@ -564,8 +564,17 @@ func (p *Local) List(ctx context.Context, path string) ([]FileEntry, error) {
 			info, err := de.Info()
 			if err != nil {
 				// A child racing deletion mid-listing is honest absence, not
-				// a failed listing.
-				continue
+				// a failed listing. Anything else — a dying disk, an I/O
+				// error — is a PARTIAL listing wearing a complete one:
+				// dropping the entry would report the child as absent when
+				// it may exist, and absence truth downstream (the project
+				// scanner's enumeration contract) would fabricate against
+				// it. The honest shape for an observation that failed is a
+				// failed listing.
+				if errors.Is(err, os.ErrNotExist) {
+					continue
+				}
+				return nil, mapErr(err)
 			}
 			out = append(out, entryOf(de.Name(), info, cp.lexical))
 			if len(out) > ListSoftCap {

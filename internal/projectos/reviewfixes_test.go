@@ -1077,3 +1077,24 @@ func TestUnobservedRegionsNeverFabricateBrokenLinks(t *testing.T) {
 		}
 	})
 }
+
+// TestSkipListHiddenNamesStayValidationSynced — the corpus validation
+// sets and the scan skip list describe the same tool-owned namespaces
+// from two sides. Validation rejects what scanning would skip, and the
+// scan exception covers divergence — but divergence itself is a design
+// smell: a hidden skip-list name an operator could still declare as a
+// corpus home invites exactly the confusion both layers exist to
+// prevent. This invariant test makes the coupling mechanical instead of
+// a comment-born human discipline: every hidden member of the scan skip
+// list must be validation-rejected, either as version control or as
+// generated output.
+func TestSkipListHiddenNamesStayValidationSynced(t *testing.T) {
+	for name := range skipScanDirs {
+		if !strings.HasPrefix(name, ".") {
+			continue
+		}
+		if !vcsControlDirs[name] && !generatedOutputDirs[name] {
+			t.Fatalf("hidden skip-list directory %s is not validation-rejected — operators can still declare a corpus the scanner is biased against", name)
+		}
+	}
+}

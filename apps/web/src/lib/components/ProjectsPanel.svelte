@@ -110,9 +110,15 @@
 		return n >= 1048576 ? `${(n / 1048576).toFixed(1)} MiB` : n >= 1024 ? `${(n / 1024).toFixed(1)} KiB` : `${n} B`;
 	}
 	function healthTone(p: Project): string {
+		// An errored scan is unknown health truth wearing a terminal state:
+		// the run carries no findings because it never completed, so the
+		// severity counts are empty — and the old fallthrough painted that
+		// exact shape healthy-green. Error is warn, never ok: the corpus
+		// may be fine, but the deployment could not prove it.
+		if (p.health_state === 'error') return 'warn';
 		if ((p.health_high_count ?? 0) > 0) return 'bad';
 		if ((p.health_medium_count ?? 0) > 0) return 'warn';
-		if (p.health_state) return 'ok';
+		if (p.health_state === 'done') return 'ok';
 		return '';
 	}
 	function openFullSession(id: string) {
