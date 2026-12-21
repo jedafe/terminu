@@ -205,3 +205,36 @@ func TestProjectScanRetentionNewestTwentyDeterministic(t *testing.T) {
 		t.Fatalf("scan row itself not retained: %v", scanID)
 	}
 }
+
+// A double delete — the scope row disappearing between the existence check
+// and the brokered delete — is not-found truth, never a 500.
+func TestProjectScopeDoubleDeleteHonestNotFound(t *testing.T) {
+	rig := newFileRig(t, true)
+	enableProjectRig(t, rig)
+	id := createTestProject(t, rig, "/proj/scoped")
+	insertProjectSession(t, rig, "sess-scope")
+	code, body := rig.postJSON(t, "/api/projects/"+id+"/scopes", `{"session_id":"sess-scope","task_ref":"01.01","paths":["internal"]}`)
+	if code != 201 {
+		t.Fatalf("create scope: %d %v", code, body)
+	}
+	scope, _ := body["scope"].(map[string]any)
+	scopeID, _ := scope["id"].(string)
+	if scopeID == "" {
+		t.Fatalf("scope id missing: %v", body)
+	}
+	// Remove the row underneath the route so its pre-delete existence check
+	// still passes but the brokered delete affects zero rows.
+	ctx := context.Background()
+	if _, err := rig.q.DeleteProjectScope(ctx, gen.DeleteProjectScopeParams{ID: scopeID, ProjectID: id}); err != nil {
+		t.Fatal(err)
+	}
+	res := rig.do(t, "DELETE", "/api/projects/"+id+"/scopes/"+scopeID, nil, nil)
+	defer res.Body.Close()
+	if res.StatusCode != 404 {
+		body := decodeBody(res)
+		t.Fatalf("double delete must be honest not-found: %d %v", res.StatusCode, body)
+	}
+	if body := decodeBody(res); body["code"] != "project_scope_not_found" {
+		t.Fatalf("double delete code: %v", body)
+	}
+}

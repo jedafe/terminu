@@ -1145,6 +1145,8 @@ func utcNowString() string {
 
 func scanErrorText(err error) string {
 	switch {
+	case errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded):
+		return "scan was canceled before completion; no partial findings were persisted"
 	case errors.Is(err, files.ErrNotExist):
 		return "project root does not exist in the declared local provider"
 	case errors.Is(err, files.ErrEscapesRoot):
@@ -1544,6 +1546,10 @@ func (s *Server) deleteProjectScope(w http.ResponseWriter, r *http.Request) {
 	if execErr != nil {
 		if errors.Is(execErr, broker.ErrRestricted) {
 			writeErr(w, http.StatusForbidden, "action_restricted", "role may not delete project scopes")
+			return
+		}
+		if errors.Is(execErr, sql.ErrNoRows) {
+			writeErr(w, http.StatusNotFound, "project_scope_not_found", "scope declaration no longer exists")
 			return
 		}
 		s.internalErr(w, execErr)

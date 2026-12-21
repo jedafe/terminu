@@ -119,7 +119,7 @@ func Inspect(ctx context.Context, prov files.StorageProvider, rootPath string, e
 		}
 		out.Existing[rel] = st.Kind
 	}
-	out.Git = out.Existing[".git"] != "absent"
+	out.Git = out.Existing[".git"] == files.KindDir || out.Existing[".git"] == files.KindFile
 	for _, probe := range stackProbeFiles {
 		st, statErr := prov.Stat(ctx, joinInstance(rootPath, probe.name))
 		if statErr == nil && st.Kind == files.KindFile {

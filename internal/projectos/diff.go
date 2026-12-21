@@ -38,7 +38,14 @@ func UnifiedDiff(rel string, before, after []byte) string {
 	aCount := aStop - aStart
 	bCount := bStop - bStart
 	var out strings.Builder
-	fmt.Fprintf(&out, "--- a/%s\n+++ b/%s\n@@ -%d,%d +%d,%d @@\n", rel, rel, aStart+1, aCount, bStart+1, bCount)
+	aLine, bLine := aStart+1, bStart+1
+	if aCount == 0 {
+		aLine = aStart
+	}
+	if bCount == 0 {
+		bLine = bStart
+	}
+	fmt.Fprintf(&out, "--- a/%s\n+++ b/%s\n@@ -%d,%d +%d,%d @@\n", rel, rel, aLine, aCount, bLine, bCount)
 	for i := aStart; i < prefix && i < len(a); i++ {
 		emitDiffLine(&out, ' ', a[i])
 	}

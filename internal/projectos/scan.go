@@ -49,13 +49,21 @@ func Scan(ctx context.Context, prov files.StorageProvider, rootPath string, raw 
 	}
 	st := &scanState{
 		prov: prov, root: rootPath, limits: limits,
-		artifacts:  map[string]scanArtifact{},
-		unlisted:   map[string]bool{},
-		unreadable: map[string]bool{},
+		artifacts:      map[string]scanArtifact{},
+		unlisted:       map[string]bool{},
+		unreadable:     map[string]bool{},
+		contentUnknown: map[string]string{},
 	}
 	st.walk(ctx, "")
+	// Cancellation is never partial truth: a walk cut short leaves
+	// directories unvisited without any failure marker, so absence findings
+	// computed from it would be fabricated. The scan terminates as an error
+	// rather than persisting a false done row.
+	if err := ctx.Err(); err != nil {
+		return ScanResult{}, fmt.Errorf("scan canceled before the walk completed: %w", err)
+	}
 	res := ScanResult{FileCount: st.files, ByteCount: st.bytes, Capped: st.capped, Findings: []Finding{}}
-	emitUnreadableFindings(st, &res)
+	emitUnreadableFindings(in, st, &res)
 	if st.capped {
 		res.Findings = append(res.Findings, Finding{
 			Code: "scan_budget_exceeded", Severity: "info", Path: "",
@@ -85,10 +93,13 @@ type scanState struct {
 	bytes     int64
 	capped    bool
 	// unlisted records relative directories ("" is the root) whose listing
-	// failed; unreadable records files whose bytes could not be read. Both
-	// make dependent truth unknown — never positive absence.
-	unlisted   map[string]bool
-	unreadable map[string]bool
+	// failed; unreadable records files whose bytes could not be read.
+	// contentUnknown records text candidates never read within the scan's
+	// budgets or textness rules — never readable-as-empty. All three make
+	// dependent truth unknown, never positive absence or emptiness.
+	unlisted       map[string]bool
+	unreadable     map[string]bool
+	contentUnknown map[string]string
 }
 
 func (s *scanState) consumeEntry() bool {
@@ -133,7 +144,11 @@ func (s *scanState) walk(ctx context.Context, relDir string) {
 			s.walk(ctx, rel)
 			continue
 		}
-		if ent.Kind != files.KindFile || !textCandidate(rel) || ent.Size > s.limits.MaxFileBytes {
+		if ent.Kind != files.KindFile || !textCandidate(rel) {
+			continue
+		}
+		if ent.Size > s.limits.MaxFileBytes {
+			s.contentUnknown[rel] = "exceeds the per-file scan byte budget"
 			continue
 		}
 		remaining := s.limits.MaxTotalBytes - s.bytes
@@ -143,6 +158,7 @@ func (s *scanState) walk(ctx context.Context, relDir string) {
 		}
 		allow := min64(s.limits.MaxFileBytes, remaining)
 		if ent.Size > allow {
+			s.contentUnknown[rel] = "exceeds the remaining aggregate scan byte budget"
 			s.capped = true
 			return
 		}
@@ -151,7 +167,12 @@ func (s *scanState) walk(ctx context.Context, relDir string) {
 			s.unreadable[rel] = true
 			continue
 		}
-		if truncated || !utf8.Valid(body) {
+		if truncated {
+			s.contentUnknown[rel] = "read truncated at the scan byte budget"
+			continue
+		}
+		if !utf8.Valid(body) {
+			s.contentUnknown[rel] = "not valid UTF-8 text"
 			continue
 		}
 		s.bytes += int64(len(body))
@@ -191,7 +212,23 @@ func enumerationKnown(st *scanState, rel string) bool {
 	return true
 }
 
-func emitUnreadableFindings(st *scanState, res *ScanResult) {
+// corpusRelevantRead reports whether an unread text artifact matters to
+// corpus health: the root entrypoint, a declared bridge, or anything inside
+// the corpus directory. Unknown content elsewhere is silent because no
+// corpus check depends on it — a large lockfile is not health signal.
+func corpusRelevantRead(in Input, rel string) bool {
+	if rel == "AGENTS.md" || strings.HasPrefix(rel, in.CorpusDir+"/") {
+		return true
+	}
+	for _, id := range in.Bridges {
+		if BridgePath(id) == rel {
+			return true
+		}
+	}
+	return false
+}
+
+func emitUnreadableFindings(in Input, st *scanState, res *ScanResult) {
 	dirs := make([]string, 0, len(st.unlisted))
 	for rel := range st.unlisted {
 		dirs = append(dirs, rel)
@@ -220,6 +257,21 @@ func emitUnreadableFindings(st *scanState, res *ScanResult) {
 			Message:  "text artifact could not be read; content checks against it are unknown",
 			Evidence: "the confined provider failed to read the file bytes",
 			Repair:   "fix backing permissions or replace the unreadable file; do not treat its contents as verified",
+		})
+	}
+	unknown := make([]string, 0, len(st.contentUnknown))
+	for rel := range st.contentUnknown {
+		if corpusRelevantRead(in, rel) {
+			unknown = append(unknown, rel)
+		}
+	}
+	sort.Strings(unknown)
+	for _, rel := range unknown {
+		res.Findings = append(res.Findings, Finding{
+			Code: "scan_unreadable", Severity: "medium", Path: rel,
+			Message:  "text artifact was never read; content checks against it are unknown rather than empty",
+			Evidence: st.contentUnknown[rel],
+			Repair:   "narrow the file, raise the catalogued scan budget deliberately, or replace it with valid text; do not treat its contents as verified",
 		})
 	}
 }
@@ -269,14 +321,29 @@ func checkEntrypoint(st *scanState, res *ScanResult) {
 		}
 		return
 	}
+	// Byte oversize is listing truth — it needs no content read, so even a
+	// file too large to scan is honestly oversize rather than silently
+	// unchecked. The line-count half requires scanned content.
+	if a.size > 16*1024 {
+		res.Findings = append(res.Findings, Finding{
+			Code: "entrypoint_oversize", Severity: "medium", Path: "AGENTS.md",
+			Message:  "always-on entrypoint exceeds the small-context budget",
+			Evidence: fmt.Sprintf("%d bytes; budget is 16384 bytes and 200 lines", a.size),
+			Repair:   "move detail into corpus documents and leave only the load order plus non-negotiable protocol",
+		})
+		return
+	}
 	if st.unreadable["AGENTS.md"] {
+		return
+	}
+	if _, unknown := st.contentUnknown["AGENTS.md"]; unknown {
 		return
 	}
 	if a.content == "" {
 		return
 	}
 	lines := strings.Count(a.content, "\n") + 1
-	if int64(len(a.content)) > 16*1024 || lines > 200 {
+	if lines > 200 {
 		res.Findings = append(res.Findings, Finding{
 			Code: "entrypoint_oversize", Severity: "medium", Path: "AGENTS.md",
 			Message:  "always-on entrypoint exceeds the small-context budget",
@@ -474,6 +541,9 @@ func checkBridges(in Input, st *scanState, res *ScanResult) {
 			continue
 		}
 		if st.unreadable[rel] {
+			continue
+		}
+		if _, unknown := st.contentUnknown[rel]; unknown {
 			continue
 		}
 		// An empty bridge is readable truth: it cannot point at canonical

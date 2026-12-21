@@ -1,10 +1,13 @@
 package projectos
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/jedafe/terminu/internal/files"
 )
 
 // §16: everything outside the managed marker pair is preserved byte-for-byte.
@@ -360,5 +363,159 @@ func TestFreshCorpusScansClean(t *testing.T) {
 				t.Errorf("fresh-scan finding: %s %s %s — %s", f.Severity, f.Code, f.Path, f.Evidence)
 			}
 		})
+	}
+}
+
+// §16: cancellation is never partial truth — a scan whose context dies
+// mid-walk terminates as an error rather than fabricating absence findings
+// for directories the walk never reached.
+func TestScanCancellationNeverPartialTruth(t *testing.T) {
+	ctx, prov, proj := localFixture(t)
+	in := testInput()
+	plan, err := BuildPlan(ctx, prov, "/r/proj", in, nil, 256*1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ApplyPlan(ctx, prov, "/r/proj", in, plan, 256*1024); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(proj, "src"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	cctx, cancel := context.WithCancel(ctx)
+	cp := &cancelAfterList{StorageProvider: prov, cancel: cancel}
+	res, err := Scan(cctx, cp, "/r/proj", in, nil, ScanLimits{MaxFiles: 2000, MaxFileBytes: 256 * 1024, MaxTotalBytes: 8 * 1024 * 1024})
+	if err == nil {
+		t.Fatalf("canceled scan must fail loudly, got done with %+v", res.Findings)
+	}
+	if len(res.Findings) != 0 {
+		t.Fatalf("canceled scan must carry no findings: %+v", res.Findings)
+	}
+}
+
+type cancelAfterList struct {
+	files.StorageProvider
+	cancel context.CancelFunc
+	lists  int64
+}
+
+func (p *cancelAfterList) List(ctx context.Context, path string) ([]files.FileEntry, error) {
+	out, err := p.StorageProvider.List(ctx, path)
+	p.lists++
+	if p.lists == 1 {
+		p.cancel()
+	}
+	return out, err
+}
+
+// §16: content the scanner never read is unknown, never empty — an oversized
+// or non-UTF-8 bridge is undetermined rather than drifted, and corpus-relevant
+// unknowns carry scan_unreadable with the cause.
+func TestScanUnreadContentIsUnknownNotEmpty(t *testing.T) {
+	ctx, prov, proj := localFixture(t)
+	in := testInput()
+	in.Bridges = []string{"claude"}
+	plan, err := BuildPlan(ctx, prov, "/r/proj", in, nil, 256*1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ApplyPlan(ctx, prov, "/r/proj", in, plan, 256*1024); err != nil {
+		t.Fatal(err)
+	}
+	limits := ScanLimits{MaxFiles: 2000, MaxFileBytes: 256 * 1024, MaxTotalBytes: 8 * 1024 * 1024}
+
+	// Oversized bridge: no drift, but scan_unreadable with the budget cause.
+	big := append([]byte("points at AGENTS.md\n"), make([]byte, 300*1024)...)
+	if err := os.WriteFile(filepath.Join(proj, "CLAUDE.md"), big, 0644); err != nil {
+		t.Fatal(err)
+	}
+	res, err := Scan(ctx, prov, "/r/proj", in, nil, limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var drift, unknownRead bool
+	for _, f := range res.Findings {
+		if f.Code == "bridge_drift" {
+			drift = true
+		}
+		if f.Code == "scan_unreadable" && f.Path == "CLAUDE.md" {
+			unknownRead = true
+			if !strings.Contains(f.Evidence, "byte budget") {
+				t.Fatalf("unknown evidence lacks cause: %q", f.Evidence)
+			}
+		}
+	}
+	if drift {
+		t.Fatal("oversized bridge falsely reported as drift")
+	}
+	if !unknownRead {
+		t.Fatalf("oversized bridge missing scan_unreadable: %+v", res.Findings)
+	}
+
+	// Non-UTF-8 bridge: same undetermined shape.
+	if err := os.WriteFile(filepath.Join(proj, "CLAUDE.md"), []byte{'A', 'G', 'E', 'N', 'T', 'S', '.', 'm', 'd', 0xff, 0xfe}, 0644); err != nil {
+		t.Fatal(err)
+	}
+	res, err = Scan(ctx, prov, "/r/proj", in, nil, limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range res.Findings {
+		if f.Code == "bridge_drift" {
+			t.Fatal("non-UTF-8 bridge falsely reported as drift")
+		}
+	}
+
+	// Non-corpus oversized files stay silent — no lockfile noise.
+	if err := os.WriteFile(filepath.Join(proj, "big-lock.json"), big, 0644); err != nil {
+		t.Fatal(err)
+	}
+	res, err = Scan(ctx, prov, "/r/proj", in, nil, limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range res.Findings {
+		if f.Code == "scan_unreadable" && f.Path == "big-lock.json" {
+			t.Fatal("non-corpus oversized file emitted scan noise")
+		}
+	}
+}
+
+// §16: entrypoint byte oversize is listing truth — it fires even when the
+// file is far beyond the scan's content budget.
+func TestScanEntrypointOversizeFromListingTruth(t *testing.T) {
+	ctx, prov, proj := localFixture(t)
+	in := testInput()
+	plan, err := BuildPlan(ctx, prov, "/r/proj", in, nil, 256*1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ApplyPlan(ctx, prov, "/r/proj", in, plan, 256*1024); err != nil {
+		t.Fatal(err)
+	}
+	big := append([]byte("# huge\n"), make([]byte, 300*1024)...)
+	if err := os.WriteFile(filepath.Join(proj, "AGENTS.md"), big, 0644); err != nil {
+		t.Fatal(err)
+	}
+	res, err := Scan(ctx, prov, "/r/proj", in, nil, ScanLimits{MaxFiles: 2000, MaxFileBytes: 256 * 1024, MaxTotalBytes: 8 * 1024 * 1024})
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, f := range res.Findings {
+		if f.Code == "entrypoint_oversize" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("oversized entrypoint escaped the oversize finding: %+v", res.Findings)
+	}
+}
+
+// Git-convention hunk headers: an empty side reports line 0, never line 1.
+func TestUnifiedDiffEmptySideLineZero(t *testing.T) {
+	d := UnifiedDiff("new.md", nil, []byte("alpha\n"))
+	if !strings.Contains(d, "@@ -0,0 +1,1 @@") {
+		t.Fatalf("create hunk header wrong:\n%s", d)
 	}
 }
