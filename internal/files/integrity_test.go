@@ -141,3 +141,47 @@ func TestStagedTruthReaderRejectsOutOfOrderConsumption(t *testing.T) {
 		t.Fatalf("rewound pass must verify: %v", err)
 	}
 }
+
+func TestStagedTruthReaderRejectsPartialFinalPass(t *testing.T) {
+	payload := bytes.Repeat([]byte("p"), 1024)
+	f := spoolFile(t, payload)
+	r, err := newStagedUploadTruthReader(f, chainFor(t, payload), 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Pass one certifies end-to-end (the object backend hash pass).
+	if _, err := io.ReadAll(r); err != nil {
+		t.Fatal(err)
+	}
+	// Rewind, then consume only a prefix — a provider reporting success
+	// here has transmitted a partial object, and the sticky certification
+	// of the earlier pass must not stand in for it.
+	if _, err := r.Seek(0, io.SeekStart); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 512)
+	if _, err := io.ReadFull(r, buf); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.requireComplete(); !errors.Is(err, ErrTransferConflict) {
+		t.Fatalf("partial final pass = %v, want conflict", err)
+	}
+	// The vacuous exception stays exact: a certified EMPTY admission
+	// transmits zero bytes on the write pass, so nothing remains to
+	// consume and the gate must pass.
+	ef := spoolFile(t, nil)
+	er, err := newStagedUploadTruthReader(ef, chainFor(t, nil), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadAll(er); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := er.Seek(0, io.SeekStart); err != nil {
+		t.Fatal(err)
+	}
+	// Write pass consumes nothing (LimitReader caps at zero).
+	if err := er.requireComplete(); err != nil {
+		t.Fatalf("certified empty admission must pass the vacuous gate: %v", err)
+	}
+}

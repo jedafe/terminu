@@ -1,12 +1,14 @@
 package server
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -706,5 +708,184 @@ func TestDownloadPreByteFailureStaysStructured(t *testing.T) {
 	}
 	if !bytes.Contains(mw.buf.Bytes(), []byte("transfer_conflict")) {
 		t.Fatalf("pre-byte failure lost its structured truth: %q", mw.buf.Bytes())
+	}
+}
+
+// TestDownloadUnknownTransferIsNeverEmptySuccess — the unclassified-error
+// fallthrough: a download for a transfer that does not exist (or any
+// pre-byte failure outside the provider vocabulary — fd exhaustion, raw
+// errno shapes, db errors) must never fall through into silence. An
+// empty 200 body is success-shaped byte truth for a download that never
+// happened; the honest shapes are the registered not-found or internal
+// error.
+func TestDownloadUnknownTransferIsNeverEmptySuccess(t *testing.T) {
+	rig := newFileRig(t, true)
+	res := rig.do(t, "GET", "/api/files/transfers/tr_no_such_row/download", nil, nil)
+	body, _ := io.ReadAll(res.Body)
+	res.Body.Close()
+	if res.StatusCode == http.StatusOK {
+		t.Fatalf("unknown transfer download answered 200 — success-shaped silence: %q", body)
+	}
+	if res.StatusCode != http.StatusNotFound || !bytes.Contains(body, []byte("transfer_not_found")) {
+		t.Fatalf("unknown transfer must be the registered not-found shape, got %d %q", res.StatusCode, body)
+	}
+}
+
+// TestDownloadDeletedRowMidSetupIsStructured — same fallthrough family
+// through the direct handler: a row pruned between creation and download
+// is unclassified sql.ErrNoRows truth, and the response must stay
+// structured rather than empty-200.
+func TestDownloadDeletedRowMidSetupIsStructured(t *testing.T) {
+	rig := newFileRig(t, true)
+	if err := os.WriteFile(filepath.Join(rig.root, "dl.txt"), []byte("data"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	code, body := rig.postJSON(t, "/api/files/transfers", `{"instance":"local","direction":"download","path":"/proj/dl.txt"}`)
+	if code != 200 {
+		t.Fatalf("create: %d %v", code, body)
+	}
+	id, _ := body["id"].(string)
+	if _, err := rig.db.Exec("DELETE FROM file_transfers WHERE id = ?", id); err != nil {
+		t.Fatal(err)
+	}
+	mw := &mutatingResponseWriter{header: http.Header{}, mutate: func() {}}
+	req := httptest.NewRequest("GET", "/api/files/transfers/"+id+"/download", nil)
+	req.SetPathValue("id", id)
+	rig.inner.downloadFileTransfer(mw, req)
+	out := mw.buf.Bytes()
+	if len(out) == 0 {
+		t.Fatal("deleted-row download fell through into empty silence — the success-shaped lie")
+	}
+	if !bytes.Contains(out, []byte("transfer_not_found")) {
+		t.Fatalf("deleted-row download must be structured not-found truth: %q", out)
+	}
+}
+
+// hijackCaptureWriter implements http.Hijacker so the post-byte abort
+// exercises its production branch: connection hijack plus close, no
+// panic, no further writes.
+type hijackCaptureWriter struct {
+	header   http.Header
+	buf      bytes.Buffer
+	mutate   func()
+	mutated  bool
+	hijacked bool
+	closed   bool
+}
+
+func (w *hijackCaptureWriter) Header() http.Header { return w.header }
+func (w *hijackCaptureWriter) WriteHeader(int)     {}
+func (w *hijackCaptureWriter) Write(p []byte) (int, error) {
+	if !w.mutated {
+		w.mutated = true
+		w.mutate()
+	}
+	return w.buf.Write(p)
+}
+
+type fakeHijackConn struct {
+	closed *bool
+}
+
+func (c fakeHijackConn) Read([]byte) (int, error)         { return 0, io.EOF }
+func (c fakeHijackConn) Write(p []byte) (int, error)      { return len(p), nil }
+func (c fakeHijackConn) Close() error                     { *c.closed = true; return nil }
+func (c fakeHijackConn) LocalAddr() net.Addr              { return nil }
+func (c fakeHijackConn) RemoteAddr() net.Addr             { return nil }
+func (c fakeHijackConn) SetDeadline(time.Time) error      { return nil }
+func (c fakeHijackConn) SetReadDeadline(time.Time) error  { return nil }
+func (c fakeHijackConn) SetWriteDeadline(time.Time) error { return nil }
+
+func (w *hijackCaptureWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	w.hijacked = true
+	return fakeHijackConn{closed: &w.closed}, bufio.NewReadWriter(bufio.NewReader(bytes.NewReader(nil)), bufio.NewWriter(io.Discard)), nil
+}
+
+// TestDownloadMidStreamMutationHijacksWhenPossible — the production
+// abort branch: where the connection can be hijacked, the post-byte
+// failure closes it outright. No panic to soften, no error envelope, no
+// clean-EOF — the strongest truncation signal the transport allows.
+func TestDownloadMidStreamMutationHijacksWhenPossible(t *testing.T) {
+	rig := newFileRig(t, true)
+	content := []byte(strings.Repeat("hijack-truth ", 400))
+	target := filepath.Join(rig.root, "dl.txt")
+	if err := os.WriteFile(target, content, 0644); err != nil {
+		t.Fatal(err)
+	}
+	code, body := rig.postJSON(t, "/api/files/transfers", `{"instance":"local","direction":"download","path":"/proj/dl.txt"}`)
+	if code != 200 {
+		t.Fatalf("create: %d %v", code, body)
+	}
+	id, _ := body["id"].(string)
+
+	hw := &hijackCaptureWriter{
+		header: http.Header{},
+		mutate: func() {
+			replaceFileAtomically(t, target, bytes.Repeat([]byte("z"), len(content)))
+		},
+	}
+	req := httptest.NewRequest("GET", "/api/files/transfers/"+id+"/download", nil)
+	req.SetPathValue("id", id)
+	var panicValue any
+	func() {
+		defer func() { panicValue = recover() }()
+		rig.inner.downloadFileTransfer(hw, req)
+	}()
+	if panicValue != nil {
+		t.Fatalf("hijack-capable abort must not panic — the panic is only the fallback: %v", panicValue)
+	}
+	if !hw.hijacked || !hw.closed {
+		t.Fatalf("post-byte failure must hijack and close the connection: hijacked=%v closed=%v", hw.hijacked, hw.closed)
+	}
+	if bytes.Contains(hw.buf.Bytes(), []byte(`"error"`)) {
+		t.Fatal("error envelope appended to file bytes — the success-shaped-corruption lie")
+	}
+	row, err := rig.q.GetFileTransfer(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if row.State != "error" {
+		t.Fatalf("transfer row = %s — mutation must terminate in error truth", row.State)
+	}
+}
+
+// TestByteSurfacesRejectMalformedOffsets — input truth on byte surfaces:
+// a malformed offset is a bad request, never a silent restart from zero.
+// A resume client reassembling bytes it believes start at X must never
+// receive bytes that start at 0 because its offset failed to parse.
+func TestByteSurfacesRejectMalformedOffsets(t *testing.T) {
+	rig := newFileRig(t, true)
+	if err := os.WriteFile(filepath.Join(rig.root, "dl.txt"), []byte("offset truth"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	code, body := rig.postJSON(t, "/api/files/transfers", `{"instance":"local","direction":"download","path":"/proj/dl.txt"}`)
+	if code != 200 {
+		t.Fatalf("create: %d %v", code, body)
+	}
+	id, _ := body["id"].(string)
+	res := rig.do(t, "GET", "/api/files/transfers/"+id+"/download?off=notanumber", nil, nil)
+	msg, _ := io.ReadAll(res.Body)
+	res.Body.Close()
+	if res.StatusCode != http.StatusBadRequest {
+		t.Fatalf("malformed download offset = %d %q — silent zero coercion is byte-truth reinterpretation", res.StatusCode, msg)
+	}
+	res = rig.do(t, "GET", "/api/files/transfers/"+id+"/download?off=-5", nil, nil)
+	res.Body.Close()
+	if res.StatusCode != http.StatusBadRequest {
+		t.Fatalf("negative download offset = %d", res.StatusCode)
+	}
+	res = rig.do(t, "GET", "/api/files/instances/local/read?path=/proj/dl.txt&off=garbage", nil, nil)
+	msg, _ = io.ReadAll(res.Body)
+	res.Body.Close()
+	if res.StatusCode != http.StatusBadRequest {
+		t.Fatalf("malformed preview offset = %d %q", res.StatusCode, msg)
+	}
+	// Absent offset remains the honest zero — the empty form is not
+	// malformed input.
+	res = rig.do(t, "GET", "/api/files/transfers/"+id+"/download", nil, nil)
+	data, _ := io.ReadAll(res.Body)
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK || string(data) != "offset truth" {
+		t.Fatalf("absent-offset download broke: %d %q", res.StatusCode, data)
 	}
 }

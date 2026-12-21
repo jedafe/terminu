@@ -8,6 +8,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"io"
@@ -364,7 +365,22 @@ func (s *Server) readFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	path := r.URL.Query().Get("path")
-	off, _ := strconv.ParseInt(r.URL.Query().Get("off"), 10, 64)
+	var off int64
+	if raw := r.URL.Query().Get("off"); raw != "" {
+		// A malformed offset silently coerced to zero answers a question
+		// the client did not ask — byte-truth surfaces never reinterpret
+		// input, they reject it.
+		parsed, perr := strconv.ParseInt(raw, 10, 64)
+		if perr != nil {
+			writeErr(w, http.StatusBadRequest, "bad_request", "malformed offset")
+			return
+		}
+		off = parsed
+	}
+	if off < 0 {
+		writeErr(w, http.StatusBadRequest, "bad_request", "negative offset")
+		return
+	}
 	rc, err := prov.Read(r.Context(), path, off)
 	if err != nil {
 		if providerError(w, err) {
@@ -951,7 +967,19 @@ func (s *Server) downloadFileTransfer(w http.ResponseWriter, r *http.Request) {
 	if !s.requireFiles(w) {
 		return
 	}
-	off, _ := strconv.ParseInt(r.URL.Query().Get("off"), 10, 64)
+	var off int64
+	if raw := r.URL.Query().Get("off"); raw != "" {
+		// Same contract as the chunk surface: a malformed offset is a
+		// bad request, never a silent restart from zero — a resume client
+		// reassembling bytes it believes start at X must never receive
+		// bytes that start at 0.
+		parsed, perr := strconv.ParseInt(raw, 10, 64)
+		if perr != nil {
+			writeErr(w, http.StatusBadRequest, "bad_request", "malformed download offset")
+			return
+		}
+		off = parsed
+	}
 	if off < 0 {
 		writeErr(w, http.StatusBadRequest, "bad_request", "negative download offset")
 		return
@@ -961,16 +989,36 @@ func (s *Server) downloadFileTransfer(w http.ResponseWriter, r *http.Request) {
 	if err := s.files.engine.StreamDownload(r.Context(), r.PathValue("id"), off, bw); err != nil {
 		if bw.wrote {
 			// Post-byte failure: the only honest signal left is a
-			// truncated stream. Aborting the handler makes net/http
-			// close the connection without a terminating chunk, so the
-			// client's read fails loudly instead of consuming a
-			// success-shaped corrupted body. The transfer row carries
-			// the structured error truth; the byte stream must not.
+			// truncated stream. Hijacking and closing the connection
+			// outright is the strongest form — it cannot be softened by
+			// any middleware's panic recovery into a clean-EOF body the
+			// client would mistake for success. Where hijacking is
+			// unsupported (HTTP/2, test recorders) the abort panic is
+			// the fallback: net/http closes the connection without a
+			// terminating chunk. Either way the client's read fails
+			// loudly instead of consuming a success-shaped corrupted
+			// body. The transfer row carries the structured error
+			// truth; the byte stream must not.
+			if hj, ok := w.(http.Hijacker); ok {
+				if conn, _, herr := hj.Hijack(); herr == nil {
+					conn.Close()
+					return
+				}
+			}
 			panic(http.ErrAbortHandler)
 		}
 		if providerError(w, err) {
 			return
 		}
+		// Unclassified failures must never fall through into silence:
+		// an empty 200 body is success-shaped byte truth for a download
+		// that never happened. Unknown rows are the registered
+		// not-found shape; anything else is internal truth.
+		if errors.Is(err, sql.ErrNoRows) {
+			writeErr(w, http.StatusNotFound, "transfer_not_found", "unknown transfer")
+			return
+		}
+		fileInternal(w, "download transfer", err)
 	}
 }
 

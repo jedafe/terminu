@@ -139,11 +139,12 @@ type stagedUploadTruthReader struct {
 	verified bool
 	invalid  bool
 	// certified is sticky across rewinds: it records that at least one
-	// pass verified end-to-end. Every consumed pass still re-verifies
-	// inline, so stickiness can never mask mutation — it exists for the
-	// vacuous case, where a certified empty admission transmits zero
-	// bytes on the write pass (LimitReader caps exactly) and there is
-	// simply nothing left to consume.
+	// pass verified end-to-end. It is load-bearing ONLY for the vacuous
+	// case — a certified empty admission transmits zero bytes on the
+	// write pass (LimitReader caps exactly), so nothing remains to
+	// consume and verified alone could never become true. Non-empty
+	// streams must verify their final consumed pass outright; see
+	// requireComplete.
 	certified bool
 }
 
@@ -245,12 +246,19 @@ func (r *stagedUploadTruthReader) Read(p []byte) (int, error) {
 
 // requireComplete is the post-write gate: a provider that consumed only
 // a prefix of the stream and reported success has not written the
-// admitted object, whatever it claims. Certification must have completed
-// end-to-end at least once; passes the provider actually consumes
-// re-verify inline, so a mutation between passes still fails the write
-// in band rather than relying on this gate.
+// admitted object, whatever it claims. The final pass must have verified
+// end-to-end — a certified earlier pass cannot stand in for a partially
+// consumed later one, because the bytes the provider transmitted last
+// are the object the store now holds. The single exception is vacuous
+// transmission: a certified empty admission writes zero bytes on the
+// write pass (object backends cap the body at exactly the declared
+// length), so there is nothing left to consume and nothing that could
+// diverge.
 func (r *stagedUploadTruthReader) requireComplete() error {
-	if r.certified {
+	if r.verified {
+		return nil
+	}
+	if r.certified && r.total == 0 {
 		return nil
 	}
 	return fmt.Errorf("%w: staged provider did not consume the admitted upload stream", ErrTransferConflict)

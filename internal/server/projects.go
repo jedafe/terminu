@@ -1205,15 +1205,31 @@ func (s *Server) scanProject(w http.ResponseWriter, r *http.Request) {
 	if !s.requireProjectLocal(w) {
 		return
 	}
-	row, ok := s.getProjectRow(w, r)
-	if !ok {
-		return
-	}
 	var body struct {
 		TriggerKind string `json:"trigger_kind"`
 	}
 	if err := decodeControl(r, &body); err != nil {
 		writeDecodeErr(w, err, "invalid JSON")
+		return
+	}
+	// Commitment boundary: the request is now fully received and parsed,
+	// so the scan exists as a unit of server-side work — and §16 binds
+	// cancellation at ANY point before the walk completes to terminate
+	// in the error state, never in absence. Everything from here to the
+	// walk itself therefore reads on the cancellation-detached context:
+	// a client disconnecting in the gap between request and walk start
+	// must still leave its terminal error row. The walk itself stays on
+	// the request context — a dead client must not keep a multi-second
+	// scan alive — and the immediate cancellation error is exactly what
+	// the persisted row then records.
+	detached := context.WithoutCancel(r.Context())
+	row, err := s.q.GetProject(detached, r.PathValue("id"))
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeErr(w, http.StatusNotFound, "project_not_found", "no such project")
+		} else {
+			s.internalErr(w, err)
+		}
 		return
 	}
 	trigger := strings.TrimSpace(body.TriggerKind)
@@ -1222,7 +1238,7 @@ func (s *Server) scanProject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	started := utcNowString()
-	scopeRows, err := s.q.ListActiveProjectScopes(r.Context(), row.ID)
+	scopeRows, err := s.q.ListActiveProjectScopes(detached, row.ID)
 	if err != nil {
 		s.internalErr(w, err)
 		return

@@ -717,3 +717,56 @@ func TestWizardPrecreatePlanHashMatchesStoredWritePath(t *testing.T) {
 		t.Fatalf("wizard review hash %s diverges from stored write path %s — review-write chain broken", preHash, storedHash)
 	}
 }
+
+// TestScanProjectCanceledBeforeStartStillPersistsErrorRow — the strict
+// reading of §16: cancellation "at ANY point before the walk completes"
+// includes before the walk even begins. A client that disconnects in the
+// gap between request and scan start must still leave terminal error
+// truth — the pre-scan reads are cancellation-detached so the scan
+// commits, fails immediately on the dead walk context, and persists.
+func TestScanProjectCanceledBeforeStartStillPersistsErrorRow(t *testing.T) {
+	rig := newFileRig(t, true)
+	enableProjectRig(t, rig)
+	root := filepath.Join(rig.root, "prestartscan")
+	if err := os.Mkdir(root, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "f.md"), []byte("x\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	id := createTestProject(t, rig, "/proj/prestartscan")
+
+	// Already dead before the handler runs — the client disconnected in
+	// the gap before the scan could even begin.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	req := httptest.NewRequest("POST", "/api/projects/"+id+"/scan", strings.NewReader(`{"trigger_kind":"manual"}`)).WithContext(ctx)
+	req.SetPathValue("id", id)
+	rec := httptest.NewRecorder()
+	rig.inner.scanProject(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("pre-canceled scan must still answer terminal truth, got %d: %s", rec.Code, rec.Body.String())
+	}
+	rows, err := rig.db.Query("SELECT state, error FROM project_health_runs WHERE project_id = ?", id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var states []string
+	var errText string
+	for rows.Next() {
+		var st, et string
+		if err := rows.Scan(&st, &et); err != nil {
+			t.Fatal(err)
+		}
+		states = append(states, st)
+		errText = et
+	}
+	if len(states) != 1 || states[0] != "error" {
+		t.Fatalf("pre-canceled scan must persist exactly one terminal error row, got %v", states)
+	}
+	if !strings.Contains(errText, "canceled") {
+		t.Fatalf("row error must carry cancellation truth: %q", errText)
+	}
+}
