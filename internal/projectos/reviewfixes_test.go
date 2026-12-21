@@ -545,3 +545,55 @@ func TestReservedMarkerInMetadataFailsLoudly(t *testing.T) {
 		t.Fatalf("benign metadata must plan: %v", err)
 	}
 }
+
+// §16: unique rendered paths — two entries rendering to the same target
+// fail planning loudly rather than silently overwriting one artifact.
+func TestRenderedPathCollisionFailsLoudly(t *testing.T) {
+	docs, err := Profiles()
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc := docs[RigorLite]
+	doc.Files = append(doc.Files, TemplateFile{
+		Path:    "{{corpus_dir}}/ROADMAP.md",
+		Content: "collision content",
+		Merge:   MergeManagedBlock,
+	})
+	if _, err := renderTargets(testInput().normalized(), doc); err == nil {
+		t.Fatal("rendered collision must fail loudly")
+	} else if !strings.Contains(err.Error(), "collision") {
+		t.Fatalf("error must name the collision: %v", err)
+	}
+	// A bridge colliding with a corpus file is the same failure class.
+	doc2 := docs[RigorLite]
+	doc2.Files = append(doc2.Files, TemplateFile{
+		Path:    "CLAUDE.md",
+		Content: "file content",
+		Merge:   MergeManagedBlock,
+	})
+	in := testInput()
+	in.Bridges = []string{"claude"}
+	if _, err := renderTargets(in.normalized(), doc2); err == nil {
+		t.Fatal("file/bridge collision must fail loudly")
+	}
+}
+
+// The embedded profiles themselves render collision-free across the rigors
+// and across unusual but valid corpus directories.
+func TestEmbeddedProfilesCollisionFree(t *testing.T) {
+	docs, err := Profiles()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, rigor := range []string{RigorLite, RigorStandard, RigorDeep} {
+		for _, corpusDir := range []string{".project-os", ".teos", ".ai", ".x"} {
+			in := testInput()
+			in.Rigor = rigor
+			in.CorpusDir = corpusDir
+			in.Bridges = []string{"claude", "devin", "cursor", "opencode"}
+			if _, err := renderTargets(in.normalized(), docs[rigor]); err != nil {
+				t.Errorf("%s corpus %s: %v", rigor, corpusDir, err)
+			}
+		}
+	}
+}

@@ -99,6 +99,13 @@ func renderTargets(in Input, doc ProfileDoc) (map[string]writeTarget, error) {
 		}
 		return true
 	}
+	put := func(rel string, t writeTarget) error {
+		if _, dup := out[rel]; dup {
+			return fmt.Errorf("%w: rendered path collision at %s — unique rendered paths are required", ErrInvalidPlan, rel)
+		}
+		out[rel] = t
+		return nil
+	}
 	for _, f := range doc.Files {
 		if !include(f) {
 			continue
@@ -111,7 +118,9 @@ func renderTargets(in Input, doc ProfileDoc) (map[string]writeTarget, error) {
 		if err := checkReservedMarkers(body); err != nil {
 			return nil, fmt.Errorf("%w: %s content: %v", ErrInvalidPlan, rel, err)
 		}
-		out[rel] = writeTarget{rel: rel, content: managedBlock(rel, body), merge: f.Merge}
+		if err := put(rel, writeTarget{rel: rel, content: managedBlock(rel, body), merge: f.Merge}); err != nil {
+			return nil, err
+		}
 	}
 	selected := map[string]bool{}
 	for _, id := range in.Bridges {
@@ -129,7 +138,9 @@ func renderTargets(in Input, doc ProfileDoc) (map[string]writeTarget, error) {
 		if err := checkReservedMarkers(body); err != nil {
 			return nil, fmt.Errorf("%w: %s content: %v", ErrInvalidPlan, rel, err)
 		}
-		out[rel] = writeTarget{rel: rel, content: managedBlock(rel, body), merge: b.Merge, bridge: true}
+		if err := put(rel, writeTarget{rel: rel, content: managedBlock(rel, body), merge: b.Merge, bridge: true}); err != nil {
+			return nil, err
+		}
 	}
 	return out, nil
 }
