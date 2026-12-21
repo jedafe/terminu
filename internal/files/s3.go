@@ -752,50 +752,59 @@ func ensureSlash(s string) string {
 	return s
 }
 
-// renamePrefix walks every key under the source prefix, copies each to
-// the target spelling, then deletes the sources. A mid-walk failure
-// reports the halfway state honestly — object storage has no atomic
-// multi-key move and pretending otherwise would be the lie.
+// renamePrefix walks every key under the source prefix, copying each to
+// the target spelling and deleting the source as it goes. The walk
+// always reads the FIRST page of what remains rather than following
+// continuation tokens across mutation: processed keys are already
+// deleted, so each re-list surfaces the next batch — progress is
+// guaranteed by deletion, never by token semantics S3 does not document
+// for concurrent mutation. Memory stays bounded to one protocol page no
+// matter how large the tree; the pre-accumulation shape (every key in
+// memory before the first copy) let operator-triggered recursion amplify
+// memory by the full object count of an externally-sized bucket.
+//
+// Object storage has no atomic multi-key move: a mid-walk failure
+// reports the halfway state honestly — how many keys fully moved before
+// the failure — rather than pretending otherwise.
 func (s *S3) renamePrefix(ctx context.Context, bucket, fromPrefix, toPrefix string) error {
-	var keys []string
-	token := ""
+	moved := 0
+	seen := false
 	for {
-		page, err := s.listPage(ctx, bucket, fromPrefix, token, "")
+		page, err := s.listPage(ctx, bucket, fromPrefix, "", "")
 		if err != nil {
+			if moved > 0 {
+				return fmt.Errorf("prefix rename halfway: %d keys moved before a listing failure: %w", moved, err)
+			}
 			return err
 		}
+		if len(page.Contents) == 0 {
+			if page.IsTruncated {
+				// Non-delimiter listings never answer more-keys with an
+				// empty page — accepting it as end-of-walk would report
+				// completion over keys never seen, and following the
+				// token would reintroduce mutation-pagination coupling.
+				if moved > 0 {
+					return fmt.Errorf("prefix rename halfway: %d keys moved before an incoherent empty-truncated listing page", moved)
+				}
+				return fmt.Errorf("listing returned an empty truncated page")
+			}
+			if !seen {
+				return fmt.Errorf("%w: no keys under prefix", ErrNotExist)
+			}
+			return nil
+		}
+		seen = true
 		for _, obj := range page.Contents {
-			keys = append(keys, obj.Key)
-		}
-		if !page.IsTruncated {
-			break
-		}
-		token = page.NextContinuationToken
-		if token == "" {
-			return fmt.Errorf("listing truncated without continuation")
-		}
-	}
-	if len(keys) == 0 {
-		return fmt.Errorf("%w: no keys under prefix", ErrNotExist)
-	}
-	var copied []string
-	for _, k := range keys {
-		target := toPrefix + strings.TrimPrefix(k, fromPrefix)
-		if err := s.copyObject(ctx, bucket, k, target); err != nil {
-			return fmt.Errorf("prefix rename halfway: %d of %d keys copied before failure: %w", len(copied), len(keys), err)
-		}
-		copied = append(copied, k)
-	}
-	var deleteFailures int
-	for _, k := range keys {
-		if err := s.deleteObject(ctx, bucket, k); err != nil {
-			deleteFailures++
+			target := toPrefix + strings.TrimPrefix(obj.Key, fromPrefix)
+			if err := s.copyObject(ctx, bucket, obj.Key, target); err != nil {
+				return fmt.Errorf("prefix rename halfway: %d keys moved before copy failure at %s: %w", moved, obj.Key, err)
+			}
+			if err := s.deleteObject(ctx, bucket, obj.Key); err != nil {
+				return fmt.Errorf("prefix rename halfway: %d keys moved; the copy of %s exists at the target but its source delete failed: %w", moved, obj.Key, err)
+			}
+			moved++
 		}
 	}
-	if deleteFailures > 0 {
-		return fmt.Errorf("prefix rename halfway: all keys copied but %d source deletes failed", deleteFailures)
-	}
-	return nil
 }
 
 func (s *S3) Delete(ctx context.Context, path string, recursive bool) error {
@@ -824,50 +833,79 @@ func (s *S3) Delete(ctx context.Context, path string, recursive bool) error {
 		key += "/"
 		isPrefix = true
 	}
-	// Prefix-shaped delete: count what lives underneath first — both the
-	// not-exist and not-empty answers depend on it.
-	var keys []string
-	token := ""
-	for {
-		page, err := s.listPage(ctx, bucket, key, token, "")
-		if err != nil {
-			return err
-		}
-		for _, obj := range page.Contents {
-			keys = append(keys, obj.Key)
-		}
-		if !page.IsTruncated {
-			break
-		}
-		token = page.NextContinuationToken
-		if token == "" {
-			return fmt.Errorf("listing truncated without continuation")
-		}
-	}
-	if len(keys) == 0 {
-		return fmt.Errorf("%w: %s", ErrNotExist, path)
-	}
-	nonMarker := 0
-	for _, k := range keys {
-		if k != key {
-			nonMarker++
-		}
-	}
 	if !recursive {
-		if nonMarker > 0 {
-			return fmt.Errorf("%w: prefix is not empty", ErrNotEmpty)
+		// The not-exist/not-empty verdicts need enumeration truth but not
+		// the keys themselves: count in place and stop at the first
+		// non-marker — memory stays constant no matter how large the
+		// prefix. No mutation happens during this enumeration, so
+		// continuation tokens are safe to follow here.
+		seen := false
+		token := ""
+		for {
+			page, err := s.listPage(ctx, bucket, key, token, "")
+			if err != nil {
+				return err
+			}
+			for _, obj := range page.Contents {
+				seen = true
+				if obj.Key != key {
+					return fmt.Errorf("%w: prefix is not empty", ErrNotEmpty)
+				}
+			}
+			if !page.IsTruncated {
+				break
+			}
+			token = page.NextContinuationToken
+			if token == "" {
+				return fmt.Errorf("listing truncated without continuation")
+			}
+		}
+		if !seen {
+			return fmt.Errorf("%w: %s", ErrNotExist, path)
 		}
 		// Only the marker key itself — deleting it is the rmdir shape.
 		return s.deleteObject(ctx, bucket, key)
 	}
-	var failures int
-	for _, k := range keys {
-		if err := s.deleteObject(ctx, bucket, k); err != nil {
-			failures++
+	// Recursive delete streams one protocol page at a time and always
+	// re-lists the first page of what remains: deleted keys never
+	// reappear, so progress never depends on continuation-token stability
+	// under mutation, and memory stays bounded no matter how many objects
+	// the externally-sized bucket holds. A delete failure stops the walk
+	// before re-listing — reprocessed keys would loop forever — and the
+	// error carries exactly how far the mutation went.
+	deleted := 0
+	seen := false
+	for {
+		page, err := s.listPage(ctx, bucket, key, "", "")
+		if err != nil {
+			if deleted > 0 {
+				return fmt.Errorf("recursive delete interrupted: %d keys deleted before a listing failure, remainder unexamined: %w", deleted, err)
+			}
+			return err
+		}
+		if len(page.Contents) == 0 {
+			if page.IsTruncated {
+				if deleted > 0 {
+					return fmt.Errorf("recursive delete interrupted: %d keys deleted before an incoherent empty-truncated listing page", deleted)
+				}
+				return fmt.Errorf("listing returned an empty truncated page")
+			}
+			if !seen {
+				return fmt.Errorf("%w: %s", ErrNotExist, path)
+			}
+			return nil
+		}
+		seen = true
+		failures := 0
+		for _, obj := range page.Contents {
+			if err := s.deleteObject(ctx, bucket, obj.Key); err != nil {
+				failures++
+			} else {
+				deleted++
+			}
+		}
+		if failures > 0 {
+			return fmt.Errorf("recursive delete incomplete: %d keys deleted, %d deletes failed, remainder unexamined", deleted, failures)
 		}
 	}
-	if failures > 0 {
-		return fmt.Errorf("recursive delete incomplete: %d of %d keys failed", failures, len(keys))
-	}
-	return nil
 }

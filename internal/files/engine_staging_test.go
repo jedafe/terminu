@@ -413,6 +413,80 @@ func TestStagedCeilingAtCreation(t *testing.T) {
 	}
 }
 
+// TestStagedSpoolMutationNeverFinalizesAsTruth — the spool is a mutable
+// local file for the whole admission window; a same-host process or bug
+// can rewrite it between chunks. Finalization must certify the exact
+// bytes it flushes against the durable chain — never finalize external
+// corruption as byte truth, and never write it to the object store.
+func TestStagedSpoolMutationNeverFinalizesAsTruth(t *testing.T) {
+	fx := newStagingFixture(t)
+	ctx := context.Background()
+	total := int64(2048)
+	if _, err := fx.engine.CreateUpload(ctx, "sp1", "s3", "/media/obj.bin", total, "tester"); err != nil {
+		t.Fatal(err)
+	}
+	payload := bytes.Repeat([]byte("s"), int(total))
+	if _, err := fx.engine.AdmitChunk(ctx, "sp1", 0, bytes.NewReader(payload[:1024])); err != nil {
+		t.Fatal(err)
+	}
+	// External corruption: rewrite one already-admitted byte in place.
+	spool, err := os.OpenFile(fx.engine.stagingPath("sp1"), os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := spool.WriteAt([]byte("X"), 0); err != nil {
+		t.Fatal(err)
+	}
+	spool.Close()
+	// The final chunk triggers finalization — corruption must surface as
+	// a terminal integrity failure, never as a done row over a lie.
+	if _, err := fx.engine.AdmitChunk(ctx, "sp1", 1024, bytes.NewReader(payload[1024:])); !errors.Is(err, ErrTransferConflict) {
+		t.Fatalf("corrupted-spool finalization = %v, want transfer conflict", err)
+	}
+	row, _ := fx.q.GetFileTransfer(ctx, "sp1")
+	if row.State != "error" {
+		t.Fatalf("corrupted spool finalized as %s — the byte-truth lie", row.State)
+	}
+	if _, ok := fx.fake.objects["media"]["obj.bin"]; ok {
+		t.Fatal("corrupted bytes reached the object store")
+	}
+}
+
+// TestStagedSpoolMutationSurvivesNoRetry — a corrupted spool can never
+// recover the original bytes, so retry must fail terminally against the
+// chain rather than flapping or, worse, eventually certifying the lie.
+func TestStagedSpoolMutationSurvivesNoRetry(t *testing.T) {
+	fx := newStagingFixture(t)
+	ctx := context.Background()
+	flaky := &flakyWrite{inner: fx.s3prov, fail: true}
+	resolve := func(ctx context.Context, instance string) (StorageProvider, error) { return flaky, nil }
+	eng := NewEngine(fx.q, resolve, nil, EngineConfig{
+		ChunkBytes: 1024, MaxInFlight: 2, StagingDir: fx.staging,
+	})
+	payload := bytes.Repeat([]byte("q"), 1024)
+	if _, err := eng.CreateUpload(ctx, "sp2", "s3", "/media/obj.bin", int64(len(payload)), "tester"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.AdmitChunk(ctx, "sp2", 0, bytes.NewReader(payload)); err == nil {
+		t.Fatal("injected flush failure must surface")
+	}
+	// Flush failed, spool survived — now external corruption lands.
+	if err := os.Truncate(fx.engine.stagingPath("sp2"), 512); err != nil {
+		t.Fatal(err)
+	}
+	flaky.fail = false
+	if err := eng.Retry(ctx, "sp2"); !errors.Is(err, ErrTransferConflict) {
+		t.Fatalf("retry over truncated spool = %v, want terminal transfer conflict", err)
+	}
+	row, _ := fx.q.GetFileTransfer(ctx, "sp2")
+	if row.State != "error" {
+		t.Fatalf("truncated spool retried into %s — must stay terminally error", row.State)
+	}
+	if _, ok := fx.fake.objects["media"]["obj.bin"]; ok {
+		t.Fatal("truncated bytes reached the object store through retry")
+	}
+}
+
 // TestCanonicalSpellingDedupe — engine-level proof that spelling
 // variants collapse to one target before the row exists.
 func TestCanonicalSpellingDedupe(t *testing.T) {

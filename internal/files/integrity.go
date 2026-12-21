@@ -114,3 +114,144 @@ func verifyUploadDigest(state string, actual io.Reader, length int64) error {
 	}
 	return nil
 }
+
+// stagedUploadTruthReader binds staged finalization to the integrity chain
+// at the exact trust boundary: the byte stream the provider consumes. A
+// naive hash-then-flush would leave a TOCTOU window — the spool is a
+// mutable local file for the entire admission window, and re-reading it
+// for the write after a separate verification pass could flush bytes the
+// verification never saw. Wrapping the reader instead makes verification
+// inseparable from consumption: the hash covers exactly the bytes pulled
+// by the provider write, the stream refuses to certify anything beyond or
+// short of the admitted length, and a final one-byte probe rejects growth.
+//
+// The provider may hash-pass then write-pass (object backends do), so the
+// reader implements Seek: rewinding to zero re-arms verification from
+// scratch. Seeking anywhere else invalidates the stream — a partial second
+// pass can never represent the admitted bytes.
+type stagedUploadTruthReader struct {
+	rs       io.ReadSeeker
+	expected []byte
+	total    int64
+
+	h        hash.Hash
+	read     int64
+	verified bool
+	invalid  bool
+	// certified is sticky across rewinds: it records that at least one
+	// pass verified end-to-end. Every consumed pass still re-verifies
+	// inline, so stickiness can never mask mutation — it exists for the
+	// vacuous case, where a certified empty admission transmits zero
+	// bytes on the write pass (LimitReader caps exactly) and there is
+	// simply nothing left to consume.
+	certified bool
+}
+
+func newStagedUploadTruthReader(rs io.ReadSeeker, chain string, total int64) (*stagedUploadTruthReader, error) {
+	expected, err := uploadDigest(chain)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := rs.Seek(0, io.SeekStart); err != nil {
+		return nil, fmt.Errorf("staging spool is not rewindable: %w", err)
+	}
+	return &stagedUploadTruthReader{
+		rs: rs, expected: expected, total: total, h: sha256.New(),
+	}, nil
+}
+
+func (r *stagedUploadTruthReader) conflict(msg string) error {
+	return fmt.Errorf("%w: staging spool %s — refusing to certify externally mutated bytes", ErrTransferConflict, msg)
+}
+
+func (r *stagedUploadTruthReader) reset() {
+	r.h = sha256.New()
+	r.read = 0
+	r.verified = false
+	r.invalid = false
+}
+
+func (r *stagedUploadTruthReader) Seek(offset int64, whence int) (int64, error) {
+	pos, err := r.rs.Seek(offset, whence)
+	if err != nil {
+		return pos, err
+	}
+	if pos == 0 {
+		r.reset()
+	} else {
+		r.invalid = true
+	}
+	return pos, nil
+}
+
+// verifyDigestAndEnd runs once exactly `total` bytes have been consumed:
+// the hash must match the chain and the very next byte must be EOF.
+func (r *stagedUploadTruthReader) verifyDigestAndEnd() error {
+	if !bytes.Equal(r.h.Sum(nil), r.expected) {
+		return r.conflict("diverges from the admitted upload bytes")
+	}
+	var extra [1]byte
+	xn, xerr := r.rs.Read(extra[:])
+	if xn > 0 || xerr == nil {
+		return r.conflict("grew beyond the admitted upload length")
+	}
+	if xerr != io.EOF {
+		return fmt.Errorf("staging spool length evidence unavailable: %w", xerr)
+	}
+	r.verified = true
+	r.certified = true
+	return nil
+}
+
+func (r *stagedUploadTruthReader) Read(p []byte) (int, error) {
+	if r.invalid {
+		return 0, fmt.Errorf("%w: staged upload stream was consumed out of order", ErrTransferConflict)
+	}
+	if r.verified {
+		return 0, io.EOF
+	}
+	remaining := r.total - r.read
+	if remaining == 0 {
+		if err := r.verifyDigestAndEnd(); err != nil {
+			return 0, err
+		}
+		return 0, io.EOF
+	}
+	if int64(len(p)) > remaining {
+		p = p[:int(remaining)]
+	}
+	n, err := r.rs.Read(p)
+	if n > 0 {
+		r.h.Write(p[:n])
+		r.read += int64(n)
+	}
+	if err != nil && err != io.EOF {
+		return n, err
+	}
+	if r.read < r.total {
+		if err == io.EOF {
+			return n, r.conflict("ended before the admitted upload length")
+		}
+		return n, nil
+	}
+	// Exactly the admitted length is now consumed. Verify immediately —
+	// including the growth probe — so the provider can never write a byte
+	// the chain has not certified.
+	if verr := r.verifyDigestAndEnd(); verr != nil {
+		return n, verr
+	}
+	return n, nil
+}
+
+// requireComplete is the post-write gate: a provider that consumed only
+// a prefix of the stream and reported success has not written the
+// admitted object, whatever it claims. Certification must have completed
+// end-to-end at least once; passes the provider actually consumes
+// re-verify inline, so a mutation between passes still fails the write
+// in band rather than relying on this gate.
+func (r *stagedUploadTruthReader) requireComplete() error {
+	if r.certified {
+		return nil
+	}
+	return fmt.Errorf("%w: staged provider did not consume the admitted upload stream", ErrTransferConflict)
+}

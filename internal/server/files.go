@@ -927,6 +927,26 @@ func (s *Server) admitFileChunk(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
+// downloadByteWriter tracks whether any file bytes have been committed to
+// the response. The distinction decides what an engine failure may become:
+// before the first byte the response is still uncommitted, so a structured
+// error is honest; after the first byte the response is a success-shaped
+// 200 carrying partial file content, and appending a JSON error envelope
+// would corrupt the stream while still looking like success to naive
+// clients.
+type downloadByteWriter struct {
+	http.ResponseWriter
+	wrote bool
+}
+
+func (w *downloadByteWriter) Write(p []byte) (int, error) {
+	n, err := w.ResponseWriter.Write(p)
+	if n > 0 {
+		w.wrote = true
+	}
+	return n, err
+}
+
 func (s *Server) downloadFileTransfer(w http.ResponseWriter, r *http.Request) {
 	if !s.requireFiles(w) {
 		return
@@ -937,10 +957,17 @@ func (s *Server) downloadFileTransfer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/octet-stream")
-	if err := s.files.engine.StreamDownload(r.Context(), r.PathValue("id"), off, w); err != nil {
-		// Bytes may already have flowed — only honest pre-byte errors can
-		// become error responses; mid-stream failures are truncated truth
-		// the client detects through its own byte count.
+	bw := &downloadByteWriter{ResponseWriter: w}
+	if err := s.files.engine.StreamDownload(r.Context(), r.PathValue("id"), off, bw); err != nil {
+		if bw.wrote {
+			// Post-byte failure: the only honest signal left is a
+			// truncated stream. Aborting the handler makes net/http
+			// close the connection without a terminating chunk, so the
+			// client's read fails loudly instead of consuming a
+			// success-shaped corrupted body. The transfer row carries
+			// the structured error truth; the byte stream must not.
+			panic(http.ErrAbortHandler)
+		}
 		if providerError(w, err) {
 			return
 		}

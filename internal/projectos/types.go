@@ -170,7 +170,26 @@ func ValidateCorpusDir(dir string) error {
 		}
 		return fmt.Errorf("corpus_dir contains invalid characters")
 	}
+	// Version-control control directories are never corpus homes: managed
+	// canon inside them is invisible to the agents it exists for, interleaves
+	// with the VCS's own metadata namespace, and is overwhelmingly the shape
+	// of an operator mistake rather than intent. Agent/tool config dirs are
+	// NOT rejected here — bridging canon into a tool's own config directory
+	// can be deliberate; corrupting version control never is.
+	if vcsControlDirs[dir] {
+		return fmt.Errorf("corpus_dir must not be a version-control control directory")
+	}
 	return nil
+}
+
+// vcsControlDirs is the closed set of version-control metadata directories
+// corpus writes may never target.
+var vcsControlDirs = map[string]bool{
+	".git": true,
+	".hg":  true,
+	".svn": true,
+	".jj":  true,
+	".bzr": true,
 }
 
 // ProfileDoc is the embedded data-driven corpus profile contract. Content is

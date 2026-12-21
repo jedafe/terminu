@@ -167,6 +167,13 @@ func (s *scanState) walk(ctx context.Context, relDir string) {
 			s.unreadable[rel] = true
 			continue
 		}
+		// Charge what the provider actually read, not what proved usable.
+		// The aggregate budget bounds scan READS (§16) — bytes consumed
+		// for content later rejected as truncated or invalid UTF-8 were
+		// still consumed, and skipping them here would let binary-heavy
+		// trees read MaxFiles × MaxFileBytes while the budget reports a
+		// near-empty scan.
+		s.bytes += int64(len(body))
 		if truncated {
 			s.contentUnknown[rel] = "read truncated at the scan byte budget"
 			continue
@@ -175,7 +182,6 @@ func (s *scanState) walk(ctx context.Context, relDir string) {
 			s.contentUnknown[rel] = "not valid UTF-8 text"
 			continue
 		}
-		s.bytes += int64(len(body))
 		art := s.artifacts[rel]
 		art.content = string(body)
 		s.artifacts[rel] = art
@@ -357,6 +363,33 @@ var markdownLinkRe = regexp.MustCompile(`\[[^]\n]*\]\(([^)\s]+)`)
 var refRe = regexp.MustCompile(`(?i)\bref:\s*([^\s)\]]+)`)
 var taskTokenRe = regexp.MustCompile(`\b\d+\.\d+\b`)
 var checkedTaskRe = regexp.MustCompile(`^\s*- \[[xX]\]\s*(\d+\.\d+)`)
+
+// activeTaskTokenRefs extracts task tokens from the tracker's structured
+// active-task declaration lines only — never from the file at large. The
+// generated template both declares the active task as `**Active task:**
+// NN.NN` and instructs the operator to record verification evidence in
+// the same file when a task closes. Evidence honestly mentions the
+// completed token, so treating every mention as an active reference
+// flagged the exact workflow the template mandates: a false-positive
+// finding operators learn to ignore. Prose mentions outside the
+// declaration are deliberately invisible — the structured field is the
+// only authoritative active-task truth a scanner can read without
+// guessing.
+func activeTaskTokenRefs(content string) []string {
+	var out []string
+	for _, line := range strings.Split(content, "\n") {
+		probe := strings.ReplaceAll(line, "*", "")
+		probe = strings.TrimSpace(strings.TrimLeft(probe, "-+> "))
+		low := strings.ToLower(probe)
+		for _, prefix := range []string{"active task:", "active tasks:"} {
+			if strings.HasPrefix(low, prefix) {
+				out = append(out, taskTokenRe.FindAllString(probe[len(prefix):], -1)...)
+				break
+			}
+		}
+	}
+	return out
+}
 
 func checkMarkdownAndRefs(in Input, st *scanState, res *ScanResult) {
 	if st.capped {
@@ -599,9 +632,9 @@ func checkCurrentPhase(in Input, st *scanState, res *ScanResult) {
 			evidenceMissing = append(evidenceMissing, fmt.Sprintf("%s at roadmap line %d", m[1], idx+1))
 		}
 	}
-	for _, tok := range taskTokenRe.FindAllString(cur.content, -1) {
+	for _, tok := range activeTaskTokenRefs(cur.content) {
 		if checked[tok] {
-			staleEvidence = append(staleEvidence, "completed task "+tok+" appears in live current-phase state")
+			staleEvidence = append(staleEvidence, "completed task "+tok+" is still declared active in live current-phase state")
 		}
 	}
 	if len(staleEvidence) > 0 {

@@ -1030,8 +1030,16 @@ func (s *Server) planProjectCorpus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"plan": plan})
 }
 
+// projectWriteArgv carries the spec-mandated forensic counts (§16:
+// id/root/count/bytes, never content). The counters are labeled with a
+// colon rather than KEY=value: the audit layer rightfully redacts every
+// env-shaped assignment because spawn argv passes real environment
+// through env(1) and no heuristic can prove such a value nonsensitive.
+// These integers are server-generated metadata — they were never env
+// assignments, so they must not wear the shape or the redactor destroys
+// the exact forensic evidence the spec requires.
 func projectWriteArgv(projectID, rootPath, hash string, writeCount int, bytes int64) []string {
-	return []string{projectID, rootPath, hash, "files=" + strconv.Itoa(writeCount), "bytes=" + strconv.FormatInt(bytes, 10)}
+	return []string{projectID, rootPath, hash, "files:" + strconv.Itoa(writeCount), "bytes:" + strconv.FormatInt(bytes, 10)}
 }
 
 func partialWriteDetail(err error) map[string]any {
@@ -1220,6 +1228,26 @@ func (s *Server) scanProject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	res, scanErr := projectos.Scan(r.Context(), s.projects.local, row.RootPath, projectInputFromRow(row), scanProjectScopes(scopeRows), s.projects.scanLimits)
+	hr, err := s.persistScanOutcome(r.Context(), row.ID, trigger, started, res, scanErr)
+	if err != nil {
+		s.internalErr(w, err)
+		return
+	}
+	out := healthRowOut(hr)
+	s.bus.Pub(session.Event{Type: "project.health", ProjectID: row.ID, RunID: hr.ID, State: hr.State})
+	writeJSON(w, http.StatusOK, map[string]any{"health": out})
+}
+
+// persistScanOutcome writes the terminal health-run row and prunes
+// retention. The scan itself stays cancelable — a disconnected client
+// must not keep a multi-second walk alive — but the terminal row is the
+// spec's integrity evidence (§16: a canceled scan terminates in the
+// error state), so persistence runs on a cancellation-detached context
+// exactly as broker audit writes do: SQLite carries its own busy
+// timeout, and a dead request context must never erase the outcome of
+// work that already happened. Without this a client disconnect mid-scan
+// would leave no row at all — the scan's truth simply gone.
+func (s *Server) persistScanOutcome(ctx context.Context, projectID, trigger, started string, res projectos.ScanResult, scanErr error) (gen.ProjectHealthRun, error) {
 	finished := utcNowString()
 	state, errText := "done", ""
 	findings := []projectos.Finding{}
@@ -1236,32 +1264,30 @@ func (s *Server) scanProject(w http.ResponseWriter, r *http.Request) {
 			capped = 1
 		}
 	}
-	hr, err := s.q.CreateProjectHealthRun(r.Context(), gen.CreateProjectHealthRunParams{
-		ID: newProjectID("hea"), ProjectID: row.ID, TriggerKind: trigger, State: state,
+	persistCtx := context.WithoutCancel(ctx)
+	hr, err := s.q.CreateProjectHealthRun(persistCtx, gen.CreateProjectHealthRunParams{
+		ID: newProjectID("hea"), ProjectID: projectID, TriggerKind: trigger, State: state,
 		FileCount: fileCount, ByteCount: byteCount, Capped: capped,
 		FindingsJson: mustJSON(findings), RepairPrompt: repair, Error: errText,
 		StartedAt: started, FinishedAt: finished,
 	})
 	if err != nil {
-		s.internalErr(w, err)
-		return
+		return hr, err
 	}
 	// Retention pruning is housekeeping, never scan truth: the run above
 	// really happened and must stay visible even when a prune delete fails.
 	// A failed prune self-heals on the next scan rather than erasing the
 	// operator's scan result behind a 500.
-	if ids, err := s.q.ListProjectHealthRunIDs(r.Context(), row.ID); err != nil {
-		slog.Warn("project health retention listing failed", "project", row.ID, "error", err)
+	if ids, err := s.q.ListProjectHealthRunIDs(persistCtx, projectID); err != nil {
+		slog.Warn("project health retention listing failed", "project", projectID, "error", err)
 	} else if len(ids) > 20 {
 		for _, stale := range ids[20:] {
-			if _, err := s.q.DeleteProjectHealthRun(r.Context(), gen.DeleteProjectHealthRunParams{ID: stale, ProjectID: row.ID}); err != nil {
-				slog.Warn("project health retention prune failed", "project", row.ID, "run", stale, "error", err)
+			if _, err := s.q.DeleteProjectHealthRun(persistCtx, gen.DeleteProjectHealthRunParams{ID: stale, ProjectID: projectID}); err != nil {
+				slog.Warn("project health retention prune failed", "project", projectID, "run", stale, "error", err)
 			}
 		}
 	}
-	out := healthRowOut(hr)
-	s.bus.Pub(session.Event{Type: "project.health", ProjectID: row.ID, RunID: hr.ID, State: hr.State})
-	writeJSON(w, http.StatusOK, map[string]any{"health": out})
+	return hr, nil
 }
 
 func validateScopePathInputs(paths []string) error {

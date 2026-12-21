@@ -25,8 +25,10 @@ import (
 type fakeS3 struct {
 	objects       map[string]map[string][]byte // bucket → key → bytes
 	modTimes      map[string]time.Time
-	forcePageSize int  // when > 0, paginate at this size regardless of max-keys
-	ignoreRange   bool // out-of-spec long-tail behavior: answer 200-full always
+	forcePageSize int             // when > 0, paginate at this size regardless of max-keys
+	ignoreRange   bool            // out-of-spec long-tail behavior: answer 200-full always
+	failCopySrc   map[string]bool // copy reads of these source keys fail — halfway-injection
+	failDeleteKey map[string]bool // deletes of these keys fail — halfway-injection
 	t             *testing.T
 }
 
@@ -345,11 +347,19 @@ func (f *fakeS3) serveCopy(w http.ResponseWriter, r *http.Request, bucket, key s
 		w.WriteHeader(404)
 		return
 	}
+	if f.failCopySrc[srcParts[1]] {
+		http.Error(w, "injected copy failure", 500)
+		return
+	}
 	f.seed(bucket, key, string(body))
 	w.Write([]byte("<CopyObjectResult/>"))
 }
 
 func (f *fakeS3) serveDelete(w http.ResponseWriter, bucket, key string) {
+	if f.failDeleteKey[key] {
+		http.Error(w, "injected delete failure", 500)
+		return
+	}
 	// Real S3 delete succeeds idempotently even for missing keys.
 	delete(f.objects[bucket], key)
 	w.WriteHeader(204)
@@ -941,5 +951,110 @@ func TestS3RenameSlashSuffixedOntoExactFileRefused(t *testing.T) {
 	}
 	if string(f.objects["b"]["dst"]) != "exact-file" {
 		t.Fatal("exact file must survive")
+	}
+}
+
+// TestS3RenamePrefixMultiPageCompleteness — the streaming-recursion
+// regression pin. Recursive rename must move every key no matter how the
+// listing paginates: the walk re-lists the first page of what remains
+// rather than trusting continuation-token stability across mutation,
+// which S3 does not document. One key per page is the adversarial shape
+// — any skip, repeat, or token-confusion leaves a source key behind or
+// drops a target.
+func TestS3RenamePrefixMultiPageCompleteness(t *testing.T) {
+	f := newFakeS3(t)
+	f.forcePageSize = 1
+	f.seed("b", "src/", "")
+	for i := 0; i < 6; i++ {
+		f.seed("b", fmt.Sprintf("src/k%d.txt", i), fmt.Sprintf("content-%d", i))
+	}
+	p := s3ProviderForTest(t, f)
+	if err := p.Rename(context.Background(), "/b/src/", "/b/dst/"); err != nil {
+		t.Fatalf("multi-page prefix rename: %v", err)
+	}
+	for k := range f.objects["b"] {
+		if strings.HasPrefix(k, "src/") {
+			t.Fatalf("source key survived multi-page rename: %s", k)
+		}
+	}
+	for i := 0; i < 6; i++ {
+		got, ok := f.objects["b"][fmt.Sprintf("dst/k%d.txt", i)]
+		if !ok || string(got) != fmt.Sprintf("content-%d", i) {
+			t.Fatalf("target key k%d wrong after multi-page rename: ok=%v", i, ok)
+		}
+	}
+}
+
+// TestS3RecursiveDeleteMultiPageCompleteness — same streaming proof for
+// recursive delete: every key under the prefix must go, one page at a
+// time, without unbounded accumulation or token confusion.
+func TestS3RecursiveDeleteMultiPageCompleteness(t *testing.T) {
+	f := newFakeS3(t)
+	f.forcePageSize = 1
+	f.seed("b", "dir/", "")
+	for i := 0; i < 6; i++ {
+		f.seed("b", fmt.Sprintf("dir/k%d.txt", i), "x")
+	}
+	p := s3ProviderForTest(t, f)
+	if err := p.Delete(context.Background(), "/b/dir", true); err != nil {
+		t.Fatalf("multi-page recursive delete: %v", err)
+	}
+	for k := range f.objects["b"] {
+		if strings.HasPrefix(k, "dir/") {
+			t.Fatalf("key survived multi-page recursive delete: %s", k)
+		}
+	}
+}
+
+// TestS3RenamePrefixHalfwayHonesty — a copy failure mid-walk must report
+// the exact halfway truth: keys fully moved are gone from the source,
+// the failed key and everything after it never moved, and the error
+// carries the count. Object storage has no atomic multi-key move, so
+// the error text IS the operator's reconciliation evidence.
+func TestS3RenamePrefixHalfwayHonesty(t *testing.T) {
+	f := newFakeS3(t)
+	f.seed("b", "src/a.txt", "a")
+	f.seed("b", "src/b.txt", "b")
+	f.seed("b", "src/c.txt", "c")
+	f.failCopySrc = map[string]bool{"src/b.txt": true}
+	p := s3ProviderForTest(t, f)
+	err := p.Rename(context.Background(), "/b/src/", "/b/dst/")
+	if err == nil || !strings.Contains(err.Error(), "halfway") || !strings.Contains(err.Error(), "1 keys moved") {
+		t.Fatalf("copy failure must surface exact halfway truth: %v", err)
+	}
+	// a.txt fully moved; b.txt never copied; c.txt untouched.
+	if _, ok := f.objects["b"]["dst/a.txt"]; !ok {
+		t.Fatal("moved key missing at target")
+	}
+	if _, ok := f.objects["b"]["src/b.txt"]; !ok {
+		t.Fatal("failed-copy key must survive at source")
+	}
+	if _, ok := f.objects["b"]["dst/b.txt"]; ok {
+		t.Fatal("failed copy materialized at target")
+	}
+	if _, ok := f.objects["b"]["src/c.txt"]; !ok {
+		t.Fatal("unwalked key must be untouched at source")
+	}
+}
+
+// TestS3RecursiveDeleteFailureHonestyNoLoop — a failing delete must stop
+// the walk rather than loop forever on the re-list (the key never
+// disappears, so re-listing would reprocess it endlessly), and the error
+// must carry the partial truth of how far the mutation went.
+func TestS3RecursiveDeleteFailureHonestyNoLoop(t *testing.T) {
+	f := newFakeS3(t)
+	f.seed("b", "dir/a.txt", "a")
+	f.seed("b", "dir/z.txt", "z")
+	f.failDeleteKey = map[string]bool{"dir/a.txt": true}
+	p := s3ProviderForTest(t, f)
+	done := make(chan error, 1)
+	go func() { done <- p.Delete(context.Background(), "/b/dir", true) }()
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "incomplete") {
+			t.Fatalf("delete failure must surface incomplete truth: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("recursive delete looped on the failing key — the re-list never terminates")
 	}
 }

@@ -588,3 +588,123 @@ func TestTransferCancelAuditsHonestly(t *testing.T) {
 		t.Fatal("cancellation must close the generation's outcome honestly")
 	}
 }
+
+// ---- mid-stream download corruption truth --------------------------------
+
+// mutatingResponseWriter rewrites the download source underneath the
+// stream inside the first Write — the deterministic shape of external
+// mutation landing mid-transfer. The engine's pre-stream check has
+// already passed; the post-stream identity check must catch it.
+type mutatingResponseWriter struct {
+	header  http.Header
+	buf     bytes.Buffer
+	mutate  func()
+	mutated bool
+}
+
+func (w *mutatingResponseWriter) Header() http.Header { return w.header }
+func (w *mutatingResponseWriter) WriteHeader(int)     {}
+func (w *mutatingResponseWriter) Write(p []byte) (int, error) {
+	if !w.mutated {
+		w.mutated = true
+		w.mutate()
+	}
+	return w.buf.Write(p)
+}
+
+func replaceFileAtomically(t *testing.T, path string, content []byte) {
+	t.Helper()
+	tmp := path + ".repl"
+	if err := os.WriteFile(tmp, content, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestDownloadMidStreamMutationAbortsWithoutErrorEnvelope — the P1
+// contract: once file bytes have committed to a 200 response, appending
+// a structured JSON error would corrupt the stream while keeping it
+// success-shaped. The only honest signal left is a truncated stream:
+// the handler aborts the connection, the transfer row carries the
+// structured truth, and the byte stream never contains the envelope.
+func TestDownloadMidStreamMutationAbortsWithoutErrorEnvelope(t *testing.T) {
+	rig := newFileRig(t, true)
+	content := []byte(strings.Repeat("download-mutation-truth ", 400)) // 9600 bytes
+	target := filepath.Join(rig.root, "dl.txt")
+	if err := os.WriteFile(target, content, 0644); err != nil {
+		t.Fatal(err)
+	}
+	code, body := rig.postJSON(t, "/api/files/transfers", `{"instance":"local","direction":"download","path":"/proj/dl.txt"}`)
+	if code != 200 {
+		t.Fatalf("create: %d %v", code, body)
+	}
+	id, _ := body["id"].(string)
+
+	mw := &mutatingResponseWriter{
+		header: http.Header{},
+		mutate: func() {
+			// Replace-and-rewrite: same length region, new inode — the
+			// shape length checks cannot see but identity evidence must.
+			replaceFileAtomically(t, target, bytes.Repeat([]byte("z"), len(content)))
+		},
+	}
+	req := httptest.NewRequest("GET", "/api/files/transfers/"+id+"/download", nil)
+	req.SetPathValue("id", id)
+	var panicValue any
+	func() {
+		defer func() { panicValue = recover() }()
+		rig.inner.downloadFileTransfer(mw, req)
+	}()
+	if panicValue != http.ErrAbortHandler {
+		t.Fatalf("post-byte failure must abort the stream, panic=%v", panicValue)
+	}
+	out := mw.buf.Bytes()
+	if bytes.Contains(out, []byte(`{"error"`)) || bytes.Contains(out, []byte(`"error"`)) {
+		t.Fatal("error envelope appended to file bytes — the success-shaped-corruption lie")
+	}
+	if len(out) > len(content) {
+		t.Fatalf("served %d bytes for a %d-byte file — contamination in the stream", len(out), len(content))
+	}
+	row, err := rig.q.GetFileTransfer(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if row.State != "error" {
+		t.Fatalf("transfer row = %s — mutation must terminate in error truth", row.State)
+	}
+}
+
+// TestDownloadPreByteFailureStaysStructured — the complementary half:
+// before the first byte commits, the response is still uncommitted and
+// the honest shape remains a structured error — no abort, no truncation.
+func TestDownloadPreByteFailureStaysStructured(t *testing.T) {
+	rig := newFileRig(t, true)
+	target := filepath.Join(rig.root, "dl.txt")
+	if err := os.WriteFile(target, []byte("prebye"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	code, body := rig.postJSON(t, "/api/files/transfers", `{"instance":"local","direction":"download","path":"/proj/dl.txt"}`)
+	if code != 200 {
+		t.Fatalf("create: %d %v", code, body)
+	}
+	id, _ := body["id"].(string)
+	// Mutation lands BEFORE streaming starts — the pre-stream check
+	// catches it without a single byte moving.
+	replaceFileAtomically(t, target, []byte("replaced"))
+	mw := &mutatingResponseWriter{header: http.Header{}, mutate: func() {}}
+	req := httptest.NewRequest("GET", "/api/files/transfers/"+id+"/download", nil)
+	req.SetPathValue("id", id)
+	var panicValue any
+	func() {
+		defer func() { panicValue = recover() }()
+		rig.inner.downloadFileTransfer(mw, req)
+	}()
+	if panicValue != nil {
+		t.Fatalf("pre-byte failure must stay a structured error, not an abort: %v", panicValue)
+	}
+	if !bytes.Contains(mw.buf.Bytes(), []byte("transfer_conflict")) {
+		t.Fatalf("pre-byte failure lost its structured truth: %q", mw.buf.Bytes())
+	}
+}

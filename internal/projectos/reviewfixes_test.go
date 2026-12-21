@@ -1,6 +1,7 @@
 package projectos
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"path/filepath"
@@ -594,6 +595,183 @@ func TestEmbeddedProfilesCollisionFree(t *testing.T) {
 			if _, err := renderTargets(in.normalized(), docs[rigor]); err != nil {
 				t.Errorf("%s corpus %s: %v", rigor, corpusDir, err)
 			}
+		}
+	}
+}
+
+// TestScanInvalidUTF8ConsumesAggregateByteBudget — bytes the provider
+// actually read must charge the aggregate scan budget even when the
+// content proves unusable. Before the fix only valid UTF-8 non-truncated
+// content was charged: binary-heavy trees read up to
+// MaxFiles × MaxFileBytes while the scan reported a near-empty byte
+// count, making the configured aggregate budget a lie (§16: max total
+// bytes bounds aggregate scan reads).
+func TestScanInvalidUTF8ConsumesAggregateByteBudget(t *testing.T) {
+	ctx, prov, proj := localFixture(t)
+	in := testInput()
+	// Invalid UTF-8 bytes inside .md text candidates — each well under
+	// the per-file cap, so every one is genuinely read and rejected.
+	blob := append([]byte("binary "), 0xff, 0xfe, 0x00)
+	blob = append(blob, bytes.Repeat([]byte{0xff}, 200)...)
+	for _, name := range []string{"aa-one.md", "ab-two.md", "ac-three.md"} {
+		if err := os.WriteFile(filepath.Join(proj, name), blob, 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	res, err := Scan(ctx, prov, "/r/proj", in, nil, ScanLimits{MaxFiles: 100, MaxFileBytes: 1024, MaxTotalBytes: 300})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.ByteCount == 0 {
+		t.Fatalf("invalid UTF-8 reads consumed real provider bytes but charged nothing — the budget-evasion shape: %+v", res)
+	}
+	if !res.Capped {
+		t.Fatalf("aggregate budget must cap once consumed bytes are honestly charged: %+v", res)
+	}
+	foundBudget := false
+	for _, f := range res.Findings {
+		foundBudget = foundBudget || f.Code == "scan_budget_exceeded"
+	}
+	if !foundBudget {
+		t.Fatalf("budget finding must surface the cap: %+v", res.Findings)
+	}
+}
+
+// TestScanMixedValidityByteAccounting — a tree mixing valid content and
+// binary files charges both shapes, and valid files read inside budget
+// still produce their normal scan truth. Charging must never be a
+// usability verdict: it is a read-cost ledger.
+func TestScanMixedValidityByteAccounting(t *testing.T) {
+	ctx, prov, proj := localFixture(t)
+	in := testInput()
+	valid := []byte("# real markdown content\n")
+	if err := os.WriteFile(filepath.Join(proj, "aa-valid.md"), valid, 0644); err != nil {
+		t.Fatal(err)
+	}
+	binary := append([]byte("bin"), 0xff, 0xfe)
+	binary = append(binary, bytes.Repeat([]byte{0xfe}, 100)...)
+	if err := os.WriteFile(filepath.Join(proj, "zz-binary.md"), binary, 0644); err != nil {
+		t.Fatal(err)
+	}
+	res, err := Scan(ctx, prov, "/r/proj", in, nil, ScanLimits{MaxFiles: 100, MaxFileBytes: 1024, MaxTotalBytes: 8 * 1024 * 1024})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantMin := int64(len(valid) + len(binary))
+	if res.ByteCount < wantMin {
+		t.Fatalf("byte count %d below the bytes provably read (%d) — read cost is escaping the ledger", res.ByteCount, wantMin)
+	}
+	if res.Capped {
+		t.Fatalf("small tree inside an honest budget must not cap: %+v", res)
+	}
+}
+
+// TestCompletedTaskEvidenceIsNotAnActiveReference — the scanner must
+// read the structured active-task declaration, not every task-token
+// mention in current-phase.md. The generated template itself instructs
+// the operator to record verification evidence there when a task closes,
+// and honest evidence mentions the completed token. Treating that
+// mention as an active reference cried wolf on the mandated workflow.
+func TestCompletedTaskEvidenceIsNotAnActiveReference(t *testing.T) {
+	ctx, prov, proj := localFixture(t)
+	in := testInput()
+	plan, err := BuildPlan(ctx, prov, "/r/proj", in, nil, 256*1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ApplyPlan(ctx, prov, "/r/proj", in, plan, 256*1024); err != nil {
+		t.Fatal(err)
+	}
+	// Complete 01.01 on the roadmap with evidence, advance the declared
+	// active task to 01.02, and record completion evidence that honestly
+	// mentions the closed token — the exact workflow the template asks for.
+	road := filepath.Join(proj, ".project-os", "ROADMAP.md")
+	rd, err := os.ReadFile(road)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(road, []byte(strings.Replace(string(rd), "- [ ] 01.01", "- [x] 01.01 — evidence: commit abc123", 1)), 0644); err != nil {
+		t.Fatal(err)
+	}
+	cur := filepath.Join(proj, ".project-os", "context", "current-phase.md")
+	curBody := "# Current Phase\n\n" +
+		"**Active phase:** 01 — foundation\n" +
+		"**Active task:** 01.02\n" +
+		"**Last verified update:** 01.01 closed with evidence commit abc123; scan output verified clean.\n\n" +
+		"## Notes\n\nThe 01.01 rollout also informed the conventions catalog.\n"
+	if err := os.WriteFile(cur, []byte(curBody), 0644); err != nil {
+		t.Fatal(err)
+	}
+	res, err := Scan(ctx, prov, "/r/proj", in, nil, ScanLimits{MaxFiles: 2000, MaxFileBytes: 256 * 1024, MaxTotalBytes: 8 * 1024 * 1024})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range res.Findings {
+		if f.Code == "current_phase_stale" {
+			t.Fatalf("completion evidence misread as an active reference — the cry-wolf shape: %+v", f)
+		}
+	}
+}
+
+// TestCompletedTaskDeclaredActiveIsStale — the true-positive half must
+// survive the precision fix: a completed task still named in the active
+// declaration is exactly the stale state the finding exists for.
+func TestCompletedTaskDeclaredActiveIsStale(t *testing.T) {
+	ctx, prov, proj := localFixture(t)
+	in := testInput()
+	plan, err := BuildPlan(ctx, prov, "/r/proj", in, nil, 256*1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ApplyPlan(ctx, prov, "/r/proj", in, plan, 256*1024); err != nil {
+		t.Fatal(err)
+	}
+	// The template's declared active task is 01.01 — complete it on the
+	// roadmap without advancing the tracker: genuinely stale state.
+	road := filepath.Join(proj, ".project-os", "ROADMAP.md")
+	rd, err := os.ReadFile(road)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(road, []byte(strings.Replace(string(rd), "- [ ] 01.01", "- [x] 01.01 — evidence: verified", 1)), 0644); err != nil {
+		t.Fatal(err)
+	}
+	res, err := Scan(ctx, prov, "/r/proj", in, nil, ScanLimits{MaxFiles: 2000, MaxFileBytes: 256 * 1024, MaxTotalBytes: 8 * 1024 * 1024})
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, f := range res.Findings {
+		if f.Code == "current_phase_stale" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("completed task still declared active must flag stale: %+v", res.Findings)
+	}
+}
+
+// TestCorpusDirRejectsVCSControlDirs — version-control metadata
+// directories are never corpus homes: canon inside them is invisible to
+// the agents it exists for and interleaves with the VCS's own namespace.
+// Validation must reject the whole closed set while leaving ordinary
+// hidden segments — including tool config dirs an operator may
+// deliberately bridge into — available.
+func TestCorpusDirRejectsVCSControlDirs(t *testing.T) {
+	for _, dir := range []string{".git", ".hg", ".svn", ".jj", ".bzr"} {
+		if err := ValidateCorpusDir(dir); err == nil {
+			t.Fatalf("corpus_dir %s accepted — managed canon would interleave with VCS metadata", dir)
+		}
+	}
+	for _, dir := range []string{".project-os", ".devin", ".cursor", ".canon"} {
+		if err := ValidateCorpusDir(dir); err != nil {
+			t.Fatalf("legitimate corpus_dir %s rejected: %v", dir, err)
+		}
+	}
+	// The pre-existing contract shapes still hold alongside the hardening.
+	for _, bad := range []string{"", ".", "..", "visible", ".a/b", ".a\\b"} {
+		if err := ValidateCorpusDir(bad); err == nil {
+			t.Fatalf("invalid corpus_dir %q accepted", bad)
 		}
 	}
 }

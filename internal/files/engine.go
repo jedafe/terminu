@@ -618,20 +618,47 @@ func (e *Engine) finalizeUpload(ctx context.Context, row *gen.FileTransfer, stag
 			return fmt.Errorf("staging spool: %w", err)
 		}
 		defer spool.Close()
-		if err := prov.Write(ctx, row.Path, 0, spool); err != nil {
+		// The spool is a mutable local file for the entire admission
+		// window — the staged object write being atomic only covers the
+		// object-store side. The flush must therefore certify the exact
+		// bytes it consumes against the durable chain: the truth reader
+		// hashes the very stream the provider pulls, rejects truncation
+		// and growth, and never lets a corrupted spool finalize as byte
+		// truth. Corruption is terminal for this transfer — retrying the
+		// same spool cannot recover bytes that are already gone, so the
+		// honest recovery is a fresh upload.
+		total := int64(0)
+		if row.TotalBytes.Valid {
+			total = row.TotalBytes.Int64
+		}
+		truth, err := newStagedUploadTruthReader(spool, row.UploadIntegrity, total)
+		if err != nil {
+			e.failTransfer(ctx, row, "upload integrity evidence unreadable — refusing to finalize")
+			return err
+		}
+		if err := prov.Write(ctx, row.Path, 0, truth); err != nil {
 			// The spool survives deliberately: retry carries the cursor
 			// (already == total) into a new generation and re-attempts
 			// exactly this flush — the committed bytes are never re-moved.
-			e.failTransfer(ctx, row, "final object write failed")
+			// Integrity conflicts are the exception: they are terminal,
+			// because no retry of this spool can restore the original
+			// bytes.
+			if errors.Is(err, ErrTransferConflict) {
+				e.failTransfer(ctx, row, "staging spool diverges from the admitted upload bytes — create a fresh transfer")
+			} else {
+				e.failTransfer(ctx, row, "final object write failed")
+			}
+			return err
+		}
+		if err := truth.requireComplete(); err != nil {
+			e.failTransfer(ctx, row, "provider did not consume the admitted upload stream — refusing to certify finalization")
 			return err
 		}
 	} else {
 		// Positional completion is a VERDICT, not a formality: the row
 		// may only report done when the bytes present at the destination
 		// hash to the admitted upload stream exactly. Staged providers
-		// skip this — their object write is one atomic server-side
-		// commit of the spool, so there is no external-mutation window
-		// between chunks.
+		// verify inside the flush instead — see the truth reader above.
 		if err := e.verifyPositionalUpload(ctx, row, prov); err != nil {
 			return err
 		}

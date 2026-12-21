@@ -4,16 +4,21 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jedafe/terminu/internal/auth"
 	"github.com/jedafe/terminu/internal/db/gen"
 	"github.com/jedafe/terminu/internal/files"
+	"github.com/jedafe/terminu/internal/projectos"
 )
 
 // Ref: .teos/sections/16-project-os.md — registry, exact-plan writes,
@@ -275,8 +280,33 @@ func TestProjectCorpusExactPlanWriteAndStaleRefusal(t *testing.T) {
 	if strings.Contains(argv, "keep this outside") || strings.Contains(argv, "project-os:managed") {
 		t.Fatalf("audit argv leaked content: %s", argv)
 	}
-	if !strings.Contains(argv, "/proj/brown") || !strings.Contains(argv, "files=") {
-		t.Fatalf("audit argv lacks ids/counts/root: %s", argv)
+	// §16: the audit argv carries id/root/count/bytes — numeric forensic
+	// truth, never redacted shells of it. The env-shaped-assignment
+	// redaction exists for real credential material; server-generated
+	// counts must survive it intact.
+	var tokens []string
+	if err := json.Unmarshal([]byte(argv), &tokens); err != nil {
+		t.Fatalf("audit argv is not the JSON array shape: %v (%s)", err, argv)
+	}
+	var filesTok, bytesTok string
+	for _, tok := range tokens {
+		if strings.HasPrefix(tok, "files:") {
+			filesTok = strings.TrimPrefix(tok, "files:")
+		}
+		if strings.HasPrefix(tok, "bytes:") {
+			bytesTok = strings.TrimPrefix(tok, "bytes:")
+		}
+	}
+	if strings.Contains(argv, "[redacted]") {
+		t.Fatalf("corpus-write audit counts destroyed by redaction: %s", argv)
+	}
+	fileCount, ferr := strconv.Atoi(filesTok)
+	byteCount, berr := strconv.Atoi(bytesTok)
+	if ferr != nil || fileCount < 1 || berr != nil || byteCount < 1 {
+		t.Fatalf("audit argv lacks numeric count/byte forensics (files=%q bytes=%q): %s", filesTok, bytesTok, argv)
+	}
+	if !strings.Contains(argv, "/proj/brown") {
+		t.Fatalf("audit argv lacks project root: %s", argv)
 	}
 
 	// Review one hash, then change a base file externally: exact replay is
@@ -548,5 +578,142 @@ func TestProjectMutationsRefuseViewer(t *testing.T) {
 	code, body = rig.postJSONAs(t, viewer, "/api/projects/"+id+"/corpus/write", `{"plan_hash":"`+hash+`","confirm":true}`)
 	if code != 403 || body["code"] != "action_restricted" {
 		t.Fatalf("viewer corpus write: %d %v", code, body)
+	}
+}
+
+// TestCanceledScanPersistsTerminalErrorRow — §16 cancellation truth: a
+// scan whose context dies must terminate in the error state, and that
+// terminal row is integrity evidence — it must persist even though the
+// request context that carried the scan is already dead. Before the fix
+// the persistence write shared the dead request context and the scan's
+// outcome vanished entirely: no row, no error truth, nothing.
+func TestCanceledScanPersistsTerminalErrorRow(t *testing.T) {
+	rig := newFileRig(t, true)
+	enableProjectRig(t, rig)
+	root := filepath.Join(rig.root, "cancelscan")
+	if err := os.Mkdir(root, 0755); err != nil {
+		t.Fatal(err)
+	}
+	id := createTestProject(t, rig, "/proj/cancelscan")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // the client disconnected; the scan already ran or errored
+	hr, err := rig.inner.persistScanOutcome(ctx, id, "manual", utcNowString(), projectos.ScanResult{}, context.Canceled)
+	if err != nil {
+		t.Fatalf("persistence must survive request cancellation: %v", err)
+	}
+	if hr.State != "error" {
+		t.Fatalf("canceled scan terminal state = %s, want error", hr.State)
+	}
+	if !strings.Contains(hr.Error, "canceled") {
+		t.Fatalf("error text must carry cancellation truth: %q", hr.Error)
+	}
+	// And the row is really in the store — visible to later reads with
+	// live contexts, not just the detached writer.
+	row, err := rig.q.GetLatestProjectHealthRun(context.Background(), id)
+	if err != nil {
+		t.Fatalf("terminal row absent after canceled scan: %v", err)
+	}
+	if row.ID != hr.ID || row.State != "error" {
+		t.Fatalf("persisted row shape: %+v", row)
+	}
+}
+
+// TestScanProjectEndToEndCancellationErrorRow — the full-route shape:
+// the scan itself stays cancelable (the walk aborts instead of burning
+// seconds on a disconnected client), yet exactly one terminal error row
+// must land. The walk is long enough that cancellation always lands
+// mid-scan: 4000 entries cost multiple milliseconds of syscalls even in
+// the theoretical floor, while the pre-scan scope read is a single
+// indexed point query — cancellation at 2ms sits between those floors
+// with an order-of-magnitude margin on both sides.
+func TestScanProjectEndToEndCancellationErrorRow(t *testing.T) {
+	rig := newFileRig(t, true)
+	prov, err := files.NewLocal(map[string]string{"proj": rig.root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rig.inner.cfg.ProjectsEnabled = true
+	rig.inner.SetProjects(prov, 8000, 256, 8192, 256)
+
+	root := filepath.Join(rig.root, "bigscan")
+	if err := os.Mkdir(root, 0755); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 4000; i++ {
+		if err := os.WriteFile(filepath.Join(root, fmt.Sprintf("f%04d.md", i)), []byte("scan me\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	id := createTestProject(t, rig, "/proj/bigscan")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	req := httptest.NewRequest("POST", "/api/projects/"+id+"/scan", strings.NewReader(`{"trigger_kind":"manual"}`)).WithContext(ctx)
+	req.SetPathValue("id", id)
+	rec := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		rig.inner.scanProject(rec, req)
+		close(done)
+	}()
+	time.Sleep(2 * time.Millisecond)
+	cancel()
+	<-done
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("canceled scan must still answer its terminal truth, got %d: %s", rec.Code, rec.Body.String())
+	}
+	rows, err := rig.db.Query("SELECT state, error FROM project_health_runs WHERE project_id = ?", id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var states []string
+	var errText string
+	for rows.Next() {
+		var st, et string
+		if err := rows.Scan(&st, &et); err != nil {
+			t.Fatal(err)
+		}
+		states = append(states, st)
+		errText = et
+	}
+	if len(states) != 1 || states[0] != "error" {
+		t.Fatalf("canceled scan must persist exactly one terminal error row, got %v", states)
+	}
+	if !strings.Contains(errText, "canceled") {
+		t.Fatalf("row error must carry cancellation truth: %q", errText)
+	}
+}
+
+// TestWizardPrecreatePlanHashMatchesStoredWritePath — the wizard's
+// review-write consistency chain: the plan hash the operator reviews
+// pre-create must be exactly the hash the stored-row write path
+// regenerates and revalidates. If the two generation paths ever drift
+// apart, the confirmed hash would review one plan and apply another.
+func TestWizardPrecreatePlanHashMatchesStoredWritePath(t *testing.T) {
+	rig := newFileRig(t, true)
+	enableProjectRig(t, rig)
+	planPayload := projectMetaPayload("/proj/wizmatch")
+	planPayload = planPayload[:len(planPayload)-1] + `,"overrides":{}}`
+	code, body := rig.postJSON(t, "/api/projects/plan", planPayload)
+	if code != 200 {
+		t.Fatalf("pre-create plan: %d %v", code, body)
+	}
+	plan, _ := body["plan"].(map[string]any)
+	preHash, _ := plan["plan_hash"].(string)
+	if preHash == "" {
+		t.Fatalf("pre-create plan hash missing: %v", plan)
+	}
+
+	id := createTestProject(t, rig, "/proj/wizmatch")
+	code, body = rig.postJSON(t, "/api/projects/"+id+"/corpus/plan", `{}`)
+	if code != 200 {
+		t.Fatalf("stored plan: %d %v", code, body)
+	}
+	storedPlan, _ := body["plan"].(map[string]any)
+	storedHash, _ := storedPlan["plan_hash"].(string)
+	if storedHash != preHash {
+		t.Fatalf("wizard review hash %s diverges from stored write path %s — review-write chain broken", preHash, storedHash)
 	}
 }

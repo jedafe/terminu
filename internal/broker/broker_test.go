@@ -24,6 +24,14 @@ func TestRedactArgv(t *testing.T) {
 		{[]string{"env", "ANTHROPIC_API_KEY=sk-x", "claude"}, []string{"env", "ANTHROPIC_API_KEY=[redacted]", "claude"}},
 		{[]string{"tool", "--password=hunter2"}, []string{"tool", "--password=[redacted]"}},
 		{[]string{"git", "commit", "-m", "token refresh"}, []string{"git", "commit", "-m", "token refresh"}}, // positional prose is not a flag value
+		// Server-generated forensic metadata never wears the env-assignment
+		// shape — the colon-labeled form is what corpus-write audit carries,
+		// and it must survive redaction intact (§16 count/bytes evidence).
+		{[]string{"prj_x", "/proj/repo", "abc123", "files:2", "bytes:4096"}, []string{"prj_x", "/proj/repo", "abc123", "files:2", "bytes:4096"}},
+		// ...while genuinely env-shaped assignments redact even when the key
+		// is not secret-named, because env(1) argv can embed credentials
+		// under any key (DATABASE_URL and friends).
+		{[]string{"env", "DATABASE_URL=postgres://u:p@h/db", "psql"}, []string{"env", "DATABASE_URL=[redacted]", "psql"}},
 	} {
 		if got := redactArgv(tc.in); !reflect.DeepEqual(got, tc.want) {
 			t.Errorf("in %v: got %v want %v", tc.in, got, tc.want)
